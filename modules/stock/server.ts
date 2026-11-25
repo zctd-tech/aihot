@@ -23,6 +23,7 @@ import {
   pollClsMinuteWindow,
   retainTelegraphs,
 } from "./backend/telegraph-service.ts";
+import { generateDailyInvestmentReview } from "./backend/investment-journal-service.ts";
 import { generateEvidenceFrozenTradePlan } from "./backend/trade-plan-service.ts";
 import { isTradingDay } from "./backend/trading-calendar.ts";
 import { analyzeXwlbDay, probeXwlbDay } from "./backend/xwlb-service.ts";
@@ -112,9 +113,14 @@ export const stockServerModule = defineServerModule({
       purposes: ["stock_daily_edition"],
     },
     stockTradePlan: {
-      label: "Agent 交易计划（基于冻结量化与风控证据生成结构化交易计划草案）",
+      label: "Qwen Jev 投资决策（基于冻结量化与风控证据进行概率评估与交易计划生成）",
       env: "STOCK_TRADE_PLAN_MODEL",
-      purposes: ["stock_trade_plan_generate"],
+      purposes: ["stock_trade_plan_generate", "stock_jev_decision_eval"],
+    },
+    stockReview: {
+      label: "每日投资复盘与心得（基于当日投资数据、决策档案与成交闭环生成复盘总结）",
+      env: "STOCK_REVIEW_MODEL",
+      purposes: ["stock_daily_investment_review"],
     },
   },
   queues: [
@@ -243,6 +249,17 @@ export const stockServerModule = defineServerModule({
       },
     },
     {
+      name: "stock.daily-investment-review-post",
+      cron: "45 15 * * 1-5",
+      missed: "skip",
+      when: collecting,
+      run: async () => {
+        const today = beijingDate(Date.now());
+        if (!(await isTradingDay(today))) return;
+        return generateDailyInvestmentReview({ reviewDate: today });
+      },
+    },
+    {
       name: "stock.quant-daily-pipeline",
       cron: "35 17 * * 1-5",
       missed: "skip",
@@ -261,7 +278,9 @@ export const stockServerModule = defineServerModule({
       run: async () => {
         const today = beijingDate(Date.now());
         if (!(await isTradingDay(today))) return;
-        return generateEvidenceFrozenTradePlan({ businessDate: today, generatedBy: "schedule" });
+        const plan = await generateEvidenceFrozenTradePlan({ businessDate: today, generatedBy: "schedule" });
+        await generateDailyInvestmentReview({ reviewDate: today }).catch(() => {});
+        return plan;
       },
     },
     {

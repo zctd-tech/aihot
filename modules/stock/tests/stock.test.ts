@@ -14,6 +14,7 @@ import { getSectorDetail, getSectorRanking } from "../backend/sector-service.ts"
 import { saveTelegraphs, listTelegraphs } from "../backend/telegraph-service.ts";
 import { parseTencentQuoteText, toTencentPrefixedCode } from "../backend/tencent-quote-fetcher.ts";
 import { computeMacroExposureCap, evaluateTradePlanRisk } from "../backend/risk-engine.ts";
+import { generateDailyInvestmentReview, queryDecisionLogs } from "../backend/investment-journal-service.ts";
 import { generateEvidenceFrozenTradePlan, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
 import { splitManualXwlbText } from "../backend/xwlb-fetcher.ts";
 import { shouldTriggerXwlbAnalysis } from "../backend/xwlb-service.ts";
@@ -437,10 +438,21 @@ test("quant and trading API endpoints enforce public read-only vs admin auth and
     ON CONFLICT (model_version_id, prediction_date, instrument) DO UPDATE SET score = EXCLUDED.score
   `;
 
-  const plan = await generateEvidenceFrozenTradePlan({ businessDate: "2026-11-25", generatedBy: "admin" });
-  assert.equal(plan.status, "PENDING_REVIEW");
+  const plan = await generateEvidenceFrozenTradePlan({ businessDate: "2026-11-25", generatedBy: "open-arena" });
+  assert.equal(plan.status, "AUTO_APPROVED");
   assert.ok(plan.evidence_hash.length === 16);
   assert.ok(Array.isArray(plan.items_json) && plan.items_json.length >= 2);
+
+  // Every planned investment decision must be permanently archived in stock_decision_logs
+  const logged = await queryDecisionLogs({ date: "2026-11-25" });
+  assert.ok(logged.length >= 2, `expected >= 2 logged decisions, got ${logged.length}`);
+  assert.ok(logged.some((d) => d.instrument === "SH600519" && d.planId === plan.plan_id));
+
+  // Daily investment review summarizes account, quant ranks & decision archive
+  const review = await generateDailyInvestmentReview({ reviewDate: "2026-11-25" });
+  assert.equal(review.review_date, "2026-11-25");
+  assert.ok(String(review.daily_review_md).length > 20);
+  assert.ok(String(review.insights_md).length > 20);
 
   const approved = await reviewTradePlan({ planId: plan.plan_id, decision: "APPROVED", reviewedBy: "admin:test", note: "ok" });
   assert.equal(approved?.status, "APPROVED");
@@ -460,7 +472,26 @@ test("quant and trading API endpoints enforce public read-only vs admin auth and
   const tBody = tRes.json() as { plans: Array<{ planId: string }>; systemExecutionMode: string };
   assert.ok(tBody.plans.some((p) => p.planId === plan.plan_id));
 
-  // Unauthenticated admin write endpoints MUST return 401
+  // Open journal & decision archive endpoints work without login
+  const jRes = await app.inject({ method: "GET", url: "/api/stock/journal?date=2026-11-25" });
+  assert.equal(jRes.statusCode, 200);
+  const jBody = jRes.json() as { review: { reviewDate: string } | null; decisions: unknown[]; decisionStats: { total: number } };
+  assert.equal(jBody.review?.reviewDate, "2026-11-25");
+  assert.ok(jBody.decisions.length >= 2);
+  assert.ok(jBody.decisionStats.total >= 2);
+
+  const dRes = await app.inject({ method: "GET", url: "/api/stock/decisions?q=茅台" });
+  assert.equal(dRes.statusCode, 200);
+  const dBody = dRes.json() as { items: Array<{ instrument: string }> };
+  assert.ok(dBody.items.some((i) => i.instrument === "SH600519"));
+
+  // Open paper verification endpoints work without login in paper mode
+  const openReviewRes = await app.inject({ method: "POST", url: "/api/stock/open/review", payload: { date: "2026-11-25" } });
+  assert.equal(openReviewRes.statusCode, 200);
+  const openPlanRes = await app.inject({ method: "POST", url: "/api/stock/open/plan", payload: { date: "2026-11-25" } });
+  assert.equal(openPlanRes.statusCode, 200);
+
+  // Unauthenticated admin write endpoints MUST still return 401
   const unauthQuant = await app.inject({ method: "POST", url: "/api/stock/admin/quant/run", payload: { mode: "sentiment" } });
   assert.equal(unauthQuant.statusCode, 401);
   const unauthPlan = await app.inject({ method: "POST", url: "/api/stock/admin/plans/generate", payload: {} });

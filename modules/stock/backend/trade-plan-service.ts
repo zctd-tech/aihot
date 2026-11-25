@@ -3,8 +3,10 @@ import { z } from "zod";
 import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
 import { beijingDate } from "@aihot/contracts/time";
+import { recordDecisionLog, syncDecisionOutcomesFromLedger } from "./investment-journal-service.ts";
 import { runStockChatJson } from "./llm.ts";
 import { fetchMarketSignals } from "./market-signals-fetcher.ts";
+import { evaluateCandidatesWithQwenJev, type JevDecisionCandidateInput } from "./qwen-decision-client.ts";
 import { runQuantCli } from "./quant-bridge.ts";
 import { evaluateTradePlanRisk, persistRiskEvents, type RiskCheckCandidate } from "./risk-engine.ts";
 
@@ -64,7 +66,7 @@ function allowedPrefixesFromEnv(): string[] {
  */
 export async function generateEvidenceFrozenTradePlan(opts: {
   businessDate?: string;
-  generatedBy?: "schedule" | "admin";
+  generatedBy?: "schedule" | "admin" | "open-arena";
   attemptTag?: string;
 } = {}) {
   const businessDate = opts.businessDate ?? beijingDate(Date.now());
@@ -202,6 +204,72 @@ export async function generateEvidenceFrozenTradePlan(opts: {
   const rankByInst = new Map(rankRows.map((r) => [r.instrument, r]));
   const posByInst = new Map(posRows.map((p) => [p.instrument, p]));
 
+  // Step 1: Qwen Jev (System One `decision-model-preview` or `qwen4-max` Jev-calibrated) structured probability evaluation
+  const jevInputs: JevDecisionCandidateInput[] = [];
+  const seenInst = new Set<string>();
+  for (const p of posRows) {
+    const r = rankByInst.get(p.instrument);
+    const meta = r?.meta_json ?? {};
+    const flags: string[] = [];
+    if (meta.isSt) flags.push("ST");
+    if (meta.riskOnlyVeto) flags.push("RISK_ONLY");
+    if (Number(meta.recentLimitDowns10d ?? 0) > 2) flags.push("LIMIT_DOWN_FREQ");
+    seenInst.add(p.instrument);
+    jevInputs.push({
+      instrument: p.instrument,
+      stockName: r?.stock_name ?? p.stock_name,
+      sectorName: r?.sector_name ?? "",
+      quantRank: r?.rank ?? 999,
+      quantScore: r?.score ?? 0,
+      expectedReturn: r?.expected_return ?? 0,
+      downsideQ10: r?.downside_quantile ?? -0.05,
+      sentimentScore: r?.sentiment_score ?? 0,
+      riskTemp,
+      isHeld: true,
+      riskFlags: flags,
+    });
+  }
+  for (const r of rankRows.slice(0, 10)) {
+    if (seenInst.has(r.instrument)) continue;
+    const meta = r.meta_json ?? {};
+    const flags: string[] = [];
+    if (meta.isSt) flags.push("ST");
+    if (meta.isStale) flags.push("STALE");
+    if (meta.riskOnlyVeto) flags.push("RISK_ONLY");
+    if (Number(meta.recentLimitDowns10d ?? 0) > 2) flags.push("LIMIT_DOWN_FREQ");
+    seenInst.add(r.instrument);
+    jevInputs.push({
+      instrument: r.instrument,
+      stockName: r.stock_name,
+      sectorName: r.sector_name,
+      quantRank: r.rank,
+      quantScore: r.score,
+      expectedReturn: r.expected_return,
+      downsideQ10: r.downside_quantile,
+      sentimentScore: r.sentiment_score,
+      riskTemp,
+      isHeld: false,
+      riskFlags: flags,
+    });
+  }
+
+  const jevMap = await evaluateCandidatesWithQwenJev({
+    businessDate,
+    candidates: jevInputs,
+    marketContext: {
+      riskTemp,
+      windDirection: evidence.macro.windDirection,
+      xwlbDivergenceDirection: evidence.macro.xwlbDivergenceDirection,
+      xwlbDivergenceScore: evidence.macro.xwlbDivergenceScore,
+      breakRate,
+      dtCount,
+      availableCash: account.available_cash,
+      openPositions: posRows.length,
+    },
+    attemptTag: opts.attemptTag,
+  });
+
+  let planModelUsed = Object.values(jevMap)[0]?.modelUsed ?? "deterministic-quant-v1";
   let rawSummary = "";
   let rawRegime = evidence.macro.windDirection;
   let draftItems: Array<{
@@ -216,10 +284,10 @@ export async function generateEvidenceFrozenTradePlan(opts: {
   if (config.modelCallsEnabled) {
     try {
       const promptSystem =
-        "你是严谨的 A 股量化组合经理。你只能从冻结证据 EvidenceBundle 中的现有持仓与 Top12 候选池挑选标的，严禁编造列表之外的股票代码，只输出合法 JSON。";
-      const promptUser = `请基于以下已冻结的【EvidenceBundle】生成次日交易计划草案（输出 JSON）：
+        "你是严谨的 A 股量化组合经理（由 Qwen 决策引擎驱动）。你只能从冻结证据 EvidenceBundle 与 Qwen Jev 概率评估中的现有持仓与 Top12 候选池挑选标的，严禁编造列表之外的股票代码，只输出合法 JSON。";
+      const promptUser = `请结合以下已冻结的【EvidenceBundle】与【Qwen Jev 决策评估】生成次日交易计划草案（输出 JSON）：
 {
-  "summary": "60字内核心执行概要（结合市场风险温度、联播偏离度与量化融合 Top 候选）",
+  "summary": "60字内核心执行概要（结合市场风险温度、联播偏离度、Qwen Jev 概率倾向与量化融合 Top 候选）",
   "market_regime": "市场状态标签（如 进攻偏多 / 结构轮动 / 震荡控仓 / 冰点防御）",
   "items": [
     {
@@ -227,7 +295,7 @@ export async function generateEvidenceFrozenTradePlan(opts: {
       "action": "BUY | SELL | HOLD",
       "target_weight_pct": 25,
       "price_band": "盘口限价区间说明",
-      "rationale": "结合 LightGBM/Ranking-LSTM 排名、下行风险分位、情感与板块共振的依据",
+      "rationale": "结合 LightGBM/Ranking-LSTM 排名、Qwen Jev 信心评分、下行风险分位、情感与板块共振的依据",
       "invalidation_rule": "明确的证伪或止损退仓条件"
     }
   ]
@@ -236,6 +304,9 @@ export async function generateEvidenceFrozenTradePlan(opts: {
 1. BUY 标的最多选 3 只且不得包含 isSt=true、riskOnlyVeto=true 或近 10 日跌停 >2 次的标的；
 2. 现有持仓若排名跌出前 5 或达到最长持仓期应给出 SELL；仍在 Top5 内可给出 HOLD；
 3. 单票 target_weight_pct <= 35，总仓位结合 riskAppetiteScore 合理克制。
+
+【Qwen Jev 结构化决策评估】
+${JSON.stringify(jevMap, null, 2)}
 
 【EvidenceBundle】
 ${JSON.stringify(evidence, null, 2)}`;
@@ -253,6 +324,7 @@ ${JSON.stringify(evidence, null, 2)}`;
         attemptTag: opts.attemptTag,
       });
 
+      planModelUsed = llmRes.model;
       rawSummary = llmRes.data.summary;
       rawRegime = llmRes.data.market_regime;
       // TradePlanValidator: strictly reject any ticker outside frozen EvidenceBundle
@@ -268,8 +340,8 @@ ${JSON.stringify(evidence, null, 2)}`;
           invalidationRule: it.invalidation_rule,
         });
       }
-    } catch {
-      // Fallback cleanly to deterministic quant rule plan so workflow never stalls
+    } catch (err) {
+      console.warn("[stock/trade-plan] LLM plan generation fell back to deterministic rules:", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -373,6 +445,9 @@ ${JSON.stringify(evidence, null, 2)}`;
     };
   });
 
+  const autoApprovePaper = executionMode === "paper" && process.env.STOCK_OPEN_PAPER_AUTO !== "false";
+  const initialStatus = autoApprovePaper ? "AUTO_APPROVED" : "PENDING_REVIEW";
+
   const [saved] = await sql<{
     plan_id: string;
     business_date: string;
@@ -389,16 +464,40 @@ ${JSON.stringify(evidence, null, 2)}`;
     INSERT INTO stock_trade_plans (
       plan_id, business_date, execution_mode, status, model_version_id,
       evidence_hash, evidence_json, summary, market_regime, max_exposure_pct,
-      items_json, risk_audit_json, generated_by, expires_at, updated_at
+      items_json, risk_audit_json, generated_by, reviewed_by, review_note, reviewed_at, expires_at, updated_at
     )
     VALUES (
-      ${planId}, ${businessDate}::date, ${executionMode}, 'PENDING_REVIEW', ${evidence.modelVersionId},
+      ${planId}, ${businessDate}::date, ${executionMode}, ${initialStatus}, ${evidence.modelVersionId},
       ${evidenceHash}, ${sql.json(evidence as never)}, ${rawSummary.slice(0, 300)}, ${rawRegime},
       ${riskAudit.macroMaxExposurePct}, ${sql.json(finalItems as never)},
-      ${sql.json(riskAudit as never)}, ${opts.generatedBy ?? "schedule"},
+      ${sql.json({ ...riskAudit, modelUsed: planModelUsed, jevDecisions: jevMap } as never)},
+      ${opts.generatedBy ?? "schedule"},
+      ${autoApprovePaper ? "system:open-paper-auto" : null},
+      ${autoApprovePaper ? "开放式模拟验证自动放行（仍受 L1–L4 硬风控约束）" : null},
+      ${autoApprovePaper ? sql`now()` : null},
       now() + interval '24 hours', now()
     )
     ON CONFLICT (plan_id) DO UPDATE SET
+      status = CASE
+        WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
+          THEN EXCLUDED.status
+        ELSE stock_trade_plans.status
+      END,
+      reviewed_by = CASE
+        WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
+          THEN EXCLUDED.reviewed_by
+        ELSE stock_trade_plans.reviewed_by
+      END,
+      review_note = CASE
+        WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
+          THEN EXCLUDED.review_note
+        ELSE stock_trade_plans.review_note
+      END,
+      reviewed_at = CASE
+        WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
+          THEN EXCLUDED.reviewed_at
+        ELSE stock_trade_plans.reviewed_at
+      END,
       summary = EXCLUDED.summary,
       market_regime = EXCLUDED.market_regime,
       max_exposure_pct = EXCLUDED.max_exposure_pct,
@@ -408,6 +507,45 @@ ${JSON.stringify(evidence, null, 2)}`;
     RETURNING plan_id, to_char(business_date, 'YYYY-MM-DD') AS business_date, execution_mode, status,
               evidence_hash, summary, market_regime, max_exposure_pct, items_json, risk_audit_json, created_at
   `;
+
+  // Persist every single investment decision into stock_decision_logs for permanent study & review
+  for (const it of finalItems) {
+    const r = rankByInst.get(it.instrument);
+    const jev = jevMap[it.instrument];
+    const dType = it.riskBlocked
+      ? "RISK_BLOCKED"
+      : it.action === "BUY"
+        ? "BUY_DECISION"
+        : it.action === "SELL"
+          ? "SELL_DECISION"
+          : "HOLD_DECISION";
+    await recordDecisionLog({
+      decisionKey: `plan:${planId}:${it.instrument}:${it.action}`,
+      businessDate,
+      decisionType: dType,
+      planId,
+      instrument: it.instrument,
+      stockName: it.stockName,
+      sectorName: it.sectorName,
+      action: it.riskBlocked ? "RISK_BLOCKED" : it.action,
+      modelUsed: jev?.modelUsed ?? planModelUsed,
+      jevDecision: (jev ?? {}) as unknown as Record<string, unknown>,
+      quantRank: it.rank,
+      quantScore: it.quantScore,
+      sentimentScore: it.sentimentScore,
+      riskTemp,
+      evidence: {
+        evidenceHash,
+        macro: evidence.macro,
+        targetWeightPct: it.targetWeightPct,
+        priceBand: it.priceBand,
+        invalidationRule: it.invalidationRule,
+        candidateMeta: r?.meta_json ?? {},
+      },
+      reasoningMd: `${it.rationale}${jev?.rationale ? `\n\n**Qwen Jev 评估**：${jev.rationale}（信心 ${jev.convictionScore}/5 · 置信 ${(jev.confidence * 100).toFixed(0)}%）` : ""}\n\n**证伪条件**：${it.invalidationRule}`,
+      riskVerdict: it.riskBlocked ? "BLOCK" : riskAudit.macroMaxExposurePct < 85 ? "CAP" : "ALLOW",
+    });
+  }
 
   return saved!;
 }
@@ -422,7 +560,7 @@ export async function reviewTradePlan(opts: {
     SELECT plan_id, status FROM stock_trade_plans WHERE plan_id = ${opts.planId} LIMIT 1
   `;
   if (!existing) throw new Error("交易计划不存在");
-  if (existing.status !== "PENDING_REVIEW" && existing.status !== "DRAFT") {
+  if (existing.status !== "PENDING_REVIEW" && existing.status !== "DRAFT" && existing.status !== "AUTO_APPROVED") {
     throw new TradePlanStateError(`当前状态为 ${existing.status}，无法重复复核`);
   }
   const [updated] = await sql`
@@ -450,15 +588,16 @@ export async function executeTradePlanNow(opts: {
     SELECT plan_id, status, items_json FROM stock_trade_plans WHERE plan_id = ${opts.planId} LIMIT 1
   `;
   if (!plan) throw new Error("交易计划不存在");
-  if (plan.status !== "APPROVED" && plan.status !== "EXECUTING") {
-    throw new TradePlanStateError(`仅允许执行已批准 (APPROVED) 的交易计划，当前状态：${plan.status}`);
+  if (plan.status !== "APPROVED" && plan.status !== "AUTO_APPROVED" && plan.status !== "EXECUTING") {
+    throw new TradePlanStateError(`仅允许执行已批准 (APPROVED/AUTO_APPROVED) 的交易计划，当前状态：${plan.status}`);
   }
 
+  const prevStatus = plan.status;
   const activeItems = (plan.items_json || []).filter((i) => !i.riskBlocked && i.action === opts.side);
   await sql`UPDATE stock_trade_plans SET status = 'EXECUTING', updated_at = now() WHERE plan_id = ${opts.planId}`;
 
   try {
-    const result = await runQuantCli<Record<string, unknown>>([
+    const result = await runQuantCli<{ orders?: Array<Record<string, unknown>> }>([
       "execute",
       "--side",
       opts.side,
@@ -468,9 +607,30 @@ export async function executeTradePlanNow(opts: {
       JSON.stringify(activeItems),
     ]);
     await sql`UPDATE stock_trade_plans SET status = 'COMPLETED', updated_at = now() WHERE plan_id = ${opts.planId}`;
+
+    // Record execution fills/rejections directly into stock_decision_logs for complete auditability
+    for (const o of result.orders ?? []) {
+      const inst = String(o.instrument ?? "");
+      if (!inst) continue;
+      await recordDecisionLog({
+        decisionKey: `exec:${String(o.client_order_id ?? `${opts.planId}:${inst}:${opts.side}`)}`,
+        businessDate: String(o.business_date ?? beijingDate(Date.now())),
+        decisionType: "EXECUTION_RESULT",
+        planId: opts.planId,
+        clientOrderId: String(o.client_order_id ?? ""),
+        instrument: inst,
+        stockName: String(o.stock_name ?? inst),
+        action: opts.side,
+        modelUsed: "paper-five-level-executor",
+        reasoningMd: `执行状态 **${String(o.status)}** · ${String(o.urgency_stage ?? "NORMAL")}/${String(o.price_level ?? "")} · 委托 ${String(o.quantity)} 股 @ ¥${String(o.price)}，成交 ${String(o.filled_quantity ?? 0)} 股 @ ¥${String(o.average_fill_price ?? 0)}（费用 ¥${String(o.fee_total ?? 0)}）${o.error_message ? ` · 原因：${String(o.error_message)}` : ""}`,
+        riskVerdict: o.status === "REJECTED" ? "BLOCK" : "ALLOW",
+        executionResult: o,
+      });
+    }
+    await syncDecisionOutcomesFromLedger();
     return result;
   } catch (err) {
-    await sql`UPDATE stock_trade_plans SET status = 'APPROVED', updated_at = now() WHERE plan_id = ${opts.planId}`;
+    await sql`UPDATE stock_trade_plans SET status = ${prevStatus}, updated_at = now() WHERE plan_id = ${opts.planId}`;
     throw err;
   }
 }

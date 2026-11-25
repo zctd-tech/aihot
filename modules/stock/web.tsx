@@ -10,7 +10,8 @@ export const stockWebModule = defineWebModule({
       { to: "/stock", label: "投资洞察", icon: IconTrendUp, end: true },
       { to: "/stock/daily", label: "股市日报", icon: IconDoc },
       { to: "/stock/quant", label: "量化回测", icon: IconChart },
-      { to: "/stock/trading", label: "交易计划", icon: IconList },
+      { to: "/stock/trading", label: "开放验证", icon: IconList },
+      { to: "/stock/journal", label: "复盘学习", icon: IconDoc },
       { to: "/stock/telegraph", label: "实时电报", icon: IconRss },
       { to: "/stock/sectors", label: "投资板块", icon: IconChart },
       { to: "/stock/xwlb", label: "新闻联播", icon: IconMonitor },
@@ -22,7 +23,7 @@ export const stockWebModule = defineWebModule({
       to: "/stock",
       label: "A股",
       icon: IconTrendUp,
-      covers: ["/stock/daily", "/stock/quant", "/stock/trading", "/stock/telegraph", "/stock/sectors", "/stock/xwlb"],
+      covers: ["/stock/daily", "/stock/quant", "/stock/trading", "/stock/journal", "/stock/telegraph", "/stock/sectors", "/stock/xwlb"],
     },
   ],
 });

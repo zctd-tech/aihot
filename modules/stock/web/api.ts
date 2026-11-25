@@ -908,3 +908,152 @@ export async function toggleKillSwitchClient(
   if (!res.ok) throw new Error(json.message ?? `操作失败 (HTTP ${res.status})`);
   return { killSwitchActive: Boolean(json.killSwitchActive) };
 }
+
+// ── 开放式模拟验证 & 投资复盘学习档案类型与客户端接口（无需登录） ──────────
+
+export interface InvestmentLessonView {
+  tag: string;
+  title: string;
+  detail: string;
+  ruleUpdate: string;
+}
+
+export interface JevDecisionView {
+  modelUsed?: string;
+  protocol?: string;
+  actionChoice?: string;
+  riskVeto?: boolean;
+  convictionScore?: number;
+  confidence?: number;
+  probabilities?: { buy?: number; hold?: number; sell?: number; skip?: number };
+  rationale?: string;
+}
+
+export interface DecisionLogView {
+  id: number;
+  decisionKey: string;
+  businessDate: string;
+  decisionType: string;
+  planId: string | null;
+  clientOrderId: string | null;
+  instrument: string | null;
+  code: string;
+  stockName: string;
+  sectorName: string;
+  action: string;
+  modelUsed: string;
+  jevDecision: JevDecisionView;
+  quantRank: number | null;
+  quantScore: number | null;
+  sentimentScore: number | null;
+  riskTemp: number | null;
+  evidence: Record<string, unknown>;
+  reasoningMd: string;
+  riskVerdict: string;
+  executionResult: Record<string, unknown>;
+  outcomeStatus: string;
+  realizedReturn: number | null;
+  postReflection: string | null;
+  createdAt: string;
+}
+
+export interface InvestmentReviewView {
+  id: number;
+  reviewDate: string;
+  modelUsed: string;
+  headline: string;
+  dataSummary: Record<string, unknown>;
+  dailyReviewMd: string;
+  insightsMd: string;
+  lessons: InvestmentLessonView[];
+  nextDayFocus: string[];
+  decisionCount: number;
+  updatedAt: string;
+}
+
+export interface InvestmentJournalResponse {
+  today: string;
+  archive: Array<{
+    reviewDate: string;
+    headline: string;
+    modelUsed: string;
+    decisionCount: number;
+  }>;
+  review: InvestmentReviewView | null;
+  decisionStats: {
+    total: number;
+    wins: number;
+    losses: number;
+    blocked: number;
+    buyCount: number;
+    sellCount: number;
+  };
+  decisions: DecisionLogView[];
+}
+
+export async function openGeneratePlanClient(date?: string): Promise<Record<string, unknown>> {
+  const res = await fetch("/api/stock/open/plan", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(date ? { date } : {}),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
+  if (!res.ok) throw new Error(json.message ?? `计划生成失败 (HTTP ${res.status})`);
+  return json;
+}
+
+export async function openExecutePlanClient(
+  planId: string | undefined,
+  side: "BUY" | "SELL",
+): Promise<Record<string, unknown>> {
+  const res = await fetch("/api/stock/open/execute", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ planId, side }),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
+  if (!res.ok) throw new Error(json.message ?? `模拟执行失败 (HTTP ${res.status})`);
+  return json;
+}
+
+export async function openGenerateReviewClient(date?: string): Promise<Record<string, unknown>> {
+  const res = await fetch("/api/stock/open/review", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(date ? { date } : {}),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
+  if (!res.ok) throw new Error(json.message ?? `复盘生成失败 (HTTP ${res.status})`);
+  return json;
+}
+
+export async function openRunQuantClient(
+  body: { mode: "sentiment" | "train-rank" | "daily-pipeline"; forceTrain?: boolean },
+): Promise<Record<string, unknown>> {
+  const res = await fetch("/api/stock/open/quant", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
+  if (!res.ok) throw new Error(json.message ?? `流水线运行失败 (HTTP ${res.status})`);
+  return json;
+}
+
+export async function fetchDecisionLogsClient(params: {
+  q?: string;
+  action?: string;
+  outcome?: string;
+  date?: string;
+  limit?: number;
+}): Promise<DecisionLogView[]> {
+  const sp = new URLSearchParams();
+  if (params.q) sp.set("q", params.q);
+  if (params.action) sp.set("action", params.action);
+  if (params.outcome) sp.set("outcome", params.outcome);
+  if (params.date) sp.set("date", params.date);
+  if (params.limit) sp.set("limit", String(params.limit));
+  const res = await fetch(`/api/stock/decisions?${sp.toString()}`);
+  const json = (await res.json().catch(() => ({ items: [] }))) as { items?: DecisionLogView[] };
+  return Array.isArray(json.items) ? json.items : [];
+}

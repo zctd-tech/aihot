@@ -6,11 +6,10 @@ import type { Screen } from "@aihot/web/components/shell/screens";
 import { Badge } from "@aihot/web/components/ui/Badge";
 import { EmptyState } from "@aihot/web/components/ui/Page";
 import {
-  runQuantPipelineClient,
+  openRunQuantClient,
   type BacktestRunView,
   type QuantDashboardResponse,
 } from "./api";
-import { useStockAdmin } from "./layout";
 
 export const handle: Screen = { tab: "stock", name: "量化回测" };
 export { pageHeaders as headers } from "@aihot/web/lib/api.server";
@@ -74,7 +73,6 @@ function EquitySparkline({ curve }: { curve: BacktestRunView["equityCurve"] }) {
 
 export default function StockQuantPage() {
   const { quant } = useLoaderData<typeof loader>();
-  const admin = useStockAdmin();
   const revalidator = useRevalidator();
   const [runningMode, setRunningMode] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -85,12 +83,12 @@ export default function StockQuantPage() {
   const latestEval = quant.evaluations[0] ?? null;
 
   const triggerPipeline = async (mode: "daily-pipeline" | "train-rank" | "sentiment", forceTrain = false) => {
-    if (!admin.isAdmin || !admin.csrf || runningMode) return;
+    if (runningMode) return;
     setRunningMode(mode);
     setNotice(null);
     setErrMsg(null);
     try {
-      await runQuantPipelineClient(admin.csrf, { mode, forceTrain });
+      await openRunQuantClient({ mode, forceTrain });
       setNotice(`任务 ${mode} 执行完成，页面已刷新最新数据`);
       revalidator.revalidate();
     } catch (e) {
@@ -106,6 +104,7 @@ export default function StockQuantPage() {
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-ui-title-3 font-bold tracking-[-0.02em] text-ink">量化融合与策略回测</h1>
+            <Badge tone="ok">开放式验证 · 无需登录</Badge>
             <Badge tone="accent">LightGBM × XGBoost × Ranking-LSTM</Badge>
             {latestEval && (
               <Badge tone={latestEval.decision === "KEEP" ? "ok" : latestEval.decision === "RETRAIN" ? "hot" : "neutral"}>
@@ -121,26 +120,24 @@ export default function StockQuantPage() {
           </p>
         </div>
 
-        {admin.isAdmin && (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={Boolean(runningMode)}
-              onClick={() => void triggerPipeline("sentiment")}
-              className="rounded-control border border-line bg-surface px-3 py-1.5 text-ui-label font-medium text-ink-2 hover:text-ink disabled:opacity-50"
-            >
-              {runningMode === "sentiment" ? "打分中..." : "刷新情感快照"}
-            </button>
-            <button
-              type="button"
-              disabled={Boolean(runningMode)}
-              onClick={() => void triggerPipeline("daily-pipeline", true)}
-              className="rounded-control bg-accent px-3.5 py-1.5 text-ui-label font-medium text-accent-contrast disabled:opacity-50"
-            >
-              {runningMode === "daily-pipeline" ? "训练与排名中..." : "运行全量量化流水线"}
-            </button>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={Boolean(runningMode)}
+            onClick={() => void triggerPipeline("sentiment")}
+            className="rounded-control border border-line bg-surface px-3 py-1.5 text-ui-label font-medium text-ink-2 hover:text-ink disabled:opacity-50"
+          >
+            {runningMode === "sentiment" ? "打分中..." : "刷新情感快照"}
+          </button>
+          <button
+            type="button"
+            disabled={Boolean(runningMode)}
+            onClick={() => void triggerPipeline("daily-pipeline", true)}
+            className="rounded-control bg-accent px-3.5 py-1.5 text-ui-label font-medium text-accent-contrast disabled:opacity-50"
+          >
+            {runningMode === "daily-pipeline" ? "训练与排名中..." : "运行全量量化流水线"}
+          </button>
+        </div>
       </header>
 
       {notice && (

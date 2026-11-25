@@ -10,6 +10,11 @@ import {
   getDailyEditionPage,
   getLatestDailyEditionPublic,
 } from "../backend/daily-edition-service.ts";
+import {
+  generateDailyInvestmentReview,
+  getInvestmentJournalPage,
+  queryDecisionLogs,
+} from "../backend/investment-journal-service.ts";
 import { getOverviewData, generateSlotReport, ReportConflictError } from "../backend/report-service.ts";
 import { QuantBridgeBusyError, runQuantCli } from "../backend/quant-bridge.ts";
 import { getQuantDashboardData, getTradingConsoleData, toggleAccountKillSwitch } from "../backend/quant-console-service.ts";
@@ -270,6 +275,163 @@ export function registerStockRoutes(app: FastifyInstance): void {
   app.get("/api/stock/trading", async (_req, reply) => {
     const data = await getTradingConsoleData();
     return reply.header("Cache-Control", "no-cache").send(data);
+  });
+
+  app.get("/api/stock/journal", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const data = await getInvestmentJournalPage({
+      date: q.date && /^\d{4}-\d{2}-\d{2}$/.test(q.date) ? q.date : undefined,
+      q: q.q,
+      action: q.action,
+      outcome: q.outcome,
+    });
+    return reply.header("Cache-Control", "no-cache").send(data);
+  });
+
+  app.get("/api/stock/journal/:date", async (req, reply) => {
+    const { date } = req.params as { date: string };
+    const q = req.query as Record<string, string | undefined>;
+    const data = await getInvestmentJournalPage({
+      date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined,
+      q: q.q,
+      action: q.action,
+      outcome: q.outcome,
+    });
+    return reply.header("Cache-Control", "no-cache").send(data);
+  });
+
+  app.get("/api/stock/decisions", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const limit = q.limit ? Number(q.limit) : 80;
+    const items = await queryDecisionLogs({
+      q: q.q,
+      action: q.action,
+      outcome: q.outcome,
+      date: q.date,
+      limit: Number.isFinite(limit) ? limit : 80,
+    });
+    return reply.header("Cache-Control", "no-cache").send({ items });
+  });
+
+  app.get("/api/v1/stock/journal/latest", async (_req, reply) => {
+    for (const [k, v] of Object.entries(PUBLIC_API_CORS)) reply.header(k, v);
+    const data = await getInvestmentJournalPage({});
+    return reply.header("Cache-Control", "no-store").send({
+      data: {
+        review: data.review,
+        decisionStats: data.decisionStats,
+        recentDecisions: data.decisions.slice(0, 15),
+      },
+    });
+  });
+
+  app.get("/api/v1/stock/decisions", async (req, reply) => {
+    for (const [k, v] of Object.entries(PUBLIC_API_CORS)) reply.header(k, v);
+    const q = req.query as Record<string, string | undefined>;
+    const limit = q.limit ? Number(q.limit) : 50;
+    const items = await queryDecisionLogs({
+      q: q.q,
+      action: q.action,
+      outcome: q.outcome,
+      date: q.date,
+      limit: Number.isFinite(limit) ? limit : 50,
+    });
+    return reply.header("Cache-Control", "no-store").send({ data: items });
+  });
+
+  // ── 开放式模拟验证写接口（无需登录，严格限定 paper 模拟盘 + 冷却防刷） ────
+  const openActionCooldowns = new Map<string, number>();
+  const enforceOpenPaperGuard = (action: string, cooldownMs: number, reply: FastifyReply): boolean => {
+    reply.header("Cache-Control", "no-store");
+    if ((process.env.STOCK_EXECUTION_MODE ?? "paper").toLowerCase() === "live") {
+      reply.code(403).send({ error: "live_mode_protected", message: "当前为实盘模式，开放验证接口已禁用" });
+      return false;
+    }
+    const now = Date.now();
+    const last = openActionCooldowns.get(action) ?? 0;
+    const remainSec = Math.ceil((cooldownMs - (now - last)) / 1000);
+    if (now - last < cooldownMs && process.env.NODE_ENV !== "test") {
+      reply.code(429).send({ error: "rate_limited", message: `操作过于频繁，请 ${remainSec} 秒后重试` });
+      return false;
+    }
+    openActionCooldowns.set(action, now);
+    return true;
+  };
+
+  app.post("/api/stock/open/plan", async (req, reply) => {
+    if (!enforceOpenPaperGuard("open:plan", 15_000, reply)) return;
+    const body = (req.body ?? {}) as { date?: string };
+    try {
+      const plan = await generateEvidenceFrozenTradePlan({
+        businessDate: body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : undefined,
+        generatedBy: "open-arena",
+        attemptTag: `open:${Date.now()}`,
+      });
+      return { ok: true, plan };
+    } catch (error) {
+      return reply.code(500).send({ error: "plan_failed", message: error instanceof Error ? error.message : "交易计划生成失败" });
+    }
+  });
+
+  app.post("/api/stock/open/execute", async (req, reply) => {
+    if (!enforceOpenPaperGuard("open:execute", 10_000, reply)) return;
+    const body = (req.body ?? {}) as { planId?: string; side?: string };
+    const side = body.side === "SELL" ? "SELL" : "BUY";
+    try {
+      let planId = body.planId?.trim();
+      if (!planId) {
+        const trading = await getTradingConsoleData();
+        const runnable = trading.plans.find(
+          (p) => p.executionMode === "paper" && (p.status === "AUTO_APPROVED" || p.status === "APPROVED"),
+        );
+        if (!runnable) {
+          return reply.code(409).send({ error: "no_runnable_plan", message: "暂无可执行的模拟交易计划，请先生成今日计划" });
+        }
+        planId = runnable.planId;
+      }
+      const result = await executeTradePlanNow({ planId, side });
+      return { ok: true, planId, side, result };
+    } catch (error) {
+      if (error instanceof TradePlanStateError || error instanceof QuantBridgeBusyError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(500).send({ error: "exec_failed", message: error instanceof Error ? error.message : "模拟执行失败" });
+    }
+  });
+
+  app.post("/api/stock/open/review", async (req, reply) => {
+    if (!enforceOpenPaperGuard("open:review", 15_000, reply)) return;
+    const body = (req.body ?? {}) as { date?: string };
+    try {
+      const review = await generateDailyInvestmentReview({
+        reviewDate: body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : undefined,
+        attemptTag: `open:${Date.now()}`,
+      });
+      return { ok: true, review };
+    } catch (error) {
+      return reply.code(500).send({ error: "review_failed", message: error instanceof Error ? error.message : "每日复盘生成失败" });
+    }
+  });
+
+  app.post("/api/stock/open/quant", async (req, reply) => {
+    if (!enforceOpenPaperGuard("open:quant", 45_000, reply)) return;
+    const body = (req.body ?? {}) as { mode?: string; forceTrain?: boolean };
+    const mode = body.mode && ["sentiment", "daily-pipeline", "train-rank"].includes(body.mode)
+      ? body.mode
+      : "daily-pipeline";
+    const cliArgs = [mode];
+    if (body.forceTrain && (mode === "train-rank" || mode === "daily-pipeline")) {
+      cliArgs.push("--force-train");
+    }
+    try {
+      const result = await runQuantCli(cliArgs, { lockKey: mode, timeoutMs: 900_000 });
+      return { ok: true, mode, result };
+    } catch (error) {
+      if (error instanceof QuantBridgeBusyError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(500).send({ error: "quant_failed", message: error instanceof Error ? error.message : "量化流水线运行失败" });
+    }
   });
 
   /** 前端探测当前用户是否为 AIHOT 管理员（绝不泄露给共享缓存）。 */

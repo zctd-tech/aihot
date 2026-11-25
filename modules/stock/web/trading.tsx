@@ -1,20 +1,22 @@
 import { useState } from "react";
-import { useLoaderData, useRevalidator } from "react-router";
+import { Link, useLoaderData, useRevalidator } from "react-router";
 import { loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
 import type { Screen } from "@aihot/web/components/shell/screens";
 import { Badge } from "@aihot/web/components/ui/Badge";
 import { EmptyState } from "@aihot/web/components/ui/Page";
 import {
-  executeTradePlanClient,
-  generateTradePlanClient,
+  openExecutePlanClient,
+  openGeneratePlanClient,
+  openGenerateReviewClient,
   reviewTradePlanClient,
   toggleKillSwitchClient,
+  type JevDecisionView,
   type TradingConsoleResponse,
 } from "./api";
 import { useStockAdmin } from "./layout";
 
-export const handle: Screen = { tab: "stock", name: "交易计划" };
+export const handle: Screen = { tab: "stock", name: "开放验证" };
 
 export async function loader({ request }: { request: Request }) {
   const trading = await loadOr404<TradingConsoleResponse>("/api/stock/trading", { signal: request.signal });
@@ -23,8 +25,8 @@ export async function loader({ request }: { request: Request }) {
 
 export function meta() {
   return pageMeta({
-    title: "Agent 交易计划、风控与可审计执行",
-    description: "证据冻结型 Agent 交易计划、L1–L4 四层确定性风控门禁、实时五档模拟撮合与 FIFO 已实现净收益闭环。",
+    title: "开放式模拟验证台 · Qwen Jev 投资决策与可审计执行",
+    description: "无需登录的开放式 A 股模拟盘验证台：Qwen Jev 结构化决策、L1–L4 四层确定性风控门禁、实时五档模拟撮合与 FIFO 已实现净收益闭环。",
     path: "/stock/trading",
   });
 }
@@ -41,8 +43,10 @@ export default function StockTradingPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
-  const runAction = async (key: string, fn: () => Promise<unknown>, okMsg: string) => {
-    if (!admin.isAdmin || !admin.csrf || busy) return;
+  const isPaperMode = trading.systemExecutionMode.toLowerCase() === "paper";
+
+  const runOpenAction = async (key: string, fn: () => Promise<unknown>, okMsg: string) => {
+    if (busy) return;
     setBusy(key);
     setNotice(null);
     setErrMsg(null);
@@ -57,6 +61,11 @@ export default function StockTradingPage() {
     }
   };
 
+  const runAdminAction = async (key: string, fn: () => Promise<unknown>, okMsg: string) => {
+    if (!admin.isAdmin || !admin.csrf || busy) return;
+    await runOpenAction(key, fn, okMsg);
+  };
+
   const { account, realizedSummary } = trading;
 
   return (
@@ -64,22 +73,61 @@ export default function StockTradingPage() {
       <header className="flex flex-wrap items-start justify-between gap-4 border-b border-line pb-4">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-ui-title-3 font-bold tracking-[-0.02em] text-ink">交易计划、四层风控与审计台</h1>
-            <Badge tone="accent">模式：{trading.systemExecutionMode.toUpperCase()}（腾讯实时五档模拟）</Badge>
+            <h1 className="text-ui-title-3 font-bold tracking-[-0.02em] text-ink">开放式模拟验证台</h1>
+            <Badge tone="ok">无需登录 · 开放验证</Badge>
+            <Badge tone="accent">模式：{trading.systemExecutionMode.toUpperCase()} · Qwen Jev 驱动</Badge>
             {account.killSwitchActive && <Badge tone="hot">回撤熔断已激活</Badge>}
           </div>
           <p className="mt-1.5 text-ui-caption text-ink-3">
-            模型/Agent 仅基于冻结证据产出计划草案，四层风控与委托状态机由确定性后端强约束；收益严格按 FIFO 买卖闭环核算。
+            所有模拟盘决策由 Qwen Jev 引擎基于冻结证据自动生成并放行，全程受 L1–L4 硬风控与 T+1 五档实盘行情约束；每笔决策自动写入学习档案。
           </p>
         </div>
 
-        {admin.isAdmin && (
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to="/stock/journal"
+            className="rounded-control border border-line bg-surface px-3 py-1.5 text-ui-label font-medium text-ink-2 hover:text-ink"
+          >
+            每日复盘与决策档案 →
+          </Link>
+          {isPaperMode && (
+            <>
+              <button
+                type="button"
+                disabled={Boolean(busy)}
+                onClick={() =>
+                  void runOpenAction(
+                    "gen-review",
+                    () => openGenerateReviewClient(),
+                    "已用 Qwen 总结当日投资数据并生成每日复盘与投资心得（可在「复盘学习」查看）",
+                  )
+                }
+                className="rounded-control border border-line bg-surface px-3 py-1.5 text-ui-label font-medium text-ink-2 hover:text-ink disabled:opacity-50"
+              >
+                {busy === "gen-review" ? "复盘中..." : "生成今日复盘心得"}
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(busy)}
+                onClick={() =>
+                  void runOpenAction(
+                    "gen-plan",
+                    () => openGeneratePlanClient(),
+                    "已调用 Qwen Jev 引擎生成最新交易计划（AUTO_APPROVED），全部决策已写入学习档案",
+                  )
+                }
+                className="rounded-control bg-accent px-3.5 py-1.5 text-ui-label font-medium text-accent-contrast disabled:opacity-50"
+              >
+                {busy === "gen-plan" ? "Qwen 决策中..." : "生成今日交易计划"}
+              </button>
+            </>
+          )}
+          {admin.isAdmin && (
             <button
               type="button"
               disabled={Boolean(busy)}
               onClick={() =>
-                void runAction(
+                void runAdminAction(
                   "kill-switch",
                   () => toggleKillSwitchClient(admin.csrf!, !account.killSwitchActive, account.killSwitchActive ? "" : "管理员手动触发紧急锁仓"),
                   account.killSwitchActive ? "已解除账户熔断锁仓" : "已激活账户紧急熔断锁仓（阻断全部买入）",
@@ -87,24 +135,10 @@ export default function StockTradingPage() {
               }
               className="rounded-control border border-line bg-surface px-3 py-1.5 text-ui-label font-medium text-ink-2 hover:text-ink disabled:opacity-50"
             >
-              {account.killSwitchActive ? "解除熔断锁" : "触发紧急熔断"}
+              {account.killSwitchActive ? "解除熔断锁" : "紧急熔断"}
             </button>
-            <button
-              type="button"
-              disabled={Boolean(busy)}
-              onClick={() =>
-                void runAction(
-                  "gen-plan",
-                  () => generateTradePlanClient(admin.csrf!),
-                  "已基于最新冻结证据生成 Agent 交易计划草案（PENDING_REVIEW）",
-                )
-              }
-              className="rounded-control bg-accent px-3.5 py-1.5 text-ui-label font-medium text-accent-contrast disabled:opacity-50"
-            >
-              {busy === "gen-plan" ? "生成中..." : "生成今日交易计划"}
-            </button>
-          </div>
-        )}
+          )}
+        </div>
       </header>
 
       {notice && (
@@ -142,93 +176,96 @@ export default function StockTradingPage() {
         </div>
       </section>
 
-      {/* 2. Agent 交易计划与审批状态机 */}
+      {/* 2. Qwen Jev 证据冻结型交易计划 */}
       <section className="space-y-3">
-        <h2 className="text-ui-heading font-semibold text-ink">证据冻结型 Agent 交易计划（审批状态机）</h2>
+        <h2 className="text-ui-heading font-semibold text-ink">Qwen Jev 证据冻结型交易计划（模拟盘自动放行）</h2>
         {trading.plans.length === 0 ? (
-          <EmptyState title="暂无交易计划">完成量化排名后，每日 21:40 自动生成次日交易计划草案，也可由管理员手动触发。</EmptyState>
+          <EmptyState title="暂无交易计划">完成量化排名后，每日 21:40 自动生成次日交易计划并自动放行，也可直接点击上方按钮触发。</EmptyState>
         ) : (
           <div className="space-y-3">
-            {trading.plans.slice(0, 5).map((plan) => (
+            {trading.plans.slice(0, 5).map((plan) => {
+              const modelUsed = typeof plan.riskAudit?.modelUsed === "string" ? plan.riskAudit.modelUsed : null;
+              const jevMap = (plan.riskAudit?.jevDecisions ?? {}) as Record<string, JevDecisionView>;
+              const runnable = plan.status === "AUTO_APPROVED" || plan.status === "APPROVED";
+              return (
               <div key={plan.planId} className="rounded-card border border-line bg-surface p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft pb-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-ui-label font-bold text-ink">{plan.planId}</span>
-                    <Badge tone={plan.status === "APPROVED" || plan.status === "COMPLETED" ? "ok" : plan.status === "REJECTED" ? "hot" : "amber"}>
+                    <Badge tone={runnable || plan.status === "COMPLETED" ? "ok" : plan.status === "REJECTED" ? "hot" : "amber"}>
                       {plan.status}
                     </Badge>
+                    {modelUsed && <Badge tone="accent">{modelUsed}</Badge>}
                     <Badge tone="neutral">{plan.marketRegime} · L1 上限 {plan.maxExposurePct}%</Badge>
                     <span className="font-mono text-ui-caption-sm text-ink-4">Evidence #{plan.evidenceHash}</span>
                   </div>
 
-                  {admin.isAdmin && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {plan.status === "PENDING_REVIEW" && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={Boolean(busy)}
-                            onClick={() =>
-                              void runAction(
-                                `approve:${plan.planId}`,
-                                () => reviewTradePlanClient(admin.csrf!, plan.planId, "APPROVED", "管理员审批通过"),
-                                `计划 ${plan.planId} 已批准`,
-                              )
-                            }
-                            className="rounded-control bg-accent px-2.5 py-1 text-ui-caption font-medium text-accent-contrast disabled:opacity-50"
-                          >
-                            批准计划
-                          </button>
-                          <button
-                            type="button"
-                            disabled={Boolean(busy)}
-                            onClick={() =>
-                              void runAction(
-                                `reject:${plan.planId}`,
-                                () => reviewTradePlanClient(admin.csrf!, plan.planId, "REJECTED", "管理员驳回"),
-                                `计划 ${plan.planId} 已驳回`,
-                              )
-                            }
-                            className="rounded-control border border-line px-2.5 py-1 text-ui-caption text-ink-2 hover:text-ink disabled:opacity-50"
-                          >
-                            驳回
-                          </button>
-                        </>
-                      )}
-                      {plan.status === "APPROVED" && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={Boolean(busy)}
-                            onClick={() =>
-                              void runAction(
-                                `exec-buy:${plan.planId}`,
-                                () => executeTradePlanClient(admin.csrf!, plan.planId, "BUY"),
-                                `计划 ${plan.planId} 模拟买入窗口已执行`,
-                              )
-                            }
-                            className="rounded-control bg-accent px-2.5 py-1 text-ui-caption font-medium text-accent-contrast disabled:opacity-50"
-                          >
-                            执行买入窗（Paper）
-                          </button>
-                          <button
-                            type="button"
-                            disabled={Boolean(busy)}
-                            onClick={() =>
-                              void runAction(
-                                `exec-sell:${plan.planId}`,
-                                () => executeTradePlanClient(admin.csrf!, plan.planId, "SELL"),
-                                `计划 ${plan.planId} 模拟卖出窗口已执行`,
-                              )
-                            }
-                            className="rounded-control border border-line px-2.5 py-1 text-ui-caption text-ink-2 hover:text-ink disabled:opacity-50"
-                          >
-                            执行卖出窗（Paper）
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {admin.isAdmin && plan.status === "PENDING_REVIEW" && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={Boolean(busy)}
+                          onClick={() =>
+                            void runAdminAction(
+                              `approve:${plan.planId}`,
+                              () => reviewTradePlanClient(admin.csrf!, plan.planId, "APPROVED", "管理员审批通过"),
+                              `计划 ${plan.planId} 已批准`,
+                            )
+                          }
+                          className="rounded-control bg-accent px-2.5 py-1 text-ui-caption font-medium text-accent-contrast disabled:opacity-50"
+                        >
+                          批准计划
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(busy)}
+                          onClick={() =>
+                            void runAdminAction(
+                              `reject:${plan.planId}`,
+                              () => reviewTradePlanClient(admin.csrf!, plan.planId, "REJECTED", "管理员驳回"),
+                              `计划 ${plan.planId} 已驳回`,
+                            )
+                          }
+                          className="rounded-control border border-line px-2.5 py-1 text-ui-caption text-ink-2 hover:text-ink disabled:opacity-50"
+                        >
+                          驳回
+                        </button>
+                      </>
+                    )}
+                    {isPaperMode && runnable && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={Boolean(busy)}
+                          onClick={() =>
+                            void runOpenAction(
+                              `exec-buy:${plan.planId}`,
+                              () => openExecutePlanClient(plan.planId, "BUY"),
+                              `计划 ${plan.planId} 模拟买入窗口已执行，执行回执已写入决策学习档案`,
+                            )
+                          }
+                          className="rounded-control bg-accent px-2.5 py-1 text-ui-caption font-medium text-accent-contrast disabled:opacity-50"
+                        >
+                          {busy === `exec-buy:${plan.planId}` ? "买入撮合中..." : "执行模拟买入窗"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(busy)}
+                          onClick={() =>
+                            void runOpenAction(
+                              `exec-sell:${plan.planId}`,
+                              () => openExecutePlanClient(plan.planId, "SELL"),
+                              `计划 ${plan.planId} 模拟卖出窗口已执行，FIFO 结算结果已回写学习档案`,
+                            )
+                          }
+                          className="rounded-control border border-line px-2.5 py-1 text-ui-caption text-ink-2 hover:text-ink disabled:opacity-50"
+                        >
+                          {busy === `exec-sell:${plan.planId}` ? "卖出撮合中..." : "执行模拟卖出窗"}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
 
                 <p className="mt-2.5 text-ui-caption text-ink-2">{plan.summary}</p>
@@ -242,11 +279,13 @@ export default function StockTradingPage() {
                           <th className="py-1.5 px-2 font-medium">标的 / 排名</th>
                           <th className="py-1.5 px-2 text-right font-medium">目标仓位</th>
                           <th className="py-1.5 px-2 font-medium">限价带</th>
-                          <th className="py-1.5 pl-2 font-medium">依据与证伪条件</th>
+                          <th className="py-1.5 pl-2 font-medium">Qwen Jev 判别 · 依据与证伪</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {plan.items.map((it) => (
+                        {plan.items.map((it) => {
+                          const jev = jevMap[it.instrument];
+                          return (
                           <tr key={`${plan.planId}-${it.instrument}`} className="border-b border-line-soft last:border-0">
                             <td className="py-2 pr-2">
                               <Badge tone={it.riskBlocked ? "hot" : it.action === "BUY" ? "accent" : "neutral"}>
@@ -262,17 +301,27 @@ export default function StockTradingPage() {
                             <td className="num py-2 px-2 text-right font-semibold text-ink">{it.targetWeightPct}%</td>
                             <td className="py-2 px-2 text-ui-caption-sm text-ink-3">{it.priceBand}</td>
                             <td className="py-2 pl-2 text-ui-caption-sm text-ink-2">
+                              {jev?.actionChoice && (
+                                <div className="mb-1 flex flex-wrap items-center gap-1.5 text-accent">
+                                  <span className="font-mono font-semibold">
+                                    Jev={jev.actionChoice} · 信心 {jev.convictionScore ?? "-"}/5 · 置信 {jev.confidence !== undefined ? `${(Number(jev.confidence) * 100).toFixed(0)}%` : "-"}
+                                  </span>
+                                  {jev.rationale && <span className="text-ink-3">({jev.rationale})</span>}
+                                </div>
+                              )}
                               <div>{it.rationale}</div>
                               <div className="mt-0.5 text-ink-4">证伪：{it.invalidationRule}</div>
                             </td>
                           </tr>
-                        ))}
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
