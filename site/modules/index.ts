@@ -2,6 +2,7 @@
 // it has an entry for: here for its addresses (module.ts), in server.ts for its backend, in web.ts for its
 // pages' parts. Each list keeps the order its entries appear in on the site.
 import type { ModuleDeclaration } from "@aihot/contracts/modules";
+import { indieModule } from "@aihot/indie/module";
 import { stockModule } from "@aihot/stock/module";
 
-export const MODULES: readonly ModuleDeclaration[] = [stockModule];
+export const MODULES: readonly ModuleDeclaration[] = [stockModule, indieModule];
