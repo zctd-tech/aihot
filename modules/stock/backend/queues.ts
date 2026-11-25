@@ -21,21 +21,37 @@ export interface DailyEditionGenerateJob {
   attemptTag?: string;
 }
 
+export interface QuantPipelineJob {
+  mode: "collect" | "sentiment" | "train-rank" | "daily-pipeline" | "settle-review";
+  forceTrain?: boolean;
+}
+
+export interface TradePlanGenerateJob {
+  businessDate: string;
+  attemptTag?: string;
+}
+
 let telegraphRunner: ((data: TelegraphAnalyzeJob[]) => Promise<unknown>) | null = null;
 let xwlbRunner: ((data: XwlbAnalyzeJob[]) => Promise<unknown>) | null = null;
 let reportRunner: ((data: ReportGenerateJob[]) => Promise<unknown>) | null = null;
 let dailyRunner: ((data: DailyEditionGenerateJob[]) => Promise<unknown>) | null = null;
+let quantRunner: ((data: QuantPipelineJob[]) => Promise<unknown>) | null = null;
+let tradePlanRunner: ((data: TradePlanGenerateJob[]) => Promise<unknown>) | null = null;
 
 export function bindStockQueueRunners(runners: {
   telegraph: (data: TelegraphAnalyzeJob[]) => Promise<unknown>;
   xwlb: (data: XwlbAnalyzeJob[]) => Promise<unknown>;
   report: (data: ReportGenerateJob[]) => Promise<unknown>;
   daily: (data: DailyEditionGenerateJob[]) => Promise<unknown>;
+  quant?: (data: QuantPipelineJob[]) => Promise<unknown>;
+  tradePlan?: (data: TradePlanGenerateJob[]) => Promise<unknown>;
 }): void {
   telegraphRunner = runners.telegraph;
   xwlbRunner = runners.xwlb;
   reportRunner = runners.report;
   dailyRunner = runners.daily;
+  quantRunner = runners.quant ?? null;
+  tradePlanRunner = runners.tradePlan ?? null;
 }
 
 export const stockTelegraphQueue = defineQueue<TelegraphAnalyzeJob>({
@@ -75,5 +91,25 @@ export const stockDailyQueue = defineQueue<DailyEditionGenerateJob>({
   run: async (items) => {
     if (!dailyRunner) throw new Error("stockDailyQueue runner not bound");
     return dailyRunner(items);
+  },
+});
+
+export const stockQuantPipelineQueue = defineQueue<QuantPipelineJob>({
+  name: "stock.quant-pipeline",
+  options: { policy: "singleton", retryLimit: 1, retryDelay: 120, expireInSeconds: 1800 },
+  worker: { batchSize: 1, pollingIntervalSeconds: 15 },
+  run: async (items) => {
+    if (!quantRunner) throw new Error("stockQuantPipelineQueue runner not bound");
+    return quantRunner(items);
+  },
+});
+
+export const stockTradePlanQueue = defineQueue<TradePlanGenerateJob>({
+  name: "stock.trade-plan",
+  options: { policy: "singleton", retryLimit: 1, retryDelay: 60, expireInSeconds: 600 },
+  worker: { batchSize: 1, pollingIntervalSeconds: 10 },
+  run: async (items) => {
+    if (!tradePlanRunner) throw new Error("stockTradePlanQueue runner not bound");
+    return tradePlanRunner(items);
   },
 });

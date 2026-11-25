@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aihot-stock-quant"
+version = "0.1.0"
+description = "Quantitative data lake, calibrated sentiment, LightGBM + Ranking-LSTM ensemble, T+1 backtest and auditable execution sidecar for AIHOT stock module"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "pyarrow>=18",
+    "lightgbm>=4.5",
+    "xgboost>=2.1",
+    "torch>=2.5",
+    "scikit-learn>=1.5",
+    "scipy>=1.14",
+    "baostock>=0.9.4",
+    "psycopg[binary]>=3.2",
+    "requests>=2.32",
+]
+
+[project.scripts]
+aihot-quant = "aihot_quant.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "."}
+
+[tool.setuptools.packages.find]
+include = ["aihot_quant*"]

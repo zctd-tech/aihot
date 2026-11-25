@@ -1,0 +1,20 @@
+CREATE TABLE IF NOT EXISTS stock_prediction_ranks (
+  id BIGSERIAL PRIMARY KEY,
+  model_version_id BIGINT NOT NULL REFERENCES stock_model_versions(id) ON DELETE CASCADE,
+  model_id TEXT NOT NULL,
+  prediction_date DATE NOT NULL,
+  execution_date DATE NOT NULL,
+  instrument TEXT NOT NULL,
+  stock_name TEXT NOT NULL DEFAULT '',
+  rank INTEGER NOT NULL,
+  score DOUBLE PRECISION NOT NULL,
+  expected_return DOUBLE PRECISION NOT NULL DEFAULT 0,
+  up_prob DOUBLE PRECISION NOT NULL DEFAULT 0.5,
+  downside_quantile DOUBLE PRECISION NOT NULL DEFAULT 0,
+  sentiment_score DOUBLE PRECISION NOT NULL DEFAULT 0,
+  sector_name TEXT NOT NULL DEFAULT '',
+  realized_label DOUBLE PRECISION,
+  meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (model_version_id, prediction_date, instrument)
+);

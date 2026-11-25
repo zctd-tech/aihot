@@ -1,0 +1,15 @@
+CREATE TABLE IF NOT EXISTS stock_sentiment_scores (
+  id BIGSERIAL PRIMARY KEY,
+  event_id BIGINT NOT NULL REFERENCES stock_event_facts(id) ON DELETE CASCADE,
+  model_id TEXT NOT NULL,
+  role_mode TEXT NOT NULL DEFAULT 'ACTIVE',
+  p_pos DOUBLE PRECISION NOT NULL,
+  p_neu DOUBLE PRECISION NOT NULL,
+  p_neg DOUBLE PRECISION NOT NULL,
+  sentiment_score DOUBLE PRECISION NOT NULL,
+  calibrated_conf DOUBLE PRECISION NOT NULL,
+  entropy DOUBLE PRECISION NOT NULL,
+  abstained BOOLEAN NOT NULL DEFAULT false,
+  scored_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (event_id, model_id)
+);

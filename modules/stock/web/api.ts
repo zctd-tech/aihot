@@ -606,3 +606,305 @@ export async function streamAnalyzeTelegraphClient(
     }
   }
 }
+
+// ── 量化融合、策略回测、Agent 交易计划与审计台类型与接口 ────────────────────
+
+export interface QuantModelVersionView {
+  id: number;
+  modelId: string;
+  algorithm: string;
+  featureSet: string;
+  roleMode: string;
+  ensembleWeight: number;
+  contractHash: string;
+  metrics: Record<string, unknown>;
+  updatedAt: string;
+}
+
+export interface QuantRankingRowView {
+  rank: number;
+  instrument: string;
+  code: string;
+  stockName: string;
+  sectorName: string;
+  score: number;
+  expectedReturn: number;
+  upProb: number;
+  downsideQuantile: number;
+  sentimentScore: number;
+  meta: Record<string, unknown>;
+}
+
+export interface BacktestRunView {
+  backtestId: string;
+  sourceKind: string;
+  modelId: string;
+  strategyName: string;
+  initialCash: number;
+  testStart: string | null;
+  testEnd: string | null;
+  closedTrades: number;
+  grossProfit: number;
+  grossReturn: number;
+  netProfit: number;
+  netReturn: number;
+  maxDrawdown: number;
+  winRate: number;
+  rankIc: number;
+  avgHoldingDays: number;
+  summary: Record<string, unknown>;
+  equityCurve: Array<{ date: string; equity: number; realizedGrossEquity: number; realizedNetEquity: number; positions: number }>;
+  createdAt: string;
+}
+
+export interface QuantDashboardResponse {
+  predictionDate: string | null;
+  executionDate: string | null;
+  models: QuantModelVersionView[];
+  rankings: QuantRankingRowView[];
+  backtests: BacktestRunView[];
+  sentiment: {
+    models: Array<{
+      modelId: string;
+      roleMode: string;
+      totalScored: number;
+      avgScore: number;
+      avgConf: number;
+      abstainedCount: number;
+    }>;
+    riskOnlyAlerts: Array<{
+      id: number;
+      sourceType: string;
+      publishedAt: string;
+      title: string;
+      instruments: string[];
+    }>;
+  };
+  evaluations: Array<{
+    business_key: string;
+    model_id: string;
+    business_date: string;
+    observations: number;
+    window_observations: number;
+    positive_period_ratio: number | null;
+    total_gross_return: number | null;
+    total_net_return: number | null;
+    max_drawdown: number | null;
+    avg_rank_ic: number | null;
+    decision: string;
+    reason: string;
+    retrain_status: string;
+  }>;
+  recentTasks: Array<{
+    businessKey: string;
+    taskType: string;
+    businessDate: string;
+    status: string;
+    startedAt: string;
+    finishedAt: string | null;
+    quality: Record<string, unknown>;
+    errorMessage: string | null;
+  }>;
+}
+
+export interface TradePlanItemView {
+  instrument: string;
+  code: string;
+  stockName: string;
+  sectorName: string;
+  action: "BUY" | "SELL" | "HOLD";
+  executionWindow: "MORNING_SELL" | "AFTERNOON_BUY";
+  targetWeightPct: number;
+  priceBand: string;
+  rank: number | null;
+  quantScore: number | null;
+  downsideQ10: number | null;
+  sentimentScore: number | null;
+  rationale: string;
+  invalidationRule: string;
+  riskBlocked?: boolean;
+}
+
+export interface TradePlanView {
+  planId: string;
+  businessDate: string;
+  executionMode: string;
+  status: string;
+  evidenceHash: string;
+  summary: string;
+  marketRegime: string;
+  maxExposurePct: number;
+  items: TradePlanItemView[];
+  riskAudit: Record<string, unknown>;
+  generatedBy: string;
+  reviewedBy: string | null;
+  reviewNote: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+}
+
+export interface TradingConsoleResponse {
+  systemExecutionMode: string;
+  account: {
+    accountKey: string;
+    executionMode: string;
+    initialCash: number;
+    availableCash: number;
+    marketValue: number;
+    totalEquity: number;
+    killSwitchActive: boolean;
+    killSwitchReason: string | null;
+    config: Record<string, unknown>;
+    updatedAt: string;
+  };
+  realizedSummary: {
+    closedTrades: number;
+    winRate: number;
+    grossProfit: number;
+    netProfit: number;
+    totalFees: number;
+  };
+  positions: Array<{
+    instrument: string;
+    code: string;
+    stockName: string;
+    quantity: number;
+    availableQuantity: number;
+    avgCost: number;
+    lastPrice: number;
+    marketValue: number;
+    unrealizedPct: number;
+    buyDate: string;
+    planId: string | null;
+    rankGraceUsed: boolean;
+  }>;
+  plans: TradePlanView[];
+  riskEvents: Array<{
+    id: number;
+    businessDate: string;
+    planId: string | null;
+    layer: string;
+    ruleCode: string;
+    severity: string;
+    action: string;
+    instrument: string | null;
+    message: string;
+    createdAt: string;
+  }>;
+  orderAttempts: Array<{
+    clientOrderId: string;
+    planId: string | null;
+    executionMode: string;
+    businessDate: string;
+    instrument: string;
+    code: string;
+    stockName: string;
+    side: string;
+    quantity: number;
+    filledQuantity: number;
+    price: number;
+    averageFillPrice: number;
+    urgencyStage: string;
+    priceLevel: string;
+    status: string;
+    brokerOrderId: string | null;
+    feeTotal: number;
+    errorMessage: string | null;
+    createdAt: string;
+  }>;
+  realizedTrades: Array<{
+    trade_key: string;
+    instrument: string;
+    stock_name: string;
+    buy_date: string;
+    sell_date: string;
+    quantity: number;
+    buy_price: number;
+    sell_price: number;
+    buy_fee: number;
+    sell_fee: number;
+    cost_basis: number;
+    sell_amount: number;
+    gross_profit: number;
+    net_profit: number;
+    gross_return: number;
+    net_return: number;
+    holding_days: number;
+  }>;
+}
+
+export async function runQuantPipelineClient(
+  csrf: string,
+  body: { mode: "collect" | "sentiment" | "train-rank" | "daily-pipeline" | "settle-review"; forceTrain?: boolean },
+): Promise<Record<string, unknown>> {
+  const res = await fetch("/api/stock/admin/quant/run", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
+  if (!res.ok) throw new Error(json.message ?? `运行失败 (HTTP ${res.status})`);
+  return json;
+}
+
+export async function generateTradePlanClient(csrf: string, date?: string): Promise<Record<string, unknown>> {
+  const res = await fetch("/api/stock/admin/plans/generate", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
+    body: JSON.stringify(date ? { date } : {}),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
+  if (!res.ok) throw new Error(json.message ?? `计划生成失败 (HTTP ${res.status})`);
+  return json;
+}
+
+export async function reviewTradePlanClient(
+  csrf: string,
+  planId: string,
+  decision: "APPROVED" | "REJECTED",
+  note?: string,
+): Promise<Record<string, unknown>> {
+  const res = await fetch(`/api/stock/admin/plans/${encodeURIComponent(planId)}/review`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
+    body: JSON.stringify({ decision, note }),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
+  if (!res.ok) throw new Error(json.message ?? `复核失败 (HTTP ${res.status})`);
+  return json;
+}
+
+export async function executeTradePlanClient(
+  csrf: string,
+  planId: string,
+  side: "BUY" | "SELL",
+): Promise<Record<string, unknown>> {
+  const res = await fetch(`/api/stock/admin/plans/${encodeURIComponent(planId)}/execute`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
+    body: JSON.stringify({ side }),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
+  if (!res.ok) throw new Error(json.message ?? `执行失败 (HTTP ${res.status})`);
+  return json;
+}
+
+export async function toggleKillSwitchClient(
+  csrf: string,
+  active: boolean,
+  reason?: string,
+): Promise<{ killSwitchActive: boolean }> {
+  const res = await fetch("/api/stock/admin/trading/kill-switch", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
+    body: JSON.stringify({ active, reason }),
+  });
+  const json = (await res.json().catch(() => ({}))) as { killSwitchActive?: boolean; message?: string };
+  if (!res.ok) throw new Error(json.message ?? `操作失败 (HTTP ${res.status})`);
+  return { killSwitchActive: Boolean(json.killSwitchActive) };
+}

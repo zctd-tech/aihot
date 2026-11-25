@@ -1,0 +1,21 @@
+CREATE TABLE IF NOT EXISTS stock_trade_plans (
+  plan_id TEXT PRIMARY KEY,
+  business_date DATE NOT NULL,
+  execution_mode TEXT NOT NULL DEFAULT 'paper',
+  status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+  model_version_id BIGINT REFERENCES stock_model_versions(id) ON DELETE SET NULL,
+  evidence_hash TEXT NOT NULL,
+  evidence_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  summary TEXT NOT NULL DEFAULT '',
+  market_regime TEXT NOT NULL DEFAULT '',
+  max_exposure_pct DOUBLE PRECISION NOT NULL DEFAULT 60,
+  items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  risk_audit_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  generated_by TEXT NOT NULL DEFAULT 'schedule',
+  reviewed_by TEXT,
+  review_note TEXT,
+  reviewed_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

@@ -1,0 +1,22 @@
+CREATE TABLE IF NOT EXISTS stock_backtest_runs (
+  backtest_id TEXT PRIMARY KEY,
+  source_kind TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  model_version_id BIGINT REFERENCES stock_model_versions(id) ON DELETE SET NULL,
+  strategy_name TEXT NOT NULL,
+  initial_cash DOUBLE PRECISION NOT NULL,
+  test_start DATE,
+  test_end DATE,
+  closed_trades INTEGER NOT NULL DEFAULT 0,
+  gross_profit DOUBLE PRECISION NOT NULL DEFAULT 0,
+  gross_return DOUBLE PRECISION NOT NULL DEFAULT 0,
+  net_profit DOUBLE PRECISION NOT NULL DEFAULT 0,
+  net_return DOUBLE PRECISION NOT NULL DEFAULT 0,
+  max_drawdown DOUBLE PRECISION NOT NULL DEFAULT 0,
+  win_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
+  rank_ic DOUBLE PRECISION NOT NULL DEFAULT 0,
+  avg_holding_days DOUBLE PRECISION NOT NULL DEFAULT 0,
+  summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  equity_curve_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

@@ -11,6 +11,8 @@ import {
   getLatestDailyEditionPublic,
 } from "../backend/daily-edition-service.ts";
 import { getOverviewData, generateSlotReport, ReportConflictError } from "../backend/report-service.ts";
+import { QuantBridgeBusyError, runQuantCli } from "../backend/quant-bridge.ts";
+import { getQuantDashboardData, getTradingConsoleData, toggleAccountKillSwitch } from "../backend/quant-console-service.ts";
 import { getCrossLinkedMarketSignals } from "../backend/resonance-service.ts";
 import { getSectorDetail, getSectorRanking, listAllSectors, upsertSector } from "../backend/sector-service.ts";
 import { fetchTencentQuotes } from "../backend/tencent-quote-fetcher.ts";
@@ -21,6 +23,12 @@ import {
   streamAnalyzeTelegraph,
   TelegraphConflictError,
 } from "../backend/telegraph-service.ts";
+import {
+  executeTradePlanNow,
+  generateEvidenceFrozenTradePlan,
+  reviewTradePlan,
+  TradePlanStateError,
+} from "../backend/trade-plan-service.ts";
 import type { ReportSlot, SectorWindow, TelegraphLevel } from "../backend/types.ts";
 import {
   analyzeXwlbDay,
@@ -240,6 +248,30 @@ export function registerStockRoutes(app: FastifyInstance): void {
     return reply.header("Cache-Control", "no-store").send({ data });
   });
 
+  app.get("/api/stock/quant", async (_req, reply) => {
+    const data = await getQuantDashboardData();
+    return reply.header("Cache-Control", "public, max-age=30").send(data);
+  });
+
+  app.get("/api/v1/stock/quant/latest", async (_req, reply) => {
+    for (const [k, v] of Object.entries(PUBLIC_API_CORS)) reply.header(k, v);
+    const data = await getQuantDashboardData();
+    return reply.header("Cache-Control", "no-store").send({
+      data: {
+        predictionDate: data.predictionDate,
+        executionDate: data.executionDate,
+        top10: data.rankings.slice(0, 10),
+        models: data.models,
+        evaluations: data.evaluations.slice(0, 2),
+      },
+    });
+  });
+
+  app.get("/api/stock/trading", async (_req, reply) => {
+    const data = await getTradingConsoleData();
+    return reply.header("Cache-Control", "no-cache").send(data);
+  });
+
   /** 前端探测当前用户是否为 AIHOT 管理员（绝不泄露给共享缓存）。 */
   app.get("/api/stock/admin/session", async (req, reply) => {
     reply.header("Cache-Control", "private, no-store");
@@ -393,5 +425,94 @@ export function registerStockRoutes(app: FastifyInstance): void {
     }
     const saved = await upsertSector(`admin:${admin.userId ?? admin.name}`, parsed.data, req.id);
     return { sector: saved };
+  });
+
+  // ── 量化流水线、Agent 交易计划与模拟/受控执行管理员写接口 ──────────────────
+
+  app.post("/api/stock/admin/quant/run", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const body = (req.body ?? {}) as { mode?: string; forceTrain?: boolean };
+    const mode = body.mode && ["collect", "sentiment", "train-rank", "daily-pipeline", "settle-review"].includes(body.mode)
+      ? body.mode
+      : "daily-pipeline";
+    const cliArgs = [mode];
+    if (body.forceTrain && (mode === "train-rank" || mode === "daily-pipeline")) {
+      cliArgs.push("--force-train");
+    }
+    try {
+      const result = await runQuantCli(cliArgs, { lockKey: mode, timeoutMs: 900_000 });
+      return { ok: true, mode, result };
+    } catch (error) {
+      if (error instanceof QuantBridgeBusyError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(500).send({ error: "quant_failed", message: error instanceof Error ? error.message : "量化任务执行失败" });
+    }
+  });
+
+  app.post("/api/stock/admin/plans/generate", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const body = (req.body ?? {}) as { date?: string };
+    try {
+      const plan = await generateEvidenceFrozenTradePlan({
+        businessDate: body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : undefined,
+        generatedBy: "admin",
+        attemptTag: `admin:${Date.now()}`,
+      });
+      return { plan };
+    } catch (error) {
+      return reply.code(500).send({ error: "plan_failed", message: error instanceof Error ? error.message : "交易计划生成失败" });
+    }
+  });
+
+  app.post("/api/stock/admin/plans/:planId/review", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const { planId } = req.params as { planId: string };
+    const body = (req.body ?? {}) as { decision?: string; note?: string };
+    if (body.decision !== "APPROVED" && body.decision !== "REJECTED") {
+      return reply.code(400).send({ error: "invalid_request", message: "decision 必须为 APPROVED 或 REJECTED" });
+    }
+    try {
+      const updated = await reviewTradePlan({
+        planId,
+        decision: body.decision,
+        reviewedBy: `admin:${admin.name}`,
+        note: body.note,
+      });
+      return { plan: updated };
+    } catch (error) {
+      if (error instanceof TradePlanStateError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(400).send({ error: "review_failed", message: error instanceof Error ? error.message : "复核失败" });
+    }
+  });
+
+  app.post("/api/stock/admin/plans/:planId/execute", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const { planId } = req.params as { planId: string };
+    const body = (req.body ?? {}) as { side?: string };
+    const side = body.side === "SELL" ? "SELL" : "BUY";
+    try {
+      const result = await executeTradePlanNow({ planId, side });
+      return { ok: true, result };
+    } catch (error) {
+      if (error instanceof TradePlanStateError || error instanceof QuantBridgeBusyError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(500).send({ error: "exec_failed", message: error instanceof Error ? error.message : "执行失败" });
+    }
+  });
+
+  app.post("/api/stock/admin/trading/kill-switch", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const body = (req.body ?? {}) as { active?: boolean; reason?: string };
+    const state = await toggleAccountKillSwitch(Boolean(body.active), body.reason ?? null);
+    return state;
   });
 }

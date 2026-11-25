@@ -13,6 +13,8 @@ import { ensureStandardSectors, resetSectorSeedCache, STANDARD_SECTORS } from ".
 import { getSectorDetail, getSectorRanking } from "../backend/sector-service.ts";
 import { saveTelegraphs, listTelegraphs } from "../backend/telegraph-service.ts";
 import { parseTencentQuoteText, toTencentPrefixedCode } from "../backend/tencent-quote-fetcher.ts";
+import { computeMacroExposureCap, evaluateTradePlanRisk } from "../backend/risk-engine.ts";
+import { generateEvidenceFrozenTradePlan, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
 import { splitManualXwlbText } from "../backend/xwlb-fetcher.ts";
 import { shouldTriggerXwlbAnalysis } from "../backend/xwlb-service.ts";
 
@@ -376,4 +378,92 @@ test("daily divergence baseline distinguishes positive resonance from negative d
   assert.equal(bear.baseline.baseDivergenceDirection, "反向背离");
   assert.ok(bear.baseline.baseDivergenceScore <= -40, `expected <= -40, got ${bear.baseline.baseDivergenceScore}`);
   assert.equal(bear.sectorBaselineMatrix[0]!.status, "反向背离");
+});
+
+test("four-layer deterministic risk firewall enforces macro cap, RISK_ONLY veto, concentration and kill-switch", () => {
+  // L1 ice-point lock
+  const ice = computeMacroExposureCap({ riskAppetiteScore: 18, breakRate: 48, dtCount: 60, killSwitchActive: false });
+  assert.equal(ice.maxExposurePct, 20);
+  assert.equal(ice.label, "冰点防御");
+
+  // L3 kill-switch lock
+  const killed = computeMacroExposureCap({ riskAppetiteScore: 80, breakRate: 10, dtCount: 1, killSwitchActive: true, killSwitchReason: "月度回撤触及 -8%" });
+  assert.equal(killed.maxExposurePct, 0);
+
+  // L1-L4 combined audit
+  const audit = evaluateTradePlanRisk({
+    businessDate: "2026-11-25",
+    planId: "plan_test_001",
+    macro: { riskAppetiteScore: 65, breakRate: 18, dtCount: 3, killSwitchActive: false },
+    allowedPrefixes: ["SH60", "SZ00"],
+    singleStockMaxPct: 35,
+    sectorMaxPct: 50,
+    candidates: [
+      { instrument: "SH600519", stockName: "贵州茅台", sectorName: "白酒", action: "BUY", targetWeightPct: 45 },
+      { instrument: "SZ000858", stockName: "五粮液", sectorName: "白酒", action: "BUY", targetWeightPct: 30 },
+      { instrument: "SH600001", stockName: "暴雷股", sectorName: "软件开发", action: "BUY", targetWeightPct: 25, riskOnlyVeto: true },
+      { instrument: "SH600002", stockName: "*ST退市", sectorName: "钢铁", action: "BUY", targetWeightPct: 20, isSt: true },
+      { instrument: "SH600003", stockName: "闪崩股", sectorName: "煤炭", action: "BUY", targetWeightPct: 20, recentLimitDowns10d: 3 },
+      { instrument: "SZ300750", stockName: "创业板股", sectorName: "电池", action: "BUY", targetWeightPct: 20 },
+    ],
+  });
+
+  assert.equal(audit.passed, true);
+  assert.equal(audit.cappedWeights["SH600519"], 35); // capped by single-stock 35%
+  assert.equal(audit.cappedWeights["SZ000858"], 15); // capped by sector 50% - 35% = 15%
+  assert.ok(audit.blockedInstruments.includes("SH600001")); // L2 RISK_ONLY veto
+  assert.ok(audit.blockedInstruments.includes("SH600002")); // L2 ST block
+  assert.ok(audit.blockedInstruments.includes("SH600003")); // L2 recent limit-downs block
+  assert.ok(audit.blockedInstruments.includes("SZ300750")); // L4 prefix block
+});
+
+test("quant and trading API endpoints enforce public read-only vs admin auth and trade plan state machine", async () => {
+  // Seed a model version & ensemble ranking row so deterministic EvidenceBundle generation works offline
+  const [mv] = await sql<{ id: string }[]>`
+    INSERT INTO stock_model_versions (model_id, artifact_hash, algorithm, feature_set, role_mode, ensemble_weight, contract_hash)
+    VALUES ('ENSEMBLE_FUSION', 'test_hash_ensemble_v1', 'ContinuousRankEnsemble', 'LGB+XGB+LSTM', 'ACTIVE', 1.0, 'c_v1')
+    ON CONFLICT (artifact_hash) DO UPDATE SET updated_at = now()
+    RETURNING id
+  `;
+  const mvid = Number(mv!.id);
+  await sql`
+    INSERT INTO stock_prediction_ranks (
+      model_version_id, model_id, prediction_date, execution_date, instrument,
+      stock_name, rank, score, expected_return, up_prob, downside_quantile, sentiment_score, sector_name, meta_json
+    )
+    VALUES
+      (${mvid}, 'ENSEMBLE_FUSION', '2026-11-25', '2026-11-26', 'SH600519', '贵州茅台', 1, 0.91, 0.018, 0.62, -0.025, 0.35, '白酒', '{"close":1520,"lgbPct":0.95,"xgbPct":0.88,"lstmPct":0.90}'::jsonb),
+      (${mvid}, 'ENSEMBLE_FUSION', '2026-11-25', '2026-11-26', 'SZ000333', '美的集团', 2, 0.87, 0.014, 0.59, -0.028, 0.20, '白色家电', '{"close":74.5,"lgbPct":0.89,"xgbPct":0.85,"lstmPct":0.86}'::jsonb)
+    ON CONFLICT (model_version_id, prediction_date, instrument) DO UPDATE SET score = EXCLUDED.score
+  `;
+
+  const plan = await generateEvidenceFrozenTradePlan({ businessDate: "2026-11-25", generatedBy: "admin" });
+  assert.equal(plan.status, "PENDING_REVIEW");
+  assert.ok(plan.evidence_hash.length === 16);
+  assert.ok(Array.isArray(plan.items_json) && plan.items_json.length >= 2);
+
+  const approved = await reviewTradePlan({ planId: plan.plan_id, decision: "APPROVED", reviewedBy: "admin:test", note: "ok" });
+  assert.equal(approved?.status, "APPROVED");
+  await assert.rejects(
+    () => reviewTradePlan({ planId: plan.plan_id, decision: "REJECTED", reviewedBy: "admin:test" }),
+    TradePlanStateError,
+  );
+
+  const app = await buildApp();
+  const qRes = await app.inject({ method: "GET", url: "/api/stock/quant" });
+  assert.equal(qRes.statusCode, 200);
+  const qBody = qRes.json() as { rankings: unknown[]; models: unknown[] };
+  assert.ok(qBody.rankings.length >= 2);
+
+  const tRes = await app.inject({ method: "GET", url: "/api/stock/trading" });
+  assert.equal(tRes.statusCode, 200);
+  const tBody = tRes.json() as { plans: Array<{ planId: string }>; systemExecutionMode: string };
+  assert.ok(tBody.plans.some((p) => p.planId === plan.plan_id));
+
+  // Unauthenticated admin write endpoints MUST return 401
+  const unauthQuant = await app.inject({ method: "POST", url: "/api/stock/admin/quant/run", payload: { mode: "sentiment" } });
+  assert.equal(unauthQuant.statusCode, 401);
+  const unauthPlan = await app.inject({ method: "POST", url: "/api/stock/admin/plans/generate", payload: {} });
+  assert.equal(unauthPlan.statusCode, 401);
+  await app.close();
 });

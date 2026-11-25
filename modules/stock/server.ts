@@ -8,10 +8,13 @@ import { warmMarketSignals } from "./backend/market-signals-fetcher.ts";
 import {
   bindStockQueueRunners,
   stockDailyQueue,
+  stockQuantPipelineQueue,
   stockReportQueue,
   stockTelegraphQueue,
+  stockTradePlanQueue,
   stockXwlbQueue,
 } from "./backend/queues.ts";
+import { runQuantCli } from "./backend/quant-bridge.ts";
 import { generateSlotReport } from "./backend/report-service.ts";
 import { ensureStandardSectors, syncThsSectorsFromLive } from "./backend/sectors-seed.ts";
 import {
@@ -20,6 +23,7 @@ import {
   pollClsMinuteWindow,
   retainTelegraphs,
 } from "./backend/telegraph-service.ts";
+import { generateEvidenceFrozenTradePlan } from "./backend/trade-plan-service.ts";
 import { isTradingDay } from "./backend/trading-calendar.ts";
 import { analyzeXwlbDay, probeXwlbDay } from "./backend/xwlb-service.ts";
 
@@ -57,6 +61,24 @@ bindStockQueueRunners({
     }
     return results;
   },
+  quant: async (items) => {
+    const results = [];
+    for (const item of items) {
+      const cliArgs: string[] = [item.mode];
+      if (item.forceTrain && (item.mode === "train-rank" || item.mode === "daily-pipeline")) {
+        cliArgs.push("--force-train");
+      }
+      results.push(await runQuantCli(cliArgs, { lockKey: item.mode }));
+    }
+    return results;
+  },
+  tradePlan: async (items) => {
+    const results = [];
+    for (const item of items) {
+      results.push(await generateEvidenceFrozenTradePlan({ businessDate: item.businessDate, generatedBy: "schedule", attemptTag: item.attemptTag }));
+    }
+    return results;
+  },
 });
 
 const collecting = () => process.env.COLLECT_ENABLED === "true";
@@ -89,8 +111,20 @@ export const stockServerModule = defineServerModule({
       env: "STOCK_DAILY_MODEL",
       purposes: ["stock_daily_edition"],
     },
+    stockTradePlan: {
+      label: "Agent 交易计划（基于冻结量化与风控证据生成结构化交易计划草案）",
+      env: "STOCK_TRADE_PLAN_MODEL",
+      purposes: ["stock_trade_plan_generate"],
+    },
   },
-  queues: [stockTelegraphQueue, stockXwlbQueue, stockReportQueue, stockDailyQueue],
+  queues: [
+    stockTelegraphQueue,
+    stockXwlbQueue,
+    stockReportQueue,
+    stockDailyQueue,
+    stockQuantPipelineQueue,
+    stockTradePlanQueue,
+  ],
   schedules: [
     {
       name: "stock.ths-sectors-sync",
@@ -163,6 +197,79 @@ export const stockServerModule = defineServerModule({
         if (await hasDailyEdition(today)) return;
         return generateDailyEdition(today, { generatedBy: "schedule" });
       },
+    },
+    {
+      name: "stock.quant-morning-sentiment",
+      cron: "15 8 * * 1-5",
+      missed: "skip",
+      when: collecting,
+      run: async () => {
+        const today = beijingDate(Date.now());
+        if (!(await isTradingDay(today))) return;
+        return runQuantCli(["sentiment"], { lockKey: "sentiment" });
+      },
+    },
+    {
+      name: "stock.exec-morning-sell",
+      cron: "35 9 * * 1-5",
+      missed: "skip",
+      when: () => collecting() && (process.env.STOCK_EXECUTION_MODE || "paper") === "paper",
+      run: async () => {
+        const today = beijingDate(Date.now());
+        if (!(await isTradingDay(today))) return;
+        return runQuantCli(["execute", "--side", "SELL"], { lockKey: "exec-sell" });
+      },
+    },
+    {
+      name: "stock.exec-afternoon-buy",
+      cron: "5 14 * * 1-5",
+      missed: "skip",
+      when: () => collecting() && (process.env.STOCK_EXECUTION_MODE || "paper") === "paper",
+      run: async () => {
+        const today = beijingDate(Date.now());
+        if (!(await isTradingDay(today))) return;
+        return runQuantCli(["execute", "--side", "BUY"], { lockKey: "exec-buy" });
+      },
+    },
+    {
+      name: "stock.post-close-settle",
+      cron: "35 15 * * 1-5",
+      missed: "skip",
+      when: collecting,
+      run: async () => {
+        const today = beijingDate(Date.now());
+        if (!(await isTradingDay(today))) return;
+        return runQuantCli(["settle-review"], { lockKey: "settle-review" });
+      },
+    },
+    {
+      name: "stock.quant-daily-pipeline",
+      cron: "35 17 * * 1-5",
+      missed: "skip",
+      when: collecting,
+      run: async () => {
+        const today = beijingDate(Date.now());
+        if (!(await isTradingDay(today))) return;
+        return runQuantCli(["daily-pipeline"], { lockKey: "daily-pipeline", timeoutMs: 900_000 });
+      },
+    },
+    {
+      name: "stock.trade-plan-evening",
+      cron: "40 21 * * 1-5",
+      missed: "skip",
+      when: collecting,
+      run: async () => {
+        const today = beijingDate(Date.now());
+        if (!(await isTradingDay(today))) return;
+        return generateEvidenceFrozenTradePlan({ businessDate: today, generatedBy: "schedule" });
+      },
+    },
+    {
+      name: "stock.quant-weekend-retrain",
+      cron: "0 2 * * 6",
+      missed: "skip",
+      when: collecting,
+      run: () => runQuantCli(["daily-pipeline", "--force-train"], { lockKey: "weekend-retrain", timeoutMs: 1_200_000 }),
     },
   ],
   alerts: async () => {

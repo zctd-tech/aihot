@@ -12,6 +12,8 @@ export function useStockAdmin(): AdminSession {
 const SUB_NAV = [
   { to: "/stock", label: "投资洞察", exact: true },
   { to: "/stock/daily", label: "股市日报", exact: false },
+  { to: "/stock/quant", label: "量化回测", exact: false },
+  { to: "/stock/trading", label: "交易计划", exact: false },
   { to: "/stock/telegraph", label: "实时电报", exact: false },
   { to: "/stock/sectors", label: "投资板块", exact: false },
   { to: "/stock/xwlb", label: "新闻联播", exact: false },
