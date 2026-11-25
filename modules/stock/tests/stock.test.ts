@@ -1,0 +1,274 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { closeDb, sql } from "@aihot/backend/db";
+import { installModules } from "@aihot/backend/modules";
+import { buildApp } from "../../../apps/api/src/app.ts";
+import { stockServerModule } from "../server.ts";
+import { makeClsSign } from "../backend/cls-fetcher.ts";
+import { isLegacyBseCode, marketFromCode, sanitizeStocks } from "../backend/code-validator.ts";
+import { aggregateHotThemes, parseSinaBoardFlowJson } from "../backend/market-signals-fetcher.ts";
+import { createSectorMatcher, enrichMarketSignalsWithXwlb, matchExternalLabelToSectors } from "../backend/resonance-matcher.ts";
+import { ensureStandardSectors, resetSectorSeedCache, STANDARD_SECTORS } from "../backend/sectors-seed.ts";
+import { getSectorDetail, getSectorRanking } from "../backend/sector-service.ts";
+import { saveTelegraphs, listTelegraphs } from "../backend/telegraph-service.ts";
+import { parseTencentQuoteText, toTencentPrefixedCode } from "../backend/tencent-quote-fetcher.ts";
+import { splitManualXwlbText } from "../backend/xwlb-fetcher.ts";
+import { shouldTriggerXwlbAnalysis } from "../backend/xwlb-service.ts";
+
+before(async () => {
+  installModules([stockServerModule]);
+  resetSectorSeedCache();
+  await ensureStandardSectors();
+});
+
+after(closeDb);
+
+test("Tonghuashun standard sector snapshot contains full industries and concepts", async () => {
+  assert.ok(STANDARD_SECTORS.length >= 400, `expected >= 400 sectors, got ${STANDARD_SECTORS.length}`);
+  const industries = STANDARD_SECTORS.filter((s) => s.categoryGroup === "同花顺行业");
+  const concepts = STANDARD_SECTORS.filter((s) => s.categoryGroup === "同花顺概念");
+  assert.ok(industries.length >= 80);
+  assert.ok(concepts.length >= 300);
+  const smartSpeaker = STANDARD_SECTORS.find((s) => s.name === "智能音箱");
+  assert.equal(smartSpeaker?.code, "885771");
+
+  const [row] = await sql<{ cnt: string }[]>`SELECT count(*)::text AS cnt FROM stock_sectors WHERE enabled = true`;
+  assert.equal(Number(row!.cnt), STANDARD_SECTORS.length);
+});
+
+test("stock code validator enforces 6-digit prefix rules and tags dual-signal resonance", () => {
+  assert.deepEqual(marketFromCode("603019"), { code: "603019", market: "主板" });
+  assert.deepEqual(marketFromCode("002085"), { code: "002085", market: "主板" });
+  assert.deepEqual(marketFromCode("300750"), { code: "300750", market: "创业板" });
+  assert.deepEqual(marketFromCode("688981"), { code: "688981", market: "科创板" });
+  assert.deepEqual(marketFromCode("920001"), { code: "920001", market: "北交所" });
+  assert.equal(marketFromCode("12345"), null);
+  assert.equal(marketFromCode("999999"), null);
+
+  const cleaned = sanitizeStocks(
+    [
+      { name: "中科曙光", code: "603019", market: "科创板", sector: "算力租赁", logic: "测试", risk: "波动", horizon: "中线", strength: "强" },
+      { name: "无效标的", code: "ABC", sector: "算力租赁" },
+      { name: "中科曙光重复", code: "603019", sector: "算力租赁" },
+    ],
+    { defaultSignal: "财联社催化", hotSectorNames: new Set(["算力租赁"]) },
+  );
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0]!.market, "主板");
+  assert.equal(cleaned[0]!.signal_source, "双信号共振");
+  assert.equal(isLegacyBseCode("832982"), true);
+  assert.equal(isLegacyBseCode("920982"), false);
+});
+
+test("a-stock-data quote parser, BSE routing, stale detection and theme aggregation work accurately", () => {
+  assert.equal(toTencentPrefixedCode("600519"), "sh600519");
+  assert.equal(toTencentPrefixedCode("300750"), "sz300750");
+  assert.equal(toTencentPrefixedCode("920982"), "bj920982");
+  assert.equal(toTencentPrefixedCode("000300"), "sh000300");
+  assert.equal(toTencentPrefixedCode("510300"), "sh510300");
+
+  // 模拟腾讯 53+ 字段串：44=流通市值, 45=总市值, 46=PB, 39=PE_TTM
+  const f = Array.from({ length: 55 }, () => "0");
+  f[1] = "中船特气";
+  f[3] = "24.58";
+  f[4] = "23.50";
+  f[5] = "23.60";
+  f[31] = "1.08";
+  f[32] = "4.60";
+  f[37] = "12500";
+  f[38] = "2.15";
+  f[39] = "42.30";
+  f[43] = "5.20";
+  f[44] = "356.15";
+  f[45] = "1300.61";
+  f[46] = "4.12";
+  f[47] = "28.20";
+  f[48] = "18.80";
+  f[49] = "1.45";
+  f[52] = "44.00";
+
+  const stale = Array.from({ length: 55 }, () => "0");
+  stale[1] = "北交老码";
+  stale[3] = "112.60";
+  stale[4] = "112.60";
+  stale[37] = "0";
+
+  const parsed = parseTencentQuoteText(`v_sh688146="${f.join("~")}";\nv_bj832982="${stale.join("~")}";`);
+  assert.equal(parsed["688146"]!.floatMcapYi, 356.15);
+  assert.equal(parsed["688146"]!.mcapYi, 1300.61);
+  assert.equal(parsed["688146"]!.pb, 4.12);
+  assert.equal(parsed["688146"]!.peTtm, 42.3);
+  assert.equal(parsed["688146"]!.isStale, false);
+  assert.equal(parsed["832982"]!.isStale, true);
+  assert.match(parsed["832982"]!.staleReason ?? "", /920xxx/);
+
+  const themes = aggregateHotThemes([
+    { name: "股票A", code: "600001", reason: "算力租赁+AI政务" },
+    { name: "股票B", code: "600002", reason: "算力租赁+国产芯片" },
+    { name: "股票C", code: "600003", reason: "AI政务+数据要素" },
+  ]);
+  assert.equal(themes[0]!.theme, "算力租赁");
+  assert.equal(themes[0]!.count, 2);
+
+  // 验证政策 × 资金 × 盘面 × 重点关注标的 跨源关联引擎
+  const matcher = createSectorMatcher(STANDARD_SECTORS);
+  const travelMatch = matchExternalLabelToSectors("旅游概念", matcher);
+  assert.ok(travelMatch.some((s) => s.name === "旅游及酒店"));
+
+  const pharmaSec = STANDARD_SECTORS.find((s) => s.name === "化学制药")!;
+  const enriched = enrichMarketSignalsWithXwlb({
+    signals: {
+      date: "2026-11-25",
+      updatedAt: "2026-11-25T10:00:00.000Z",
+      degraded: false,
+      sentiment: { ztCount: 40, zbCount: 10, dtCount: 2, breakRate: 20, maxHeight: 4, yztAvgPct: 2.1, promotionRate: 25, ladder: [{ days: 4, count: 1 }] },
+      hotThemes: [{ theme: "流感", count: 6, samples: ["鲁抗医药"] }],
+      leaders: [{ code: "600789", name: "鲁抗医药", price: 11.2, changePct: 10.02, limitDays: 2, firstSeal: "09:35:00", sealFundYi: 1.8, industry: "化学制药", reason: "流感+化学制药", boardType: "换手板" }],
+      industryFlows: [{ rank: 1, code: "BK0465", name: "化学制药", changePct: 2.35, mainNetYi: 2.85, mainPct: 6.2, leader: "鲁抗医药" }],
+      conceptFlows: [],
+      boardFlowIndex: { 化学制药: { changePct: 2.35, mainNetYi: 2.85, leader: "鲁抗医药" } },
+      hotStockReasonByCode: { "600789": "2连板 · 流感+化学制药" },
+    },
+    allSectors: STANDARD_SECTORS,
+    rank7d: [{
+      slug: pharmaSec.slug,
+      code: pharmaSec.code,
+      name: pharmaSec.name,
+      categoryGroup: pharmaSec.categoryGroup,
+      count: 3,
+      prevCount: 1,
+      delta: 2,
+      trend: "↑+2",
+      daysCovered: 2,
+      latestDate: "2026-11-24",
+      bullishCount: 3,
+      topSubConcepts: ["创新药"],
+    }],
+    rank1d: [],
+    focusStocks: [{
+      name: "鲁抗医药",
+      code: "600789",
+      market: "主板",
+      sector: "化学制药",
+      sub_concept: "流感防治",
+      signal_source: "双信号共振",
+      gain_range: "+5%~+10%",
+      logic: "政策与流感催化",
+      risk: "追高风险",
+      horizon: "短线",
+      strength: "强",
+      strength_reason: "资金异动",
+    }],
+  });
+
+  assert.equal(enriched.resonances?.length, 1);
+  assert.equal(enriched.resonances![0]!.name, "化学制药");
+  assert.equal(enriched.resonances![0]!.level, "三振强共振");
+  assert.equal(enriched.resonances![0]!.focusStocks[0]!.name, "鲁抗医药");
+  assert.equal(enriched.industryFlows[0]!.xwlb7dCount, 3);
+  assert.equal(enriched.leaders[0]!.inFocusReport, true);
+
+  // 回归保护：东财 push2 断连降级到新浪板块资金流时，单位换算（元->亿，小数->百分比）与同花顺板块桥接准确
+  const sinaRows = parseSinaBoardFlowJson([
+    {
+      category: "new_jdly",
+      name: "酒店旅游",
+      avg_changeratio: "0.01854",
+      netamount: "205000000",
+      ratioamount: "0.0642",
+      ts_name: "中国中免",
+    },
+  ]);
+  assert.equal(sinaRows.length, 1);
+  assert.equal(sinaRows[0]!.changePct, 1.85);
+  assert.equal(sinaRows[0]!.mainNetYi, 2.05);
+  assert.equal(sinaRows[0]!.mainPct, 6.42);
+  assert.equal(sinaRows[0]!.leader, "中国中免");
+  assert.ok(matchExternalLabelToSectors("酒店旅游", matcher).some((s) => s.name === "旅游及酒店"));
+});
+
+test("CLS signature and XWLB anti-partial / manual split rules behave deterministically", () => {
+  const sig = makeClsSign({ app: "CailianpressWeb", os: "web", rn: "20" });
+  assert.match(sig, /^[0-9a-f]{32}$/);
+
+  assert.equal(shouldTriggerXwlbAnalysis({ segmentCount: 5, stableHits: 2, nowHm: "20:15" }), false);
+  assert.equal(shouldTriggerXwlbAnalysis({ segmentCount: 6, stableHits: 1, nowHm: "20:15" }), false);
+  assert.equal(shouldTriggerXwlbAnalysis({ segmentCount: 6, stableHits: 2, nowHm: "20:15" }), true);
+  assert.equal(shouldTriggerXwlbAnalysis({ segmentCount: 4, stableHits: 1, nowHm: "21:30" }), true);
+
+  const segs = splitManualXwlbText("1. 第一条新闻内容足够长用于切分验证\n2. 第二条新闻内容也足够长用于切分验证");
+  assert.equal(segs.length, 2);
+});
+
+test("sector ranking aggregates 7d/1d mentions accurately and supports drill-down", async () => {
+  await sql`DELETE FROM stock_sector_mentions`;
+  await sql`DELETE FROM stock_xwlb_items`;
+  await sql`DELETE FROM stock_xwlb_days`;
+
+  const semi = STANDARD_SECTORS.find((s) => s.name === "半导体")!;
+  const snow = STANDARD_SECTORS.find((s) => s.name === "冰雪产业")!;
+
+  await sql`
+    INSERT INTO stock_xwlb_days (report_date, source_mode, status, segment_count, summary, market_mood, analyzed_at)
+    VALUES ('2026-11-23', 'auto', 'done', 2, '昨日测试主线', '偏多', now()),
+           ('2026-11-24', 'auto', 'done', 2, '今日测试主线', '偏多', now())
+  `;
+  const [i1] = await sql<{ id: string }[]>`INSERT INTO stock_xwlb_items (report_date, seq, title, body) VALUES ('2026-11-23', 1, '集成电路攻关', '半导体设备国产化提速') RETURNING id`;
+  const [i2] = await sql<{ id: string }[]>`INSERT INTO stock_xwlb_items (report_date, seq, title, body) VALUES ('2026-11-24', 1, '芯片制造突破', '先进制程产线批量交付') RETURNING id`;
+  const [i3] = await sql<{ id: string }[]>`INSERT INTO stock_xwlb_items (report_date, seq, title, body) VALUES ('2026-11-24', 2, '冰雪经济升温', '多地推出冰雪文旅消费季') RETURNING id`;
+
+  await sql`
+    INSERT INTO stock_sector_mentions (report_date, xwlb_item_id, sector_slug, sub_concepts, direction, excerpt)
+    VALUES ('2026-11-23', ${Number(i1!.id)}, ${semi.slug}, '["国产设备", "光刻机", "封装"]'::jsonb, '利好', '半导体设备国产化提速'),
+           ('2026-11-24', ${Number(i2!.id)}, ${semi.slug}, '["先进制程", "晶圆"]'::jsonb, '利好', '先进制程产线批量交付'),
+           ('2026-11-24', ${Number(i3!.id)}, ${snow.slug}, '["冰雪旅游", "冰雪装备"]'::jsonb, '利好', '多地推出冰雪文旅消费季')
+  `;
+
+  const rank7d = await getSectorRanking("7d");
+  assert.equal(rank7d.endDate, "2026-11-24");
+  assert.equal(rank7d.items[0]!.slug, semi.slug);
+  assert.equal(rank7d.items[0]!.count, 2);
+  assert.equal(rank7d.items[0]!.daysCovered, 2);
+  assert.equal(rank7d.items[1]!.slug, snow.slug);
+  assert.equal(rank7d.items[1]!.count, 1);
+
+  const detail = await getSectorDetail(semi.slug, "7d");
+  assert.ok(detail);
+  assert.equal(detail.mentionCount, 2);
+  assert.equal(detail.evidences.length, 2);
+});
+
+test("anonymous visitors can read public stock APIs but are blocked with 401 on admin write routes", async () => {
+  await saveTelegraphs(
+    [{ id: 900001, ctime: 1795400000, level: "A", title: "测试电报", content: "测试电报正文内容" }],
+    { autoQueueAB: false },
+  );
+  const saved = await listTelegraphs({ limit: 5 });
+  assert.ok(saved.some((t) => t.id === 900001));
+
+  const app = await buildApp();
+  try {
+    const pubRes = await app.inject({ method: "GET", url: "/api/stock/sectors?window=7d" });
+    assert.equal(pubRes.statusCode, 200);
+
+    const v1Res = await app.inject({ method: "GET", url: "/api/v1/stock/xwlb/latest" });
+    assert.equal(v1Res.statusCode, 200);
+
+    const sessionRes = await app.inject({ method: "GET", url: "/api/stock/admin/session" });
+    assert.equal(sessionRes.statusCode, 200);
+    assert.equal(sessionRes.json().isAdmin, false);
+
+    // 未登录调用管理员写接口和按需解读接口必须返回 401
+    for (const req of [
+      { method: "POST" as const, url: "/api/stock/admin/telegraphs/900001/analyze" },
+      { method: "POST" as const, url: "/api/stock/admin/reports/regenerate", payload: { slot: "evening" } },
+      { method: "POST" as const, url: "/api/stock/admin/xwlb", payload: { date: "2026-11-24", content: "测试新闻联播正文内容超过二十个字" } },
+      { method: "GET" as const, url: "/api/stock/admin/sectors" },
+    ]) {
+      const r = await app.inject(req);
+      assert.equal(r.statusCode, 401, `expected 401 for ${req.method} ${req.url}, got ${r.statusCode}`);
+    }
+  } finally {
+    await app.close();
+  }
+});

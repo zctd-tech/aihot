@@ -1,0 +1,345 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
+import { sessionPrincipal, type AdminPrincipal } from "@aihot/backend/admin/auth";
+import { PUBLIC_API_CORS } from "@aihot/contracts/http-policy";
+import { beijingDate } from "@aihot/contracts/time";
+import { fetchIndices } from "../backend/indices-fetcher.ts";
+import { getOverviewData, generateSlotReport, ReportConflictError } from "../backend/report-service.ts";
+import { getCrossLinkedMarketSignals } from "../backend/resonance-service.ts";
+import { getSectorDetail, getSectorRanking, listAllSectors, upsertSector } from "../backend/sector-service.ts";
+import { fetchTencentQuotes } from "../backend/tencent-quote-fetcher.ts";
+import {
+  getClsSyncHealth,
+  listTelegraphs,
+  listTelegraphsSince,
+  streamAnalyzeTelegraph,
+  TelegraphConflictError,
+} from "../backend/telegraph-service.ts";
+import type { ReportSlot, SectorWindow, TelegraphLevel } from "../backend/types.ts";
+import {
+  analyzeXwlbDay,
+  getLatestCompletedXwlbPublic,
+  getXwlbDayDetail,
+  listXwlbDays,
+  upsertManualXwlb,
+  XwlbConflictError,
+} from "../backend/xwlb-service.ts";
+
+const RegenerateSchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  slot: z.enum(["pre", "mid", "post", "evening"]).default("evening"),
+  markets: z.array(z.string()).optional(),
+  horizons: z.array(z.string()).optional(),
+  strengths: z.array(z.string()).optional(),
+});
+
+const ManualXwlbSchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  content: z.string().min(20),
+  overwrite: z.boolean().optional(),
+});
+
+const UpsertSectorSchema = z.object({
+  slug: z.string().regex(/^[a-z0-9-]+$/).min(2).max(40),
+  name: z.string().min(2).max(30),
+  categoryGroup: z.string().min(2).max(30),
+  scopeHint: z.string().max(200).optional(),
+  enabled: z.boolean().optional(),
+  sortOrder: z.number().int().min(0).max(999).optional(),
+});
+
+async function requireAdmin(req: FastifyRequest, reply: FastifyReply): Promise<AdminPrincipal | null> {
+  reply.header("Cache-Control", "private, no-store");
+  const admin = await sessionPrincipal(req.headers.cookie);
+  if (!admin) {
+    reply.code(401).send({ error: "unauthorized", message: "请先登录 AIHOT 管理员后台" });
+    return null;
+  }
+  if (req.method !== "GET" && req.method !== "HEAD" && req.headers["x-csrf-token"] !== admin.csrf) {
+    reply.code(403).send({ error: "forbidden", message: "CSRF 校验失败，请刷新页面后重试" });
+    return null;
+  }
+  return admin;
+}
+
+function parseWindow(raw: unknown): SectorWindow {
+  if (raw === "30d" || raw === "1d") return raw;
+  return "7d";
+}
+
+function parseSlot(raw: unknown): ReportSlot | undefined {
+  if (raw === "pre" || raw === "mid" || raw === "post" || raw === "evening") return raw;
+  return undefined;
+}
+
+function parseLevel(raw: unknown): TelegraphLevel | undefined {
+  if (raw === "A" || raw === "B" || raw === "C") return raw;
+  return undefined;
+}
+
+export function registerStockRoutes(app: FastifyInstance): void {
+  // ── 公开只读接口 ──────────────────────────────────────────────────────────
+
+  app.get("/api/stock/indices", async (_req, reply) => {
+    const data = await fetchIndices();
+    return reply.header("Cache-Control", "public, max-age=15").send({ items: data });
+  });
+
+  app.get("/api/stock/quotes", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const raw = (q.codes ?? "").trim();
+    if (!raw) return reply.header("Cache-Control", "public, max-age=15").send({ quotes: {} });
+    const codes = raw.split(",").map((c) => c.trim()).filter(Boolean).slice(0, 50);
+    const quotes = await fetchTencentQuotes(codes);
+    return reply.header("Cache-Control", "public, max-age=15").send({ quotes });
+  });
+
+  app.get("/api/stock/signals", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const data = await getCrossLinkedMarketSignals({
+      reportDate: q.date && /^\d{4}-\d{2}-\d{2}$/.test(q.date) ? q.date : undefined,
+      slot: parseSlot(q.slot),
+    });
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/stock/overview", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const data = await getOverviewData({ date: q.date, slot: parseSlot(q.slot) });
+    return reply.header("Cache-Control", "public, max-age=30").send(data);
+  });
+
+  app.get("/api/stock/telegraphs", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const limit = q.limit ? Number(q.limit) : 50;
+    const cursor = q.cursor ? Number(q.cursor) : undefined;
+    const [items, sync] = await Promise.all([
+      listTelegraphs({
+        limit: Number.isFinite(limit) ? limit : 50,
+        cursor: cursor && Number.isFinite(cursor) ? cursor : undefined,
+        level: parseLevel(q.level),
+      }),
+      getClsSyncHealth(),
+    ]);
+    return reply.header("Cache-Control", "no-cache").send({ items, sync });
+  });
+
+  /** SSE 实时电报推送（支持 ?since=<ctime> 断线补拉 + 15s 增量推送与心跳）。 */
+  app.get("/api/stock/telegraphs/stream", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+
+    let lastCtime = q.since && Number.isFinite(Number(q.since))
+      ? Number(q.since)
+      : Math.floor(Date.now() / 1000);
+
+    const writeEvent = (event: string, payload: unknown) => {
+      if (raw.writableEnded) return;
+      raw.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const pushDelta = async () => {
+      try {
+        const [items, sync] = await Promise.all([
+          listTelegraphsSince(lastCtime, 50),
+          getClsSyncHealth(),
+        ]);
+        if (items.length > 0) {
+          lastCtime = Math.max(lastCtime, ...items.map((i) => i.ctime));
+          writeEvent("telegraphs", { items, sync });
+        } else {
+          writeEvent("ping", { ts: Date.now(), sync });
+        }
+      } catch {
+        writeEvent("ping", { ts: Date.now() });
+      }
+    };
+
+    await pushDelta();
+    const timer = setInterval(() => { void pushDelta(); }, 15_000);
+    req.raw.on("close", () => {
+      clearInterval(timer);
+      if (!raw.writableEnded) raw.end();
+    });
+  });
+
+  app.get("/api/stock/sectors", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const data = await getSectorRanking(parseWindow(q.window));
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/stock/sectors/:slug", async (req, reply) => {
+    const { slug } = req.params as { slug: string };
+    const q = req.query as Record<string, string | undefined>;
+    const [data, signals] = await Promise.all([
+      getSectorDetail(slug, parseWindow(q.window)),
+      getCrossLinkedMarketSignals().catch(() => null),
+    ]);
+    if (!data) return reply.code(404).send({ error: "not_found", message: "板块不存在" });
+    return reply.header("Cache-Control", "public, max-age=60").send({
+      ...data,
+      liveSignal: signals?.sectorSignalsBySlug?.[slug] ?? null,
+    });
+  });
+
+  app.get("/api/stock/xwlb", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const data = await listXwlbDays(Number(q.limit) || 30, Number(q.page) || 1);
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/stock/xwlb/:date", async (req, reply) => {
+    const { date } = req.params as { date: string };
+    const data = await getXwlbDayDetail(date);
+    if (!data) return reply.code(404).send({ error: "not_found", message: "暂无该日期的新闻联播记录" });
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  /** 供本机微信晚报推送脚本与外部消费的只读公开 API v1 接口。 */
+  app.get("/api/v1/stock/xwlb/latest", async (_req, reply) => {
+    for (const [k, v] of Object.entries(PUBLIC_API_CORS)) reply.header(k, v);
+    const data = await getLatestCompletedXwlbPublic();
+    return reply.header("Cache-Control", "no-store").send({ data });
+  });
+
+  /** 前端探测当前用户是否为 AIHOT 管理员（绝不泄露给共享缓存）。 */
+  app.get("/api/stock/admin/session", async (req, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    const admin = await sessionPrincipal(req.headers.cookie);
+    if (!admin) return { isAdmin: false };
+    return { isAdmin: true, name: admin.name, csrf: admin.csrf };
+  });
+
+  // ── 管理员门控写操作与按需流式 AI 接口 ───────────────────────────────────
+
+  app.post("/api/stock/admin/telegraphs/:id/analyze", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+
+    const id = Number((req.params as { id: string }).id);
+    if (!Number.isFinite(id) || id <= 0) {
+      return reply.code(400).send({ error: "invalid_request", message: "电报 ID 无效" });
+    }
+
+    reply.hijack();
+    const raw = reply.raw;
+    const ac = new AbortController();
+    req.raw.on("close", () => ac.abort());
+
+    const sendEvent = (type: string, payload: Record<string, unknown>) => {
+      if (raw.writableEnded) return;
+      raw.write(`data: ${JSON.stringify({ type, ...payload })}\n\n`);
+    };
+
+    try {
+      raw.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      sendEvent("progress", { message: "正在连接模型生成结构化解读..." });
+      const result = await streamAnalyzeTelegraph(id, (delta) => sendEvent("chunk", { delta }), ac.signal);
+      sendEvent("done", { id, summary: result.summary, analysis: result.analysis });
+    } catch (error) {
+      if (error instanceof TelegraphConflictError) {
+        sendEvent("error", { code: 409, message: error.message });
+      } else {
+        const msg = error instanceof Error ? error.message : "解读失败";
+        sendEvent("error", { code: msg === "NOT_FOUND" ? 404 : 500, message: msg === "NOT_FOUND" ? "电报不存在" : msg });
+      }
+    } finally {
+      if (!raw.writableEnded) raw.end();
+    }
+  });
+
+  app.post("/api/stock/admin/reports/regenerate", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const parsed = RegenerateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "invalid_request", message: "筛选参数格式错误" });
+    }
+    const targetDate = parsed.data.date ?? beijingDate(Date.now());
+    try {
+      const report = await generateSlotReport(targetDate, parsed.data.slot, {
+        constraints: {
+          markets: parsed.data.markets,
+          horizons: parsed.data.horizons,
+          strengths: parsed.data.strengths,
+        },
+        generatedBy: "admin",
+        attemptTag: `admin:${Date.now()}`,
+      });
+      return { report };
+    } catch (error) {
+      if (error instanceof ReportConflictError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(500).send({ error: "generation_failed", message: error instanceof Error ? error.message : "生成失败" });
+    }
+  });
+
+  app.post("/api/stock/admin/xwlb", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const parsed = ManualXwlbSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "invalid_request", message: "请填写有效日期与至少 20 字的新闻联播正文" });
+    }
+    const targetDate = parsed.data.date ?? beijingDate(Date.now());
+    try {
+      const result = await upsertManualXwlb(
+        `admin:${admin.userId ?? admin.name}`,
+        { date: targetDate, content: parsed.data.content, overwrite: parsed.data.overwrite },
+        req.id,
+      );
+      return result;
+    } catch (error) {
+      if (error instanceof XwlbConflictError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(500).send({ error: "xwlb_failed", message: error instanceof Error ? error.message : "补录分析失败" });
+    }
+  });
+
+  app.post("/api/stock/admin/xwlb/:date/reanalyze", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const { date } = req.params as { date: string };
+    try {
+      const result = await analyzeXwlbDay(date, { attemptTag: `admin:${Date.now()}`, triggerEveningReport: true });
+      return result;
+    } catch (error) {
+      if (error instanceof XwlbConflictError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(500).send({ error: "xwlb_failed", message: error instanceof Error ? error.message : "重新分析失败" });
+    }
+  });
+
+  app.get("/api/stock/admin/sectors", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    return { items: await listAllSectors() };
+  });
+
+  app.patch("/api/stock/admin/sectors", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const parsed = UpsertSectorSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "invalid_request", message: "板块参数无效" });
+    }
+    const saved = await upsertSector(`admin:${admin.userId ?? admin.name}`, parsed.data, req.id);
+    return { sector: saved };
+  });
+}

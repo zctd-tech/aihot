@@ -1,0 +1,450 @@
+export type MarketName = "主板" | "创业板" | "科创板" | "北交所";
+export type HorizonName = "短线" | "中线";
+export type StrengthName = "强" | "中" | "弱";
+export type SignalSource = "双信号共振" | "新闻联播政策" | "财联社催化";
+export type ReportSlot = "pre" | "mid" | "post" | "evening";
+export type TelegraphLevel = "A" | "B" | "C";
+export type SectorWindow = "7d" | "30d" | "1d";
+
+export interface StockPickView {
+  name: string;
+  code: string;
+  market: MarketName;
+  sector: string;
+  sub_concept: string;
+  signal_source: SignalSource;
+  gain_range: string;
+  logic: string;
+  risk: string;
+  horizon: HorizonName;
+  strength: StrengthName;
+  strength_reason: string;
+}
+
+export interface IndexQuoteView {
+  key: string;
+  name: string;
+  short: string;
+  value: string;
+  change: number;
+  changeAmt: number;
+  closed: boolean;
+}
+
+export interface StockQuoteView {
+  code: string;
+  name: string;
+  price: number;
+  lastClose: number;
+  open: number;
+  changeAmt: number;
+  changePct: number;
+  high: number;
+  low: number;
+  amountWan: number;
+  turnoverPct: number;
+  peTtm: number;
+  amplitudePct: number;
+  floatMcapYi: number;
+  mcapYi: number;
+  pb: number;
+  limitUp: number;
+  limitDown: number;
+  volRatio: number;
+  peStatic: number;
+  isStale: boolean;
+  staleReason: string | null;
+}
+
+export type ResonanceLevel = "三振强共振" | "政策×资金" | "政策×涨停";
+
+export interface BoardFlowView {
+  rank: number;
+  code: string;
+  name: string;
+  changePct: number;
+  mainNetYi: number;
+  mainPct: number;
+  leader: string;
+  xwlbSlug?: string | null;
+  xwlbSectorName?: string | null;
+  xwlb7dCount?: number;
+  xwlbTrend?: string | null;
+}
+
+export interface SectorLiveSignalView {
+  slug: string;
+  sectorName: string;
+  matchedBoardName: string | null;
+  changePct: number | null;
+  mainNetYi: number | null;
+  leader: string | null;
+  hotStockCount: number;
+  hotSamples: string[];
+  matchedThemes: string[];
+  xwlb7dCount: number;
+  xwlb1dCount: number;
+  xwlbTrend: string | null;
+  resonanceLevel: ResonanceLevel | null;
+}
+
+export interface PolicyCapitalResonanceView {
+  slug: string;
+  name: string;
+  categoryGroup: string;
+  level: ResonanceLevel;
+  score: number;
+  xwlb7dCount: number;
+  xwlb1dCount: number;
+  xwlbTrend: string;
+  changePct: number | null;
+  mainNetYi: number | null;
+  leader: string | null;
+  hotStockCount: number;
+  hotSamples: string[];
+  matchedThemes: string[];
+  focusStocks: Array<{ code: string; name: string }>;
+}
+
+export interface MarketSignalsResponse {
+  date: string;
+  updatedAt: string;
+  degraded: boolean;
+  sentiment: {
+    ztCount: number;
+    zbCount: number;
+    dtCount: number;
+    breakRate: number;
+    maxHeight: number;
+    yztAvgPct: number | null;
+    promotionRate: number | null;
+    ladder: Array<{ days: number; count: number }>;
+  };
+  hotThemes: Array<{
+    theme: string;
+    count: number;
+    samples: string[];
+    xwlbSlug?: string | null;
+    xwlbSectorName?: string | null;
+    xwlb7dCount?: number;
+  }>;
+  leaders: Array<{
+    code: string;
+    name: string;
+    price: number;
+    changePct: number;
+    limitDays: number;
+    firstSeal: string;
+    sealFundYi: number;
+    industry: string;
+    reason: string;
+    boardType: string;
+    xwlbSlug?: string | null;
+    xwlbSectorName?: string | null;
+    xwlb7dCount?: number;
+    inFocusReport?: boolean;
+  }>;
+  industryFlows: BoardFlowView[];
+  conceptFlows: BoardFlowView[];
+  boardFlowIndex: Record<string, { changePct: number; mainNetYi: number; leader: string }>;
+  hotStockReasonByCode?: Record<string, string>;
+  resonances?: PolicyCapitalResonanceView[];
+  sectorSignalsBySlug?: Record<string, SectorLiveSignalView>;
+  sectorSlugByName?: Record<string, string>;
+}
+
+export interface SectorRankView {
+  slug: string;
+  code: string;
+  name: string;
+  categoryGroup: string;
+  count: number;
+  prevCount: number;
+  delta: number | null;
+  trend: string;
+  daysCovered: number;
+  latestDate: string | null;
+  bullishCount: number;
+  topSubConcepts: string[];
+}
+
+export interface ReportView {
+  id: number;
+  date: string;
+  slot: ReportSlot;
+  summary: string;
+  marketMood: string;
+  stocks: StockPickView[];
+  constraints: { markets?: string[]; horizons?: string[]; strengths?: string[] };
+  generatedBy: string;
+  updatedAt: string;
+}
+
+export interface OverviewResponse {
+  date: string;
+  availableDates: string[];
+  availableSlots: ReportSlot[];
+  report: ReportView | null;
+  topSectors: {
+    "7d": SectorRankView[];
+    "30d": SectorRankView[];
+    "1d": SectorRankView[];
+    endDate: string;
+  };
+}
+
+export interface TelegraphView {
+  id: number;
+  ctime: number;
+  level: TelegraphLevel;
+  title: string | null;
+  content: string;
+  aiStatus: string;
+  aiSummary: string | null;
+  aiAnalysis: string | null;
+  aiError: string | null;
+  aiUpdatedAt: string | null;
+}
+
+export interface SyncHealthView {
+  consecutiveFailures: number;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  degraded: boolean;
+}
+
+export interface TelegraphsResponse {
+  items: TelegraphView[];
+  sync: SyncHealthView;
+}
+
+export interface SectorsRankingResponse {
+  window: SectorWindow;
+  startDate: string;
+  endDate: string;
+  items: SectorRankView[];
+}
+
+export interface SectorDetailResponse {
+  sector: { slug: string; name: string; categoryGroup: string; scopeHint: string };
+  window: SectorWindow;
+  startDate: string;
+  endDate: string;
+  mentionCount: number;
+  subConcepts: string[];
+  evidences: Array<{
+    id: number;
+    date: string;
+    title: string;
+    sourceUrl: string | null;
+    direction: string;
+    excerpt: string;
+    subConcepts: string[];
+  }>;
+  relatedTelegraphs: Array<{
+    id: number;
+    ctime: number;
+    level: string;
+    title: string | null;
+    content: string;
+    aiSummary: string | null;
+  }>;
+  relatedStocks: Array<StockPickView & { reportDate: string }>;
+  liveSignal?: SectorLiveSignalView | null;
+}
+
+export interface XwlbListResponse {
+  total: number;
+  page: number;
+  limit: number;
+  items: Array<{
+    date: string;
+    sourceMode: string;
+    status: string;
+    segmentCount: number;
+    summary: string;
+    marketMood: string;
+    analyzedAt: string | null;
+    errorMessage: string | null;
+  }>;
+}
+
+export interface XwlbDetailResponse {
+  date: string;
+  sourceMode: string;
+  status: string;
+  segmentCount: number;
+  rawText: string;
+  summary: string;
+  marketMood: string;
+  insightMd: string;
+  stocks: StockPickView[];
+  errorMessage: string | null;
+  analyzedAt: string | null;
+  updatedAt: string;
+  segments: Array<{
+    id: number;
+    seq: number;
+    title: string;
+    sourceUrl: string | null;
+    body: string;
+    mentions: Array<{
+      sectorSlug: string;
+      sectorName: string;
+      subConcepts: string[];
+      direction: string;
+      excerpt: string;
+    }>;
+  }>;
+}
+
+export interface AdminSession {
+  isAdmin: boolean;
+  name?: string;
+  csrf?: string;
+}
+
+export const SLOT_LABELS: Record<ReportSlot, string> = {
+  pre: "盘前 08:30",
+  mid: "午间 12:00",
+  post: "盘后 15:30",
+  evening: "晚间综合",
+};
+
+export async function fetchAdminSession(): Promise<AdminSession> {
+  try {
+    const res = await fetch("/api/stock/admin/session", { credentials: "same-origin" });
+    if (!res.ok) return { isAdmin: false };
+    return (await res.json()) as AdminSession;
+  } catch {
+    return { isAdmin: false };
+  }
+}
+
+export async function fetchIndicesClient(): Promise<IndexQuoteView[]> {
+  try {
+    const res = await fetch("/api/stock/indices");
+    if (!res.ok) return [];
+    const json = (await res.json()) as { items?: IndexQuoteView[] };
+    return json.items ?? [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchStockQuotesClient(codes: string[]): Promise<Record<string, StockQuoteView>> {
+  const uniq = [...new Set(codes.map((c) => c.trim()).filter(Boolean))].slice(0, 50);
+  if (uniq.length === 0) return {};
+  try {
+    const res = await fetch(`/api/stock/quotes?codes=${encodeURIComponent(uniq.join(","))}`);
+    if (!res.ok) return {};
+    const json = (await res.json()) as { quotes?: Record<string, StockQuoteView> };
+    return json.quotes ?? {};
+  } catch {
+    return {};
+  }
+}
+
+export async function regenerateReportClient(
+  csrf: string,
+  body: { date: string; slot: ReportSlot; markets?: string[]; horizons?: string[]; strengths?: string[] },
+): Promise<ReportView> {
+  const res = await fetch("/api/stock/admin/reports/regenerate", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json().catch(() => ({}))) as { report?: ReportView; message?: string };
+  if (!res.ok || !json.report) throw new Error(json.message ?? `生成失败 (HTTP ${res.status})`);
+  return json.report;
+}
+
+export async function submitManualXwlbClient(
+  csrf: string,
+  body: { date: string; content: string; overwrite?: boolean },
+): Promise<{ date: string; segmentCount: number; mentionsCount: number; stocksCount: number }> {
+  const res = await fetch("/api/stock/admin/xwlb", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    date?: string;
+    segmentCount?: number;
+    mentionsCount?: number;
+    stocksCount?: number;
+    error?: string;
+    message?: string;
+  };
+  if (res.status === 409) {
+    const err = new Error(json.message ?? "该日期已有记录") as Error & { status?: number };
+    err.status = 409;
+    throw err;
+  }
+  if (!res.ok) throw new Error(json.message ?? `保存失败 (HTTP ${res.status})`);
+  return {
+    date: json.date ?? body.date,
+    segmentCount: json.segmentCount ?? 0,
+    mentionsCount: json.mentionsCount ?? 0,
+    stocksCount: json.stocksCount ?? 0,
+  };
+}
+
+export async function streamAnalyzeTelegraphClient(
+  csrf: string,
+  telegraphId: number,
+  callbacks: {
+    onProgress?: (msg: string) => void;
+    onChunk?: (delta: string) => void;
+    onDone?: (res: { summary: string; analysis: string }) => void;
+    onError?: (msg: string) => void;
+  },
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch(`/api/stock/admin/telegraphs/${telegraphId}/analyze`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "x-csrf-token": csrf },
+    signal,
+  });
+  if (!res.ok) {
+    const json = (await res.json().catch(() => ({}))) as { message?: string };
+    callbacks.onError?.(json.message ?? `请求失败 (HTTP ${res.status})`);
+    return;
+  }
+  const reader = res.body?.getReader();
+  if (!reader) {
+    callbacks.onError?.("流式响应不可用");
+    return;
+  }
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      try {
+        const evt = JSON.parse(trimmed.slice(5).trim()) as {
+          type?: string;
+          message?: string;
+          delta?: string;
+          summary?: string;
+          analysis?: string;
+        };
+        if (evt.type === "progress" && evt.message) callbacks.onProgress?.(evt.message);
+        else if (evt.type === "chunk" && evt.delta) callbacks.onChunk?.(evt.delta);
+        else if (evt.type === "done") callbacks.onDone?.({ summary: evt.summary ?? "", analysis: evt.analysis ?? "" });
+        else if (evt.type === "error") callbacks.onError?.(evt.message ?? "解读失败");
+      } catch {
+        // 忽略分片中的半截事件
+      }
+    }
+  }
+}

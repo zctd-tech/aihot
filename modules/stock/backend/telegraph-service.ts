@@ -1,0 +1,357 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import { config } from "@aihot/backend/config";
+import { sql } from "@aihot/backend/db";
+import { enqueueOn, shutdownSignal } from "@aihot/backend/jobs/queue";
+import { failureKind } from "@aihot/backend/providers/receipts";
+import { fetchClsList, type ClsRawItem } from "./cls-fetcher.ts";
+import { runStockChatJson, runStockStreamChat } from "./llm.ts";
+import {
+  buildTelegraphAnalyzePrompt,
+  buildTelegraphStreamPrompt,
+  TELEGRAPH_ANALYZE_PROMPT_VERSION,
+  TelegraphAnalyzeSchema,
+} from "./prompts.ts";
+import { stockTelegraphQueue } from "./queues.ts";
+import type { TelegraphLevel, TelegraphRow } from "./types.ts";
+
+let consecutivePollFailures = 0;
+let lastPollSuccessAt: number | null = null;
+let lastPollError: string | null = null;
+let lastBackoffUntil = 0;
+
+export interface ClsSyncHealth {
+  consecutiveFailures: number;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  degraded: boolean;
+}
+
+let healthCache: { at: number; value: ClsSyncHealth } | null = null;
+
+/**
+ * 跨进程一致的电报同步健康度（优先读取 job_runs 表中 cron.stock.cls-poll 最近运行结果，带 5s 缓存，
+ * 使独立的 api 与 worker 进程看到完全一致的同步状态）。
+ */
+export async function getClsSyncHealth(): Promise<ClsSyncHealth> {
+  if (healthCache && Date.now() - healthCache.at < 5_000) {
+    return healthCache.value;
+  }
+  try {
+    const rows = await sql<{ status: string; finished_at: Date | null; error: string | null }[]>`
+      SELECT status, finished_at, error
+      FROM job_runs
+      WHERE job = 'stock.cls-poll' AND status IN ('ok', 'failed')
+      ORDER BY id DESC
+      LIMIT 6
+    `;
+    if (rows.length > 0) {
+      let failures = 0;
+      for (const r of rows) {
+        if (r.status === "failed") failures++;
+        else break;
+      }
+      const latestOk = rows.find((r) => r.status === "ok" && r.finished_at);
+      const latestFail = rows[0]?.status === "failed" ? rows[0] : null;
+      const value: ClsSyncHealth = {
+        consecutiveFailures: failures,
+        lastSuccessAt: latestOk?.finished_at ? latestOk.finished_at.toISOString() : null,
+        lastError: latestFail?.error ?? null,
+        degraded: failures >= 3,
+      };
+      healthCache = { at: Date.now(), value };
+      return value;
+    }
+  } catch {
+    // 单测或迁移前降级回进程内状态
+  }
+
+  return {
+    consecutiveFailures: consecutivePollFailures,
+    lastSuccessAt: lastPollSuccessAt ? new Date(lastPollSuccessAt).toISOString() : null,
+    lastError: lastPollError,
+    degraded: consecutivePollFailures >= 3,
+  };
+}
+
+function mapRow(r: {
+  id: string | number;
+  ctime: string | number;
+  level: string;
+  title: string | null;
+  content: string;
+  ai_status: string;
+  ai_summary: string | null;
+  ai_analysis: string | null;
+  ai_error: string | null;
+  ai_updated_at: Date | null;
+}): TelegraphRow {
+  return {
+    id: Number(r.id),
+    ctime: Number(r.ctime),
+    level: (r.level === "A" || r.level === "B" ? r.level : "C") as TelegraphLevel,
+    title: r.title,
+    content: r.content,
+    aiStatus: r.ai_status,
+    aiSummary: r.ai_summary,
+    aiAnalysis: r.ai_analysis,
+    aiError: r.ai_error,
+    aiUpdatedAt: r.ai_updated_at ? r.ai_updated_at.toISOString() : null,
+  };
+}
+
+/** 批量幂等写入电报，并返回本次新入库且需要自动预解读的 A/B 级电报 ID。 */
+export async function saveTelegraphs(items: ClsRawItem[], opts: { autoQueueAB?: boolean } = {}): Promise<{ inserted: number; queued: number }> {
+  if (!items.length) return { inserted: 0, queued: 0 };
+  const autoQueue = opts.autoQueueAB !== false;
+  let inserted = 0;
+  let queued = 0;
+
+  for (const item of items) {
+    const initialAiStatus = autoQueue && (item.level === "A" || item.level === "B") ? "pending" : "none";
+    const rows = await sql<{ id: string }[]>`
+      INSERT INTO stock_telegraphs (id, ctime, level, title, content, ai_status)
+      VALUES (${item.id}, ${item.ctime}, ${item.level}, ${item.title}, ${item.content}, ${initialAiStatus})
+      ON CONFLICT (id) DO NOTHING
+      RETURNING id
+    `;
+    if (rows.length > 0) {
+      inserted++;
+      if (initialAiStatus === "pending" && config.modelCallsEnabled) {
+        await enqueueOn(stockTelegraphQueue, { telegraphId: item.id }, { singletonKey: `tele:${item.id}` });
+        queued++;
+      }
+    }
+  }
+  return { inserted, queued };
+}
+
+/** 单次增量抓取（自动根据库内最新 ctime 选择全量首抓或增量轮询，断档自动回补最多 2 小时）。 */
+export async function pollClsOnce(): Promise<{ fetched: number; inserted: number; queued: number }> {
+  if (Date.now() < lastBackoffUntil) return { fetched: 0, inserted: 0, queued: 0 };
+
+  const [latest] = await sql<{ max_ctime: string | null }[]>`SELECT max(ctime) AS max_ctime FROM stock_telegraphs`;
+  const maxCtime = latest?.max_ctime ? Number(latest.max_ctime) : null;
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  try {
+    const batchSize = !maxCtime || nowSec - maxCtime > 900 ? 30 : 20;
+    const rawItems = await fetchClsList(batchSize);
+    const floor = !maxCtime
+      ? 0
+      : nowSec - maxCtime > 900
+        ? Math.max(maxCtime, nowSec - 7200)
+        : maxCtime;
+    const items = floor > 0 ? rawItems.filter((i) => i.ctime >= floor) : rawItems;
+
+    const { inserted, queued } = await saveTelegraphs(items, { autoQueueAB: true });
+    consecutivePollFailures = 0;
+    lastPollSuccessAt = Date.now();
+    lastPollError = null;
+    lastBackoffUntil = 0;
+    healthCache = null;
+    return { fetched: items.length, inserted, queued };
+  } catch (error) {
+    consecutivePollFailures++;
+    lastPollError = error instanceof Error ? error.message : String(error);
+    const delaySec = consecutivePollFailures >= 5 ? 300 : consecutivePollFailures >= 3 ? 60 : 30;
+    lastBackoffUntil = Date.now() + delaySec * 1000;
+    healthCache = null;
+    throw error;
+  }
+}
+
+/** 每分钟 cron 内部运行 3 次间隔 15s 的轮询（总时长 ~31s，留足 15s 调度拾取余量防止队列积压）。 */
+export async function pollClsMinuteWindow(): Promise<{ rounds: number; inserted: number; queued: number }> {
+  let rounds = 0;
+  let succeeded = 0;
+  let inserted = 0;
+  let queued = 0;
+  let lastErr: unknown = null;
+  for (let i = 0; i < 3; i++) {
+    if (shutdownSignal.signal.aborted) break;
+    try {
+      const r = await pollClsOnce();
+      rounds++;
+      succeeded++;
+      inserted += r.inserted;
+      queued += r.queued;
+    } catch (error) {
+      rounds++;
+      lastErr = error;
+      break;
+    }
+    if (i < 2) {
+      await sleep(15_000, undefined, { signal: shutdownSignal.signal }).catch(() => {});
+    }
+  }
+  if (succeeded === 0 && lastErr) throw lastErr;
+  return { rounds, inserted, queued };
+}
+
+/** 后台队列消费：为 A/B 级电报自动生成 1 行摘要 + 5 段完整解读。 */
+export async function analyzeTelegraphBackground(telegraphId: number, attemptTag?: string): Promise<{ status: string }> {
+  const claimed = await sql<{ id: string; title: string | null; content: string }[]>`
+    UPDATE stock_telegraphs
+    SET ai_status = 'running', ai_error = NULL
+    WHERE id = ${telegraphId} AND ai_status IN ('none', 'pending', 'failed')
+    RETURNING id, title, content
+  `;
+  if (!claimed.length) return { status: "skipped" };
+  const row = claimed[0]!;
+
+  try {
+    const prompt = buildTelegraphAnalyzePrompt(row.title, row.content);
+    const res = await runStockChatJson({
+      capability: "stockTelegraph",
+      purpose: "stock_telegraph_analyze",
+      subject: `telegraph:${telegraphId}`,
+      promptVersion: TELEGRAPH_ANALYZE_PROMPT_VERSION,
+      system: prompt.system,
+      user: prompt.user,
+      schema: TelegraphAnalyzeSchema,
+      maxTokens: 2400,
+      attemptTag,
+    });
+    await sql`
+      UPDATE stock_telegraphs
+      SET ai_status = 'done',
+          ai_summary = ${res.data.summary.slice(0, 120)},
+          ai_analysis = ${res.data.analysis_md},
+          ai_error = NULL,
+          ai_updated_at = now()
+      WHERE id = ${telegraphId}
+    `;
+    return { status: "done" };
+  } catch (error) {
+    const kind = failureKind(error);
+    const msg = kind === "budget"
+      ? "模型调用触发预算上限，请稍后重试"
+      : (error instanceof Error ? error.message : String(error)).slice(0, 500);
+    await sql`
+      UPDATE stock_telegraphs
+      SET ai_status = 'failed', ai_error = ${msg}
+      WHERE id = ${telegraphId}
+    `;
+    throw error;
+  }
+}
+
+export class TelegraphConflictError extends Error {
+  readonly code = "conflict";
+}
+
+/** 管理员按需流式解读任意电报（带 DB 并发锁，完成后落库持久化）。 */
+export async function streamAnalyzeTelegraph(
+  telegraphId: number,
+  onDelta: (chunk: string) => void,
+  signal?: AbortSignal,
+): Promise<{ summary: string; analysis: string }> {
+  const claimed = await sql<{ id: string; title: string | null; content: string; ai_status: string }[]>`
+    UPDATE stock_telegraphs
+    SET ai_status = 'running', ai_error = NULL
+    WHERE id = ${telegraphId} AND ai_status <> 'running'
+    RETURNING id, title, content, ai_status
+  `;
+  if (!claimed.length) {
+    const [exists] = await sql<{ ai_status: string }[]>`SELECT ai_status FROM stock_telegraphs WHERE id = ${telegraphId}`;
+    if (!exists) throw new Error("NOT_FOUND");
+    throw new TelegraphConflictError("该电报正在解读中，请稍候");
+  }
+  const row = claimed[0]!;
+  const prompt = buildTelegraphStreamPrompt(row.title, row.content);
+
+  try {
+    const { text } = await runStockStreamChat({
+      capability: "stockTelegraph",
+      purpose: "stock_telegraph_analyze",
+      subject: `telegraph:${telegraphId}`,
+      promptVersion: `${TELEGRAPH_ANALYZE_PROMPT_VERSION}-stream`,
+      system: prompt.system,
+      user: prompt.user,
+      attemptTag: `admin:${Date.now()}`,
+      onDelta,
+      signal,
+    });
+
+    const firstLine = text.split("\n").map((l) => l.trim()).find((l) => l.length > 0) ?? "";
+    const summary = firstLine.replace(/^结论摘要[:：]\s*/, "").slice(0, 120) || "已完成 AI 深度解读，点击展开查看完整分析。";
+
+    await sql`
+      UPDATE stock_telegraphs
+      SET ai_status = 'done',
+          ai_summary = ${summary},
+          ai_analysis = ${text},
+          ai_error = NULL,
+          ai_updated_at = now()
+      WHERE id = ${telegraphId}
+    `;
+    return { summary, analysis: text };
+  } catch (error) {
+    const msg = failureKind(error) === "budget"
+      ? "模型调用触发今日预算上限，请前往后台调整配额后重试"
+      : (error instanceof Error ? error.message : String(error)).slice(0, 500);
+    await sql`
+      UPDATE stock_telegraphs
+      SET ai_status = CASE WHEN ai_analysis IS NOT NULL THEN 'done' ELSE 'failed' END,
+          ai_error = ${msg}
+      WHERE id = ${telegraphId}
+    `;
+    throw new Error(msg);
+  }
+}
+
+export async function listTelegraphs(opts: { limit?: number; cursor?: number; level?: TelegraphLevel } = {}): Promise<TelegraphRow[]> {
+  const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+  const rows = await sql<{
+    id: string;
+    ctime: string;
+    level: string;
+    title: string | null;
+    content: string;
+    ai_status: string;
+    ai_summary: string | null;
+    ai_analysis: string | null;
+    ai_error: string | null;
+    ai_updated_at: Date | null;
+  }[]>`
+    SELECT id, ctime, level, title, content, ai_status, ai_summary, ai_analysis, ai_error, ai_updated_at
+    FROM stock_telegraphs
+    WHERE (${opts.level ?? null}::text IS NULL OR level = ${opts.level ?? null})
+      AND (${opts.cursor ?? null}::bigint IS NULL OR ctime < ${opts.cursor ?? null})
+    ORDER BY ctime DESC, id DESC
+    LIMIT ${limit}
+  `;
+  return rows.map(mapRow);
+}
+
+export async function listTelegraphsSince(sinceCtime: number, limit = 50): Promise<TelegraphRow[]> {
+  const rows = await sql<{
+    id: string;
+    ctime: string;
+    level: string;
+    title: string | null;
+    content: string;
+    ai_status: string;
+    ai_summary: string | null;
+    ai_analysis: string | null;
+    ai_error: string | null;
+    ai_updated_at: Date | null;
+  }[]>`
+    SELECT id, ctime, level, title, content, ai_status, ai_summary, ai_analysis, ai_error, ai_updated_at
+    FROM stock_telegraphs
+    WHERE ctime > ${sinceCtime}
+    ORDER BY ctime ASC, id ASC
+    LIMIT ${limit}
+  `;
+  return rows.map(mapRow);
+}
+
+export async function retainTelegraphs(now: Date): Promise<{ deleted: number }> {
+  const cutoff = Math.floor(now.getTime() / 1000) - 90 * 86400;
+  const rows = await sql<{ id: string }[]>`
+    DELETE FROM stock_telegraphs
+    WHERE ctime < ${cutoff}
+    RETURNING id
+  `;
+  return { deleted: rows.length };
+}
