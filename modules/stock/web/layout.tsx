@@ -11,6 +11,7 @@ export function useStockAdmin(): AdminSession {
 
 const SUB_NAV = [
   { to: "/stock", label: "投资洞察", exact: true },
+  { to: "/stock/daily", label: "股市日报", exact: false },
   { to: "/stock/telegraph", label: "实时电报", exact: false },
   { to: "/stock/sectors", label: "投资板块", exact: false },
   { to: "/stock/xwlb", label: "新闻联播", exact: false },
@@ -19,6 +20,7 @@ const SUB_NAV = [
 export default function StockLayout() {
   const { pathname } = useLocation();
   const [admin, setAdmin] = useState<AdminSession>({ isAdmin: false });
+  const isDailyPaper = pathname === "/stock/daily" || pathname.startsWith("/stock/daily/");
 
   useEffect(() => {
     let active = true;
@@ -30,8 +32,8 @@ export default function StockLayout() {
 
   return (
     <StockAdminContext.Provider value={admin}>
-      <div className="mx-auto max-w-[var(--page-max-wide)] pb-10">
-        {/* 窄屏（手机及折叠屏）下的 4 视图顶部切换条 */}
+      <div className={isDailyPaper ? "pb-10" : "mx-auto max-w-[var(--page-max-wide)] pb-10"}>
+        {/* 窄屏（手机及折叠屏）下的 5 视图顶部切换条 */}
         <nav aria-label="A股情报视图切换" className="mb-4 flex items-center gap-1.5 overflow-x-auto pb-1 wide:hidden">
           {SUB_NAV.map((item) => {
             const active = item.exact ? pathname === item.to : pathname === item.to || pathname.startsWith(`${item.to}/`);

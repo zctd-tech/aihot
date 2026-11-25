@@ -304,6 +304,149 @@ export interface AdminSession {
   csrf?: string;
 }
 
+export type WindDirection = "进攻偏多" | "结构轮动" | "震荡整理" | "防御偏空" | "冰点博弈";
+export type DivergenceDirection = "正向共振" | "正向超预期" | "结构分化" | "反向背离" | "负向共振";
+export type SectorDivergenceStatus = "正向共振" | "正向超预期" | "结构分化" | "反向背离" | "资金观望";
+export type PredictionStatus = "已兑现" | "部分兑现" | "证伪" | "延续观察";
+export type ThemeStage = "新启动" | "加速" | "分歧" | "延续" | "退潮";
+
+export interface DailyEditionNavView {
+  date: string;
+  issueNumber: number;
+  title: string;
+  windDirection: WindDirection;
+  riskAppetiteScore: number;
+  xwlbDivergenceDirection: DivergenceDirection;
+  xwlbDivergenceScore: number;
+}
+
+export interface DailySectorDivergenceRowView {
+  sector: string;
+  sectorSlug: string | null;
+  xwlbSignal: string;
+  marketAction: string;
+  changePct: number | null;
+  mainNetYi: number | null;
+  status: SectorDivergenceStatus;
+  reason: string;
+}
+
+export interface DailyHorizonStrategyView {
+  window: string;
+  stance: string;
+  summary: string;
+  drivers: string[];
+  focusSectors: string[];
+  tactics: string;
+  invalidation: string;
+}
+
+export interface DailyEditionContentView {
+  title: string;
+  subtitle: string;
+  leadParagraph: string;
+  highlights: Array<{ title: string; tag: string; summary: string; anchor?: string }>;
+  crossDay: {
+    summary: string;
+    prevDate: string | null;
+    prevChecks: Array<{
+      date: string;
+      prediction: string;
+      actual: string;
+      status: PredictionStatus;
+      comment: string;
+    }>;
+    themeTrajectories: Array<{
+      theme: string;
+      sectorSlug?: string | null;
+      stage: ThemeStage;
+      streakDays: number;
+      linkedDates: string[];
+      evolution: string;
+    }>;
+  };
+  marketWind: {
+    direction: WindDirection;
+    riskAppetiteScore: number;
+    capitalStyle: string;
+    summary: string;
+    intradayEvolution: Array<{ slot: ReportSlot; mood: string; summary: string }>;
+    analysis: string;
+    capitalDrivers: string[];
+    riskAlerts: string[];
+  };
+  xwlbDivergence: {
+    direction: DivergenceDirection;
+    score: number;
+    xwlbMood: string;
+    marketMood: string;
+    summary: string;
+    attribution: string;
+    expectationGap: string;
+    sectorMatrix: DailySectorDivergenceRowView[];
+  };
+  horizons: {
+    shortTerm: DailyHorizonStrategyView;
+    mediumTerm: DailyHorizonStrategyView;
+    longTerm: DailyHorizonStrategyView;
+  };
+  keyEvents: Array<{
+    time: string;
+    level: string;
+    title: string;
+    impact: string;
+    sectors: string[];
+    followUpDate?: string | null;
+  }>;
+}
+
+export interface DailyMarketSnapshotView {
+  indices: IndexQuoteView[];
+  sentiment: MarketSignalsResponse["sentiment"] | null;
+  topIndustryFlows: BoardFlowView[];
+  topConceptFlows: BoardFlowView[];
+  hotThemes: MarketSignalsResponse["hotThemes"];
+  resonances: PolicyCapitalResonanceView[];
+  quantBaseline: {
+    baseRiskScore: number;
+    baseWindDirection: WindDirection;
+    xwlbPolicyScore: number;
+    marketActionScore: number;
+    baseDivergenceScore: number;
+    baseDivergenceDirection: DivergenceDirection;
+  };
+  readingMinutes: number;
+  telegraphCount: number;
+  xwlbSegmentCount: number;
+}
+
+export interface StockDailyEditionView {
+  id: number;
+  issueNumber: number;
+  date: string;
+  title: string;
+  leadParagraph: string;
+  windDirection: WindDirection;
+  riskAppetiteScore: number;
+  xwlbDivergenceDirection: DivergenceDirection;
+  xwlbDivergenceScore: number;
+  prevDate: string | null;
+  nextDate: string | null;
+  marketSnapshot: DailyMarketSnapshotView;
+  content: DailyEditionContentView;
+  generatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DailyEditionPageResponse {
+  today: string;
+  edition: StockDailyEditionView | null;
+  index: DailyEditionNavView[];
+  trend: DailyEditionNavView[];
+  relatedStocks: StockPickView[];
+}
+
 export const SLOT_LABELS: Record<ReportSlot, string> = {
   pre: "盘前 08:30",
   mid: "午间 12:00",
@@ -358,6 +501,21 @@ export async function regenerateReportClient(
   const json = (await res.json().catch(() => ({}))) as { report?: ReportView; message?: string };
   if (!res.ok || !json.report) throw new Error(json.message ?? `生成失败 (HTTP ${res.status})`);
   return json.report;
+}
+
+export async function regenerateDailyEditionClient(
+  csrf: string,
+  body: { date?: string },
+): Promise<StockDailyEditionView> {
+  const res = await fetch("/api/stock/admin/daily/regenerate", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json().catch(() => ({}))) as { edition?: StockDailyEditionView; message?: string };
+  if (!res.ok || !json.edition) throw new Error(json.message ?? `股市日报生成失败 (HTTP ${res.status})`);
+  return json.edition;
 }
 
 export async function submitManualXwlbClient(

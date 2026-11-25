@@ -1,0 +1,885 @@
+import { useEffect, useMemo, useState } from "react";
+import { useLoaderData, useNavigate } from "react-router";
+import { beijingWeekday } from "@aihot/contracts/time";
+import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
+import { monthDay } from "@aihot/web/lib/format";
+import { pageMeta } from "@aihot/web/lib/seo";
+import type { Screen } from "@aihot/web/components/shell/screens";
+import { IconArrowLeft, IconArrowRight, IconList } from "@aihot/web/components/icons";
+import { Badge } from "@aihot/web/components/ui/Badge";
+import { IntentLink } from "@aihot/web/components/ui/IntentLink";
+import { Kicker } from "@aihot/web/components/ui/Kicker";
+import { OutlineSheet, type OutlineEntry } from "@aihot/web/components/ui/OutlineSheet";
+import { EmptyState, MoreLink } from "@aihot/web/components/ui/Page";
+import { Halftone } from "@aihot/web/features/report/Halftone";
+import {
+  fetchStockQuotesClient,
+  regenerateDailyEditionClient,
+  SLOT_LABELS,
+  type DailyEditionPageResponse,
+  type DailyHorizonStrategyView,
+  type StockQuoteView,
+} from "./api";
+import {
+  DailyArchiveSidebar,
+  DailyMonthDots,
+  DivergenceBipolarBar,
+  DivergenceTrendChart,
+  divergenceTone,
+  formatSigned,
+  predictionTone,
+  RiskAppetiteGauge,
+  stageTone,
+  windTone,
+} from "./components/DailyPaperWidgets";
+import { StockCard } from "./components/StockCard";
+import { useStockAdmin } from "./layout";
+
+export const handle: Screen = { tab: "stock", name: "股市日报" };
+export { pageHeaders as headers } from "@aihot/web/lib/api.server";
+
+export async function loader({ request, params }: { request: Request; params: { date?: string } }) {
+  const url = new URL(request.url);
+  const dateParam = params.date || url.searchParams.get("date");
+  const apiPath = dateParam
+    ? `/api/stock/daily/${encodeURIComponent(dateParam)}`
+    : "/api/stock/daily";
+  const page = await loadOr404<DailyEditionPageResponse>(apiPath, { signal: request.signal });
+  const codes = (page.relatedStocks ?? []).slice(0, 6).map((s) => s.code);
+  const quotes = codes.length > 0
+    ? await loadOr404<{ quotes: Record<string, StockQuoteView> }>(
+        `/api/stock/quotes?codes=${encodeURIComponent(codes.join(","))}`,
+        { signal: request.signal },
+      )
+        .then((r) => r.quotes ?? {})
+        .catch(() => ({} as Record<string, StockQuoteView>))
+    : ({} as Record<string, StockQuoteView>);
+  return cachedPage(60, { page, quotes });
+}
+
+export function meta({ data }: { data?: { page?: DailyEditionPageResponse } }) {
+  const ed = data?.page?.edition;
+  return pageMeta({
+    title: ed ? `股市日报 ${ed.date} · ${ed.title}` : "A 股股市日报",
+    description: ed
+      ? ed.leadParagraph.slice(0, 140)
+      : "每日收盘与《新闻联播》后出刊：跨日脉络关联、股市风向、联播偏离度量化归因与短中长三周期策略推演。",
+    path: ed ? `/stock/daily/${ed.date}` : "/stock/daily",
+  });
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+
+function SectionBlock({
+  id,
+  no,
+  label,
+  kicker,
+  children,
+}: {
+  id: string;
+  no: number;
+  label: string;
+  kicker?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section id={id} aria-labelledby={`${id}-t`} className="scroll-mt-[calc(var(--bar-h)+1.5rem)] pt-10 @[880px]:pt-14">
+      <header className="flex flex-wrap items-baseline justify-between gap-2 border-b border-line-strong pb-3">
+        <div className="flex items-baseline gap-3 @[880px]:gap-4">
+          <span className="num text-ui-title-2 font-black leading-none tracking-[-0.03em] text-accent @[880px]:text-ui-title-5">
+            {pad(no)}
+          </span>
+          <h2 id={`${id}-t`} className="min-w-0 text-ui-heading-lg font-black leading-[1.25] tracking-[-0.02em] text-ink @[880px]:text-ui-title-4">
+            {label}
+          </h2>
+        </div>
+        {kicker && <span className="text-ui-caption text-ink-4">{kicker}</span>}
+      </header>
+      {children}
+    </section>
+  );
+}
+
+function HorizonCard({
+  badge,
+  tone,
+  data,
+}: {
+  badge: string;
+  tone: "hot" | "accent" | "amber";
+  data: DailyHorizonStrategyView;
+}) {
+  return (
+    <article className="flex flex-col rounded-panel border border-line bg-surface p-4 sm:p-5">
+      <div className="flex items-center justify-between gap-2">
+        <Badge tone={tone}>{badge}</Badge>
+        <span className="text-ui-caption-sm text-ink-4">{data.window}</span>
+      </div>
+      <h3 className="mt-3 text-ui-body-lg font-bold leading-snug text-ink">{data.stance}</h3>
+      <p className="mt-2 text-ui-body-sm leading-[1.8] text-ink-2">{data.summary}</p>
+
+      {data.drivers.length > 0 && (
+        <div className="mt-3.5 border-t border-line-soft pt-3">
+          <div className="text-ui-caption-sm font-semibold text-ink-3">核心变量</div>
+          <ul className="mt-1.5 space-y-1 text-ui-caption-lg text-ink-2">
+            {data.drivers.map((d, i) => (
+              <li key={i} className="flex gap-2">
+                <span className="mt-[7px] size-1 shrink-0 rounded-full bg-accent" aria-hidden="true" />
+                <span>{d}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {data.focusSectors.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {data.focusSectors.map((sec) => (
+            <Badge key={sec} tone="neutral">{sec}</Badge>
+          ))}
+        </div>
+      )}
+
+      <div className="mt-auto space-y-1.5 pt-4 text-ui-caption">
+        {data.tactics && (
+          <div className="rounded-control bg-well px-3 py-2 text-ink-2">
+            <span className="font-semibold text-ink">策略节奏：</span>
+            {data.tactics}
+          </div>
+        )}
+        {data.invalidation && (
+          <div className="px-1 text-ink-4">
+            <span className="font-medium text-ink-3">证伪/风控：</span>
+            {data.invalidation}
+          </div>
+        )}
+      </div>
+    </article>
+  );
+}
+
+export default function StockDailyPage() {
+  const { page, quotes: initialQuotes } = useLoaderData<typeof loader>();
+  const admin = useStockAdmin();
+  const navigate = useNavigate();
+
+  const [edition, setEdition] = useState(page.edition);
+  const [quotes, setQuotes] = useState<Record<string, StockQuoteView>>(initialQuotes);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEdition(page.edition);
+    setQuotes(initialQuotes);
+    setErrMsg(null);
+  }, [page.edition, initialQuotes]);
+
+  const stockCodesKey = useMemo(
+    () => (page.relatedStocks ?? []).slice(0, 6).map((s) => s.code).join(","),
+    [page.relatedStocks],
+  );
+
+  useEffect(() => {
+    if (!stockCodesKey) return;
+    let active = true;
+    const codes = stockCodesKey.split(",");
+    void fetchStockQuotesClient(codes).then((next) => {
+      if (active && Object.keys(next).length > 0) setQuotes((prev) => ({ ...prev, ...next }));
+    });
+    return () => { active = false; };
+  }, [stockCodesKey]);
+
+  const editionDatesSet = useMemo(() => new Set(page.index.map((e) => e.date)), [page.index]);
+
+  const outline: OutlineEntry[] = useMemo(() => {
+    if (!edition) return [];
+    return [
+      { id: "report-start", text: "头版导语", level: 2, mark: "" },
+      { id: "s-crossday", text: "跨日关联与脉络追踪", level: 2, mark: "01" },
+      { id: "s-wind", text: "股市风向与盘面剖析", level: 2, mark: "02" },
+      { id: "s-divergence", text: "新闻联播偏离度分析", level: 2, mark: "03" },
+      { id: "s-horizons", text: "短 · 中 · 长三周期策略", level: 2, mark: "04" },
+      { id: "s-events", text: "核心要闻与重点标的", level: 2, mark: "05" },
+    ];
+  }, [edition]);
+
+  const handleRegenerate = async (targetDate: string) => {
+    if (!admin.isAdmin || !admin.csrf || regenerating) return;
+    setRegenerating(true);
+    setErrMsg(null);
+    try {
+      const next = await regenerateDailyEditionClient(admin.csrf, { date: targetDate });
+      setEdition(next);
+      void navigate(`/stock/daily/${next.date}`, { replace: true });
+    } catch (error) {
+      setErrMsg(error instanceof Error ? error.message : "生成股市日报失败");
+    } finally {
+      setRegenerating(false);
+    }
+  };
+
+  const recentChips = page.index.slice(0, 5);
+  const prevNav = edition?.prevDate ? page.index.find((i) => i.date === edition.prevDate) : null;
+  const nextNav = edition?.nextDate ? page.index.find((i) => i.date === edition.nextDate) : null;
+
+  return (
+    <div className="report-shell lg:-mx-5 lg:-mt-6 lg:flex lg:min-h-[calc(100dvh-120px)] wide:-mx-7">
+      <DailyArchiveSidebar index={page.index} current={edition?.date ?? null} />
+
+      <div className="min-w-0 flex-1 pb-6 lg:flex lg:flex-col lg:items-center lg:px-10 lg:pb-12 lg:pt-8">
+        {/* 窄屏近期期数切换 + 目录按钮 */}
+        <div className="mb-4 flex w-full max-w-[1160px] flex-wrap items-center justify-between gap-2 side:hidden">
+          <nav aria-label="近期股市日报" className="scrollbar-none flex min-w-0 flex-1 gap-1.5 overflow-x-auto py-0.5">
+            {recentChips.map((item) => {
+              const on = item.date === edition?.date;
+              return (
+                <IntentLink
+                  key={item.date}
+                  to={`/stock/daily/${item.date}`}
+                  aria-current={on ? "page" : undefined}
+                  className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-ui-caption-lg transition-colors ${
+                    on
+                      ? "border-ink bg-ink font-semibold text-bg"
+                      : "border-line-strong bg-surface text-ink-2 hover:text-ink"
+                  }`}
+                >
+                  <span>{item.date === page.today ? "今日" : monthDay(item.date)}</span>
+                  <span className={`font-mono text-ui-micro-8 ${on ? "opacity-80" : item.xwlbDivergenceScore >= 0 ? "text-hot" : "text-ok"}`}>
+                    {formatSigned(item.xwlbDivergenceScore)}
+                  </span>
+                </IntentLink>
+              );
+            })}
+          </nav>
+          {outline.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setOutlineOpen(true)}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3 text-ui-caption-lg font-medium text-ink-2 transition-colors hover:text-ink"
+            >
+              <IconList size={15} /> 本期目录
+            </button>
+          )}
+        </div>
+
+        {outline.length > 0 && (
+          <OutlineSheet title="本期目录" open={outlineOpen} onClose={() => setOutlineOpen(false)} outline={outline} />
+        )}
+
+        <div className="w-full lg:max-w-[1160px]">
+          {errMsg && (
+            <div role="alert" className="mb-4 flex items-center justify-between gap-2 rounded-control border border-hot bg-hot-soft px-3.5 py-2.5 text-ui-caption-lg text-hot">
+              <span>{errMsg}</span>
+              <button type="button" onClick={() => setErrMsg(null)} className="text-ui-caption underline">关闭</button>
+            </div>
+          )}
+
+          {!edition ? (
+            <div className="rounded-card border border-line bg-surface p-8 text-center">
+              <EmptyState title="暂未出刊《股市日报》">
+                系统会在每个交易日晚间《新闻联播》解析完成后自动出刊完整版《股市日报》。
+              </EmptyState>
+              {admin.isAdmin && (
+                <button
+                  type="button"
+                  disabled={regenerating}
+                  onClick={() => { void handleRegenerate(page.today); }}
+                  className="mt-4 rounded-control bg-accent px-4 py-2 text-ui-label font-semibold text-accent-contrast transition-colors hover:bg-accent-ink disabled:opacity-50"
+                >
+                  {regenerating ? "AI 撰稿中…" : `立即生成 ${page.today} 首期日报`}
+                </button>
+              )}
+            </div>
+          ) : (
+            <article className="@container [overflow-wrap:anywhere]">
+              {/* ── 报头与报眼（对标 AI 日报 Masthead） ── */}
+              <header className="pt-2 lg:pt-0">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-ui-caption text-ink-4">
+                  <span className="num">
+                    {edition.date.slice(0, 4)} 年 {Number(edition.date.slice(5, 7))} 月 {Number(edition.date.slice(8, 10))} 日 · {beijingWeekday(edition.date)}
+                  </span>
+                  <span className="hidden tracking-[0.28em] @[640px]:inline">跨日脉络 · 股市风向 · 联播偏离 · 三周期推演</span>
+                  <div className="flex items-center gap-2.5">
+                    <span>收盘与联播后出刊</span>
+                    {admin.isAdmin && (
+                      <button
+                        type="button"
+                        disabled={regenerating}
+                        onClick={() => { void handleRegenerate(edition.date); }}
+                        className="rounded-control bg-accent px-2.5 py-1 text-ui-caption-sm font-semibold text-accent-contrast transition-colors hover:bg-accent-ink disabled:opacity-50"
+                      >
+                        {regenerating ? "重算中…" : "重新生成本期"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-stretch justify-between gap-5 py-6 @[880px]:gap-10 @[880px]:py-8">
+                  <div className="flex min-w-0 flex-col justify-center">
+                    <h1 id="report-start" className="scroll-mt-[calc(var(--bar-h)+1.5rem)] flex items-baseline gap-1 font-black tracking-[-0.04em] text-ui-display-4 leading-none @[520px]:text-ui-display-6 @[880px]:text-ui-display-8">
+                      <span className="text-accent">股市</span>
+                      <span className="text-ink">日报</span>
+                    </h1>
+                    <p className="mt-3 text-ui-caption-md tracking-[0.32em] text-ink-4 @[880px]:mt-4 @[880px]:text-ui-caption-lg">
+                      A-SHARE DAILY BRIEFING · 联播与实盘双核对照
+                    </p>
+                  </div>
+
+                  {/* 报眼 */}
+                  <div className="flex shrink-0 items-stretch well rounded-panel">
+                    <div className="flex w-[112px] flex-col items-center justify-center px-2 py-3 text-center @[880px]:w-[150px] @[880px]:py-4">
+                      <span className="text-ui-caption-sm tracking-[0.2em] text-ink-4">第 {edition.issueNumber} 期</span>
+                      <Halftone
+                        seed={`stock-daily-${edition.date}`}
+                        className="num mt-2 whitespace-nowrap text-ui-display-5 font-black leading-[0.95] tracking-[-0.04em] text-ink @[880px]:text-ui-display-9"
+                      >
+                        {edition.date.slice(8, 10)}
+                      </Halftone>
+                      <span className="mt-2 text-ui-caption-md text-ink-2">
+                        {edition.date.slice(0, 4)} 年 {Number(edition.date.slice(5, 7))} 月
+                      </span>
+                      <span className="text-ui-caption-md text-ink-4">{beijingWeekday(edition.date)}</span>
+                    </div>
+                    <DailyMonthDots
+                      currentDate={edition.date}
+                      index={page.index}
+                      className="hidden w-[184px] border-l border-line px-4 py-3.5 @[760px]:block @[880px]:w-[204px]"
+                    />
+                  </div>
+                </div>
+
+                {/* 核心指标数据带 */}
+                <div className="flex flex-wrap items-baseline gap-x-6 gap-y-2 border-y border-line-strong py-3">
+                  {edition.marketSnapshot.indices.slice(0, 3).map((idx) => (
+                    <span key={idx.key} className="inline-flex items-baseline gap-1.5 whitespace-nowrap">
+                      <span className="text-ui-caption text-ink-4">{idx.short}</span>
+                      <span className="num text-ui-body-lg font-bold text-ink">{idx.value}</span>
+                      <span className={`num text-ui-caption font-semibold ${idx.change > 0 ? "text-hot" : idx.change < 0 ? "text-ok" : "text-ink-4"}`}>
+                        {idx.change > 0 ? "+" : ""}{idx.change.toFixed(2)}%
+                      </span>
+                    </span>
+                  ))}
+                  {edition.marketSnapshot.sentiment && (
+                    <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap text-ui-caption">
+                      <span className="text-ink-4">涨停/跌停</span>
+                      <strong className="num text-ui-body font-bold text-hot">{edition.marketSnapshot.sentiment.ztCount}</strong>
+                      <span className="text-ink-4">/</span>
+                      <strong className="num text-ui-body font-bold text-ok">{edition.marketSnapshot.sentiment.dtCount}</strong>
+                    </span>
+                  )}
+                  <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap text-ui-caption">
+                    <span className="text-ink-4">风向</span>
+                    <strong className="text-ui-body-sm font-bold text-ink">{edition.windDirection}</strong>
+                    <span className="num text-ink-4">({edition.riskAppetiteScore})</span>
+                  </span>
+                  <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap text-ui-caption">
+                    <span className="text-ink-4">联播偏离</span>
+                    <strong className={`num text-ui-body font-black ${edition.xwlbDivergenceScore > 0 ? "text-hot" : edition.xwlbDivergenceScore < 0 ? "text-ok" : "text-amber-ink"}`}>
+                      {edition.xwlbDivergenceDirection} {formatSigned(edition.xwlbDivergenceScore)}
+                    </strong>
+                  </span>
+                  <span className="ml-auto whitespace-nowrap text-ui-caption text-ink-4">
+                    约 {edition.marketSnapshot.readingMinutes || 4} 分钟读完
+                  </span>
+                </div>
+              </header>
+
+              {/* ── 头版（FrontPage） ── */}
+              <section aria-label="头版" className="grid border-b border-line @[880px]:grid-cols-[minmax(0,1fr)_310px] @[1040px]:grid-cols-[minmax(0,1fr)_350px]">
+                <div className="flex min-w-0 flex-col py-7 @[880px]:border-r @[880px]:border-line @[880px]:py-10 @[880px]:pr-10">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Kicker>头版定调</Kicker>
+                    <Badge tone={windTone(edition.windDirection)}>风向：{edition.windDirection}</Badge>
+                    <Badge tone={divergenceTone(edition.xwlbDivergenceDirection)}>
+                      联播：{edition.xwlbDivergenceDirection} ({formatSigned(edition.xwlbDivergenceScore)})
+                    </Badge>
+                  </div>
+                  <h2 className="mt-4 text-ui-title-5 font-black leading-[1.28] tracking-[-0.03em] text-ink [text-wrap:balance] @[520px]:text-ui-display-3 @[1040px]:text-ui-display-5 @[1040px]:leading-[1.22]">
+                    {edition.title}
+                  </h2>
+                  {edition.content.subtitle && (
+                    <p className="mt-3 text-ui-body-plus font-medium text-accent">
+                      {edition.content.subtitle}
+                    </p>
+                  )}
+                  <p className="mt-5 text-ui-body-xl leading-[1.9] text-ink-2 @[560px]:text-justify @[880px]:text-ui-subheading">
+                    {edition.leadParagraph}
+                  </p>
+
+                  {/* 一眼看清联播偏离核心句 */}
+                  {edition.content.xwlbDivergence.summary && (
+                    <div className="mt-6 rounded-panel border border-line bg-well px-4 py-3.5 text-ui-body-sm leading-relaxed text-ink-2">
+                      <span className="mr-2 font-semibold text-accent">联播对照一句话</span>
+                      {edition.content.xwlbDivergence.summary}
+                    </div>
+                  )}
+                </div>
+
+                {/* 右栏：今日看点 + 本期版面 */}
+                <aside className="min-w-0 border-t border-line py-7 @[880px]:border-t-0 @[880px]:py-10 @[880px]:pl-8">
+                  {edition.content.highlights.length > 0 && (
+                    <>
+                      <Kicker>今日看点</Kicker>
+                      <ol className="mt-2">
+                        {edition.content.highlights.map((h, i) => (
+                          <li key={i}>
+                            <a
+                              href={`#${h.anchor || "s-wind"}`}
+                              className="group flex gap-3.5 border-b border-line py-4"
+                            >
+                              <span className="num w-6 shrink-0 text-ui-title-2 font-black leading-[0.95] tracking-[-0.03em] text-accent">
+                                {i + 1}
+                              </span>
+                              <span className="min-w-0">
+                                <span className="flex flex-wrap items-center gap-1.5">
+                                  <Badge tone="neutral">{h.tag}</Badge>
+                                </span>
+                                <span className="mt-1.5 block text-ui-body font-bold leading-[1.5] text-ink transition-colors group-hover:text-accent">
+                                  {h.title}
+                                </span>
+                                {h.summary && (
+                                  <span className="mt-1 block text-ui-caption-lg leading-relaxed text-ink-3">
+                                    {h.summary}
+                                  </span>
+                                )}
+                              </span>
+                            </a>
+                          </li>
+                        ))}
+                      </ol>
+                    </>
+                  )}
+
+                  <nav aria-label="本期版面" className="mt-7">
+                    <Kicker>本期版面</Kicker>
+                    <ol className="mt-3">
+                      {[
+                        { id: "s-crossday", label: "跨日关联与脉络追踪", note: `${edition.content.crossDay.themeTrajectories.length} 主线` },
+                        { id: "s-wind", label: "股市风向与盘面剖析", note: edition.windDirection },
+                        { id: "s-divergence", label: "新闻联播偏离度分析", note: formatSigned(edition.xwlbDivergenceScore) },
+                        { id: "s-horizons", label: "短 · 中 · 长三周期策略", note: "3 周期" },
+                        { id: "s-events", label: "核心要闻与重点标的", note: `${edition.content.keyEvents.length} 要闻` },
+                      ].map((p, i) => (
+                        <li key={p.id}>
+                          <a href={`#${p.id}`} className="group flex items-baseline gap-2 py-1.5 text-ui-label-lg">
+                            <span className="num w-7 shrink-0 text-ui-body-sm font-bold text-ink">{pad(i + 1)}</span>
+                            <span className="min-w-0 flex-1 truncate text-ink-2 transition-colors group-hover:text-accent">{p.label}</span>
+                            <span className="num shrink-0 text-ui-caption text-ink-4">{p.note}</span>
+                          </a>
+                        </li>
+                      ))}
+                    </ol>
+                  </nav>
+                </aside>
+              </section>
+
+              {/* ── 01 版：跨日关联与脉络追踪 ── */}
+              <SectionBlock
+                id="s-crossday"
+                no={1}
+                label="跨日关联与脉络追踪"
+                kicker={edition.content.crossDay.prevDate ? `衔接 ${edition.content.crossDay.prevDate} 及近 7 日主线` : "初始脉络基线"}
+              >
+                {edition.content.crossDay.summary && (
+                  <p className="border-b border-line py-5 text-ui-body-plus leading-[1.9] text-ink-2 @[560px]:text-justify">
+                    <span className="mr-2 font-semibold text-accent">跨日总述</span>
+                    {edition.content.crossDay.summary}
+                  </p>
+                )}
+
+                <div className="mt-6 grid grid-cols-1 gap-6 @[880px]:grid-cols-2">
+                  {/* 左：前日预判复盘验证 */}
+                  <div>
+                    <div className="mb-3 flex items-center justify-between">
+                      <Kicker>前期预判复盘验证</Kicker>
+                      <span className="text-ui-caption-sm text-ink-4">对照历史日报检验逻辑闭环</span>
+                    </div>
+                    {edition.content.crossDay.prevChecks.length === 0 ? (
+                      <p className="rounded-panel border border-line bg-surface p-4 text-ui-body-sm text-ink-4">
+                        暂无更早期预判记录，下期起将自动回溯验证本期研判。
+                      </p>
+                    ) : (
+                      <div className="space-y-3">
+                        {edition.content.crossDay.prevChecks.map((chk, idx) => (
+                          <div key={idx} className="rounded-panel border border-line bg-surface p-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              {editionDatesSet.has(chk.date) ? (
+                                <IntentLink to={`/stock/daily/${chk.date}`} className="font-mono text-ui-caption font-semibold text-accent hover:text-accent-ink">
+                                  回看 {chk.date} 日报 ↗
+                                </IntentLink>
+                              ) : (
+                                <span className="font-mono text-ui-caption text-ink-3">{chk.date} 前情</span>
+                              )}
+                              <Badge tone={predictionTone(chk.status)}>{chk.status}</Badge>
+                            </div>
+                            <div className="mt-2.5 text-ui-body-sm text-ink">
+                              <span className="font-semibold text-ink-3">原预判：</span>
+                              {chk.prediction}
+                            </div>
+                            <div className="mt-1.5 text-ui-body-sm text-ink-2">
+                              <span className="font-semibold text-ink-3">今日实况：</span>
+                              {chk.actual}
+                            </div>
+                            {chk.comment && (
+                              <div className="mt-2 border-t border-line-soft pt-2 text-ui-caption-lg text-ink-3">
+                                复盘启示：{chk.comment}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 右：核心主线跨日演进轨迹 */}
+                  <div>
+                    <div className="mb-3 flex items-center justify-between">
+                      <Kicker>核心主线演进轨迹</Kicker>
+                      <span className="text-ui-caption-sm text-ink-4">新启动 → 加速 → 分歧 → 退潮</span>
+                    </div>
+                    <div className="space-y-3">
+                      {edition.content.crossDay.themeTrajectories.map((tr, idx) => (
+                        <div key={idx} className="rounded-panel border border-line bg-surface p-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {tr.sectorSlug ? (
+                                <IntentLink
+                                  to={`/stock/sectors?window=7d&slug=${encodeURIComponent(tr.sectorSlug)}`}
+                                  className="text-ui-body font-bold text-ink hover:text-accent"
+                                >
+                                  {tr.theme} ↗
+                                </IntentLink>
+                              ) : (
+                                <span className="text-ui-body font-bold text-ink">{tr.theme}</span>
+                              )}
+                              <Badge tone={stageTone(tr.stage)}>{tr.stage}</Badge>
+                            </div>
+                            <span className="num text-ui-caption text-ink-4">持续 {tr.streakDays} 日</span>
+                          </div>
+                          <p className="mt-2 text-ui-body-sm leading-relaxed text-ink-2">{tr.evolution}</p>
+                          {tr.linkedDates.length > 0 && (
+                            <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-ui-caption-sm">
+                              <span className="text-ink-4">关联日期：</span>
+                              {tr.linkedDates.map((d) =>
+                                editionDatesSet.has(d) ? (
+                                  <IntentLink
+                                    key={d}
+                                    to={`/stock/daily/${d}`}
+                                    className="rounded-mark bg-accent-soft px-1.5 py-0.5 font-mono text-accent hover:text-accent-ink"
+                                  >
+                                    {d.slice(5)}
+                                  </IntentLink>
+                                ) : (
+                                  <span key={d} className="rounded-mark bg-well px-1.5 py-0.5 font-mono text-ink-4">
+                                    {d.slice(5)}
+                                  </span>
+                                ),
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </SectionBlock>
+
+              {/* ── 02 版：股市风向与盘面深度剖析 ── */}
+              <SectionBlock
+                id="s-wind"
+                no={2}
+                label="股市风向与盘面剖析"
+                kicker={`资金风格：${edition.content.marketWind.capitalStyle || "结构轮动"}`}
+              >
+                <div className="mt-6 space-y-5">
+                  <RiskAppetiteGauge
+                    score={edition.riskAppetiteScore}
+                    direction={edition.windDirection}
+                    capitalStyle={edition.content.marketWind.capitalStyle}
+                  />
+
+                  {/* 日内 4 时段演变 */}
+                  {edition.content.marketWind.intradayEvolution.length > 0 && (
+                    <div className="rounded-panel border border-line bg-surface p-4">
+                      <div className="mb-3 flex items-center justify-between">
+                        <span className="text-ui-caption font-semibold text-ink-2">日内 4 时段情绪与主线演变</span>
+                        <MoreLink to={`/stock?date=${edition.date}`}>查看完整时段筛选</MoreLink>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2.5 @[680px]:grid-cols-2 @[1040px]:grid-cols-4">
+                        {edition.content.marketWind.intradayEvolution.map((pt) => (
+                          <IntentLink
+                            key={pt.slot}
+                            to={`/stock?date=${edition.date}&slot=${pt.slot}`}
+                            className="rounded-tile border border-line-soft bg-well p-3 transition-colors hover:border-line-strong"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-ui-caption font-semibold text-ink-3">{SLOT_LABELS[pt.slot]}</span>
+                              <Badge tone={pt.mood === "偏多" ? "hot" : pt.mood === "偏空" ? "ok" : "amber"}>
+                                {pt.mood}
+                              </Badge>
+                            </div>
+                            <p className="mt-2 line-clamp-3 text-ui-caption-lg leading-relaxed text-ink-2">{pt.summary}</p>
+                          </IntentLink>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 深度剖析正文 + 资金动向/风险提示 */}
+                  <div className="grid grid-cols-1 gap-6 @[880px]:grid-cols-[minmax(0,1.45fr)_minmax(280px,1fr)]">
+                    <div className="space-y-4">
+                      {edition.content.marketWind.summary && (
+                        <p className="text-ui-body-lg font-bold leading-snug text-ink">
+                          {edition.content.marketWind.summary}
+                        </p>
+                      )}
+                      {edition.content.marketWind.analysis
+                        .split(/\n+/)
+                        .map((para) => para.trim())
+                        .filter(Boolean)
+                        .map((para, i) => (
+                          <p key={i} className="text-ui-body leading-[1.9] text-ink-2 @[560px]:text-justify">
+                            {para}
+                          </p>
+                        ))}
+                    </div>
+
+                    <div className="space-y-4">
+                      {edition.content.marketWind.capitalDrivers.length > 0 && (
+                        <div className="rounded-panel border border-line bg-surface p-4">
+                          <Kicker>主力资金核心动向</Kicker>
+                          <ul className="mt-2.5 space-y-2 text-ui-body-sm leading-relaxed text-ink-2">
+                            {edition.content.marketWind.capitalDrivers.map((d, i) => (
+                              <li key={i} className="flex gap-2">
+                                <span className="mt-[8px] size-1.5 shrink-0 rounded-full bg-hot" aria-hidden="true" />
+                                <span>{d}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {edition.content.marketWind.riskAlerts.length > 0 && (
+                        <div className="rounded-panel border border-line bg-surface p-4">
+                          <Kicker>盘面风险提示</Kicker>
+                          <ul className="mt-2.5 space-y-2 text-ui-body-sm leading-relaxed text-ink-2">
+                            {edition.content.marketWind.riskAlerts.map((r, i) => (
+                              <li key={i} className="flex gap-2">
+                                <span className="mt-[8px] size-1.5 shrink-0 rounded-full bg-ok" aria-hidden="true" />
+                                <span>{r}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </SectionBlock>
+
+              {/* ── 03 版：新闻联播偏离度分析（核心亮点） ── */}
+              <SectionBlock
+                id="s-divergence"
+                no={3}
+                label="新闻联播偏离度分析"
+                kicker={`正向共振 vs 反向背离 · 量化得分 ${formatSigned(edition.xwlbDivergenceScore)}`}
+              >
+                <div className="mt-6 space-y-5">
+                  <DivergenceBipolarBar
+                    score={edition.xwlbDivergenceScore}
+                    direction={edition.xwlbDivergenceDirection}
+                    xwlbMood={edition.content.xwlbDivergence.xwlbMood}
+                    marketMood={edition.content.xwlbDivergence.marketMood}
+                  />
+
+                  <DivergenceTrendChart trend={page.trend} currentDate={edition.date} />
+
+                  {/* 深度归因 & 预期差双栏 */}
+                  <div className="grid grid-cols-1 gap-4 @[760px]:grid-cols-2">
+                    <div className="rounded-panel border border-line bg-surface p-5">
+                      <Kicker>偏离度深度归因</Kicker>
+                      <p className="mt-3 text-ui-body leading-[1.85] text-ink-2 @[560px]:text-justify">
+                        {edition.content.xwlbDivergence.attribution}
+                      </p>
+                    </div>
+                    <div className="rounded-panel border border-line bg-surface p-5">
+                      <Kicker>预期差与交易启示</Kicker>
+                      <p className="mt-3 text-ui-body leading-[1.85] text-ink-2 @[560px]:text-justify">
+                        {edition.content.xwlbDivergence.expectationGap}
+                      </p>
+                      <div className="mt-4 border-t border-line-soft pt-3">
+                        <MoreLink to={`/stock/xwlb?date=${edition.date}`}>查看当日《新闻联播》逐条原文与映射</MoreLink>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 板块级联播 × 盘面对照矩阵 */}
+                  {edition.content.xwlbDivergence.sectorMatrix.length > 0 && (
+                    <div className="overflow-hidden rounded-panel border border-line bg-surface">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
+                        <span className="text-ui-body-sm-plus font-semibold text-ink">联播主线 × 实盘响应对照矩阵</span>
+                        <span className="text-ui-caption-sm text-ink-4">点击板块直达新闻联播原文证据与近 7 日热度</span>
+                      </div>
+                      <div className="divide-y divide-line-soft">
+                        {edition.content.xwlbDivergence.sectorMatrix.map((row) => (
+                          <div
+                            key={row.sector}
+                            className="grid grid-cols-1 gap-2 px-4 py-3.5 @[760px]:grid-cols-[140px_190px_190px_100px_minmax(0,1fr)] @[760px]:items-center"
+                          >
+                            <div className="font-semibold text-ink">
+                              {row.sectorSlug ? (
+                                <IntentLink
+                                  to={`/stock/sectors?window=7d&slug=${encodeURIComponent(row.sectorSlug)}`}
+                                  className="hover:text-accent"
+                                >
+                                  {row.sector} ↗
+                                </IntentLink>
+                              ) : (
+                                row.sector
+                              )}
+                            </div>
+                            <div className="text-ui-caption-lg text-ink-3">{row.xwlbSignal}</div>
+                            <div className="font-mono text-ui-caption-lg">
+                              {row.changePct !== null ? (
+                                <span className={row.changePct >= 0 ? "text-hot" : "text-ok"}>
+                                  {row.changePct >= 0 ? "+" : ""}{row.changePct.toFixed(2)}%
+                                </span>
+                              ) : null}
+                              {row.changePct !== null && row.mainNetYi !== null ? <span className="text-ink-4"> · </span> : null}
+                              {row.mainNetYi !== null ? (
+                                <span className={row.mainNetYi >= 0 ? "font-semibold text-hot" : "text-ok"}>
+                                  主力{row.mainNetYi >= 0 ? "+" : ""}{row.mainNetYi.toFixed(2)}亿
+                                </span>
+                              ) : row.changePct === null ? (
+                                <span className="text-ink-4">{row.marketAction}</span>
+                              ) : null}
+                            </div>
+                            <div>
+                              <Badge tone={divergenceTone(row.status)}>{row.status}</Badge>
+                            </div>
+                            <div className="text-ui-caption-lg leading-relaxed text-ink-2">{row.reason}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </SectionBlock>
+
+              {/* ── 04 版：短 · 中 · 长三周期策略推演 ── */}
+              <SectionBlock
+                id="s-horizons"
+                no={4}
+                label="短 · 中 · 长三周期策略推演"
+                kicker="情绪博弈 · 景气验证 · 宏观格局"
+              >
+                <div className="mt-6 grid grid-cols-1 gap-4 @[900px]:grid-cols-3">
+                  <HorizonCard badge="短期 · 战术博弈" tone="hot" data={edition.content.horizons.shortTerm} />
+                  <HorizonCard badge="中期 · 景气配置" tone="accent" data={edition.content.horizons.mediumTerm} />
+                  <HorizonCard badge="长期 · 产业格局" tone="amber" data={edition.content.horizons.longTerm} />
+                </div>
+              </SectionBlock>
+
+              {/* ── 05 版：核心要闻与重点标的 ── */}
+              <SectionBlock
+                id="s-events"
+                no={5}
+                label="核心要闻与重点标的"
+                kicker={`收录 ${edition.content.keyEvents.length} 条关键催化 · ${page.relatedStocks.length} 只重点标的`}
+              >
+                {edition.content.keyEvents.length > 0 && (
+                  <div className="mt-4 grid grid-cols-1 border-b border-line @[760px]:grid-cols-2">
+                    {edition.content.keyEvents.map((ev, idx) => (
+                      <article
+                        key={idx}
+                        className={`flex flex-col border-b border-line py-5 ${
+                          idx % 2 === 0
+                            ? "@[760px]:pr-8"
+                            : "@[760px]:border-l @[760px]:border-line @[760px]:pl-8"
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center gap-2 text-ui-caption text-ink-3">
+                          <Badge tone={ev.level === "A" ? "hot" : "amber"}>{ev.level} 级</Badge>
+                          {ev.time && <span className="num text-ink-4">{ev.time}</span>}
+                          {ev.followUpDate && (
+                            editionDatesSet.has(ev.followUpDate) ? (
+                              <IntentLink to={`/stock/daily/${ev.followUpDate}`}>
+                                <Badge tone="accent">跟进 {monthDay(ev.followUpDate)} ↗</Badge>
+                              </IntentLink>
+                            ) : (
+                              <Badge tone="accent">跟进 {monthDay(ev.followUpDate)}</Badge>
+                            )
+                          )}
+                        </div>
+                        <h3 className="mt-2.5 text-ui-heading-sm font-bold leading-snug text-ink">{ev.title}</h3>
+                        <p className="mt-2 text-ui-body-sm leading-[1.8] text-ink-2">{ev.impact}</p>
+                        {ev.sectors.length > 0 && (
+                          <div className="mt-3 flex flex-wrap gap-1.5">
+                            {ev.sectors.map((s) => (
+                              <Badge key={s} tone="neutral">{s}</Badge>
+                            ))}
+                          </div>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                )}
+
+                {page.relatedStocks.length > 0 && (
+                  <div className="mt-6">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <Kicker>当日重点关注标的（实时行情联动）</Kicker>
+                      <MoreLink to={`/stock?date=${edition.date}`}>进入投资洞察筛选全部标的</MoreLink>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 @[880px]:grid-cols-2">
+                      {page.relatedStocks.slice(0, 6).map((st) => (
+                        <StockCard key={st.code} stock={st} quote={quotes[st.code]} />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </SectionBlock>
+
+              {/* ── 前后日报导航 ── */}
+              <nav aria-label="前后股市日报" className="mt-14 grid grid-cols-2 border-y border-line-strong">
+                {edition.prevDate ? (
+                  <IntentLink to={`/stock/daily/${edition.prevDate}`} className="group flex min-w-0 flex-col py-6 pr-5 @[880px]:pr-10">
+                    <span className="inline-flex items-center gap-1 text-ui-caption text-ink-4">
+                      <IconArrowLeft size={13} /> 前一期 · {monthDay(edition.prevDate)}
+                    </span>
+                    <span className="mt-2 line-clamp-2 text-ui-body-lg font-bold leading-snug text-ink transition-colors group-hover:text-accent">
+                      {prevNav?.title ?? `股市日报 · ${edition.prevDate}`}
+                    </span>
+                  </IntentLink>
+                ) : (
+                  <span />
+                )}
+                {edition.nextDate ? (
+                  <IntentLink to={`/stock/daily/${edition.nextDate}`} className="group flex min-w-0 flex-col items-end border-l border-line py-6 pl-5 text-right @[880px]:pl-10">
+                    <span className="inline-flex items-center gap-1 text-ui-caption text-ink-4">
+                      后一期 · {monthDay(edition.nextDate)} <IconArrowRight size={13} />
+                    </span>
+                    <span className="mt-2 line-clamp-2 text-ui-body-lg font-bold leading-snug text-ink transition-colors group-hover:text-accent">
+                      {nextNav?.title ?? `股市日报 · ${edition.nextDate}`}
+                    </span>
+                  </IntentLink>
+                ) : (
+                  <span className="border-l border-line" />
+                )}
+              </nav>
+
+              <footer className="py-8 text-center">
+                <div className="text-ui-label font-semibold tracking-[0.6em] text-ink-4">（本期完）</div>
+                <p className="mt-2.5 text-ui-caption text-ink-4">
+                  第 {edition.issueNumber} 期 · 依据当日实盘指数、主力资金、财联社电报与央视《新闻联播》自动量化对照生成
+                </p>
+              </footer>
+            </article>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

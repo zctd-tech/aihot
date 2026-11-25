@@ -1,9 +1,17 @@
 import { config } from "@aihot/backend/config";
+import { enqueueOn } from "@aihot/backend/jobs/queue";
 import { defineServerModule } from "@aihot/backend/modules";
 import { beijingDate } from "@aihot/contracts/time";
 import { registerStockRoutes } from "./api/routes.ts";
+import { generateDailyEdition, hasDailyEdition } from "./backend/daily-edition-service.ts";
 import { warmMarketSignals } from "./backend/market-signals-fetcher.ts";
-import { bindStockQueueRunners, stockReportQueue, stockTelegraphQueue, stockXwlbQueue } from "./backend/queues.ts";
+import {
+  bindStockQueueRunners,
+  stockDailyQueue,
+  stockReportQueue,
+  stockTelegraphQueue,
+  stockXwlbQueue,
+} from "./backend/queues.ts";
 import { generateSlotReport } from "./backend/report-service.ts";
 import { ensureStandardSectors, syncThsSectorsFromLive } from "./backend/sectors-seed.ts";
 import {
@@ -28,7 +36,25 @@ bindStockQueueRunners({
   },
   report: async (items) => {
     const results = [];
-    for (const item of items) results.push(await generateSlotReport(item.reportDate, item.slot, { generatedBy: "schedule", attemptTag: item.attemptTag }));
+    for (const item of items) {
+      const report = await generateSlotReport(item.reportDate, item.slot, { generatedBy: "schedule", attemptTag: item.attemptTag });
+      results.push(report);
+      // 晚间融合报告（新闻联播解析后）完成后，自动串联生成当日完整《股市日报》
+      if (item.slot === "evening" && config.modelCallsEnabled) {
+        await enqueueOn(
+          stockDailyQueue,
+          { reportDate: item.reportDate, attemptTag: item.attemptTag },
+          { singletonKey: `daily:${item.reportDate}` },
+        ).catch(() => {});
+      }
+    }
+    return results;
+  },
+  daily: async (items) => {
+    const results = [];
+    for (const item of items) {
+      results.push(await generateDailyEdition(item.reportDate, { generatedBy: "schedule", attemptTag: item.attemptTag }));
+    }
     return results;
   },
 });
@@ -58,8 +84,13 @@ export const stockServerModule = defineServerModule({
       env: "STOCK_REPORT_MODEL",
       purposes: ["stock_slot_report"],
     },
+    stockDaily: {
+      label: "股市日报（跨日关联、股市风向、联播偏离度与短中长三周期策略）",
+      env: "STOCK_DAILY_MODEL",
+      purposes: ["stock_daily_edition"],
+    },
   },
-  queues: [stockTelegraphQueue, stockXwlbQueue, stockReportQueue],
+  queues: [stockTelegraphQueue, stockXwlbQueue, stockReportQueue, stockDailyQueue],
   schedules: [
     {
       name: "stock.ths-sectors-sync",
@@ -119,6 +150,18 @@ export const stockServerModule = defineServerModule({
         const today = beijingDate(Date.now());
         if (!(await isTradingDay(today))) return;
         return generateSlotReport(today, "post", { generatedBy: "schedule" });
+      },
+    },
+    {
+      name: "stock.daily-edition",
+      cron: "30 21 * * 1-5",
+      missed: "once",
+      when: () => collecting() && config.modelCallsEnabled,
+      run: async () => {
+        const today = beijingDate(Date.now());
+        if (!(await isTradingDay(today))) return;
+        if (await hasDailyEdition(today)) return;
+        return generateDailyEdition(today, { generatedBy: "schedule" });
       },
     },
   ],

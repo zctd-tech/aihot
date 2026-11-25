@@ -197,3 +197,159 @@ export interface MarketSignalsSnapshot {
   sectorSignalsBySlug?: Record<string, SectorLiveSignal>;
   sectorSlugByName?: Record<string, string>;
 }
+
+export type WindDirection = "进攻偏多" | "结构轮动" | "震荡整理" | "防御偏空" | "冰点博弈";
+export type DivergenceDirection = "正向共振" | "正向超预期" | "结构分化" | "反向背离" | "负向共振";
+export type SectorDivergenceStatus = "正向共振" | "正向超预期" | "结构分化" | "反向背离" | "资金观望";
+export type PredictionStatus = "已兑现" | "部分兑现" | "证伪" | "延续观察";
+export type ThemeStage = "新启动" | "加速" | "分歧" | "延续" | "退潮";
+
+export interface DailyHighlightItem {
+  title: string;
+  tag: string;
+  summary: string;
+  anchor?: string;
+}
+
+export interface DailyPrevCheck {
+  date: string;
+  prediction: string;
+  actual: string;
+  status: PredictionStatus;
+  comment: string;
+}
+
+export interface DailyThemeTrajectory {
+  theme: string;
+  sectorSlug?: string | null;
+  stage: ThemeStage;
+  streakDays: number;
+  linkedDates: string[];
+  evolution: string;
+}
+
+export interface DailyIntradayPoint {
+  slot: ReportSlot;
+  mood: string;
+  summary: string;
+}
+
+export interface DailySectorDivergenceRow {
+  sector: string;
+  sectorSlug: string | null;
+  xwlbSignal: string;
+  marketAction: string;
+  changePct: number | null;
+  mainNetYi: number | null;
+  status: SectorDivergenceStatus;
+  reason: string;
+}
+
+export interface DailyHorizonStrategy {
+  window: string;
+  stance: string;
+  summary: string;
+  drivers: string[];
+  focusSectors: string[];
+  tactics: string;
+  invalidation: string;
+}
+
+export interface DailyKeyEvent {
+  time: string;
+  level: string;
+  title: string;
+  impact: string;
+  sectors: string[];
+  followUpDate?: string | null;
+}
+
+export interface DailyQuantBaseline {
+  baseRiskScore: number;
+  baseWindDirection: WindDirection;
+  xwlbPolicyScore: number;
+  marketActionScore: number;
+  baseDivergenceScore: number;
+  baseDivergenceDirection: DivergenceDirection;
+}
+
+export interface DailyMarketSnapshot {
+  indices: IndexQuote[];
+  sentiment: MarketSignalsSnapshot["sentiment"] | null;
+  topIndustryFlows: BoardFlowItem[];
+  topConceptFlows: BoardFlowItem[];
+  hotThemes: HotThemeItem[];
+  resonances: PolicyCapitalResonance[];
+  quantBaseline: DailyQuantBaseline;
+  readingMinutes: number;
+  telegraphCount: number;
+  xwlbSegmentCount: number;
+}
+
+export interface DailyEditionContent {
+  title: string;
+  subtitle: string;
+  leadParagraph: string;
+  highlights: DailyHighlightItem[];
+  crossDay: {
+    summary: string;
+    prevDate: string | null;
+    prevChecks: DailyPrevCheck[];
+    themeTrajectories: DailyThemeTrajectory[];
+  };
+  marketWind: {
+    direction: WindDirection;
+    riskAppetiteScore: number;
+    capitalStyle: string;
+    summary: string;
+    intradayEvolution: DailyIntradayPoint[];
+    analysis: string;
+    capitalDrivers: string[];
+    riskAlerts: string[];
+  };
+  xwlbDivergence: {
+    direction: DivergenceDirection;
+    score: number;
+    xwlbMood: string;
+    marketMood: string;
+    summary: string;
+    attribution: string;
+    expectationGap: string;
+    sectorMatrix: DailySectorDivergenceRow[];
+  };
+  horizons: {
+    shortTerm: DailyHorizonStrategy;
+    mediumTerm: DailyHorizonStrategy;
+    longTerm: DailyHorizonStrategy;
+  };
+  keyEvents: DailyKeyEvent[];
+}
+
+export interface DailyEditionNavItem {
+  date: string;
+  issueNumber: number;
+  title: string;
+  windDirection: WindDirection;
+  riskAppetiteScore: number;
+  xwlbDivergenceDirection: DivergenceDirection;
+  xwlbDivergenceScore: number;
+}
+
+export interface StockDailyEditionDetail {
+  id: number;
+  issueNumber: number;
+  date: string;
+  title: string;
+  leadParagraph: string;
+  windDirection: WindDirection;
+  riskAppetiteScore: number;
+  xwlbDivergenceDirection: DivergenceDirection;
+  xwlbDivergenceScore: number;
+  prevDate: string | null;
+  nextDate: string | null;
+  marketSnapshot: DailyMarketSnapshot;
+  content: DailyEditionContent;
+  generatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}

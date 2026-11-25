@@ -13,7 +13,7 @@ import {
 import { sql } from "@aihot/backend/db";
 
 export async function runStockChatJson<S extends z.ZodType>(opts: {
-  capability: "stockTelegraph" | "stockXwlb" | "stockReport";
+  capability: "stockTelegraph" | "stockXwlb" | "stockReport" | "stockDaily";
   purpose: string;
   subject: string;
   promptVersion: string;

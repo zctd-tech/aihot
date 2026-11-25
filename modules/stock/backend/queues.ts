@@ -16,18 +16,26 @@ export interface ReportGenerateJob {
   attemptTag?: string;
 }
 
+export interface DailyEditionGenerateJob {
+  reportDate: string;
+  attemptTag?: string;
+}
+
 let telegraphRunner: ((data: TelegraphAnalyzeJob[]) => Promise<unknown>) | null = null;
 let xwlbRunner: ((data: XwlbAnalyzeJob[]) => Promise<unknown>) | null = null;
 let reportRunner: ((data: ReportGenerateJob[]) => Promise<unknown>) | null = null;
+let dailyRunner: ((data: DailyEditionGenerateJob[]) => Promise<unknown>) | null = null;
 
 export function bindStockQueueRunners(runners: {
   telegraph: (data: TelegraphAnalyzeJob[]) => Promise<unknown>;
   xwlb: (data: XwlbAnalyzeJob[]) => Promise<unknown>;
   report: (data: ReportGenerateJob[]) => Promise<unknown>;
+  daily: (data: DailyEditionGenerateJob[]) => Promise<unknown>;
 }): void {
   telegraphRunner = runners.telegraph;
   xwlbRunner = runners.xwlb;
   reportRunner = runners.report;
+  dailyRunner = runners.daily;
 }
 
 export const stockTelegraphQueue = defineQueue<TelegraphAnalyzeJob>({
@@ -57,5 +65,15 @@ export const stockReportQueue = defineQueue<ReportGenerateJob>({
   run: async (items) => {
     if (!reportRunner) throw new Error("stockReportQueue runner not bound");
     return reportRunner(items);
+  },
+});
+
+export const stockDailyQueue = defineQueue<DailyEditionGenerateJob>({
+  name: "stock.daily-generate",
+  options: { policy: "singleton", retryLimit: 1, retryDelay: 90, expireInSeconds: 600 },
+  worker: { batchSize: 1, pollingIntervalSeconds: 10 },
+  run: async (items) => {
+    if (!dailyRunner) throw new Error("stockDailyQueue runner not bound");
+    return dailyRunner(items);
   },
 });

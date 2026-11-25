@@ -6,6 +6,7 @@ import { buildApp } from "../../../apps/api/src/app.ts";
 import { stockServerModule } from "../server.ts";
 import { makeClsSign } from "../backend/cls-fetcher.ts";
 import { isLegacyBseCode, marketFromCode, sanitizeStocks } from "../backend/code-validator.ts";
+import { computeDailyQuantBaseline } from "../backend/daily-divergence.ts";
 import { aggregateHotThemes, parseSinaBoardFlowJson } from "../backend/market-signals-fetcher.ts";
 import { createSectorMatcher, enrichMarketSignalsWithXwlb, matchExternalLabelToSectors } from "../backend/resonance-matcher.ts";
 import { ensureStandardSectors, resetSectorSeedCache, STANDARD_SECTORS } from "../backend/sectors-seed.ts";
@@ -254,6 +255,12 @@ test("anonymous visitors can read public stock APIs but are blocked with 401 on 
     const v1Res = await app.inject({ method: "GET", url: "/api/v1/stock/xwlb/latest" });
     assert.equal(v1Res.statusCode, 200);
 
+    const dailyPubRes = await app.inject({ method: "GET", url: "/api/stock/daily" });
+    assert.equal(dailyPubRes.statusCode, 200);
+
+    const dailyV1Res = await app.inject({ method: "GET", url: "/api/v1/stock/daily/latest" });
+    assert.equal(dailyV1Res.statusCode, 200);
+
     const sessionRes = await app.inject({ method: "GET", url: "/api/stock/admin/session" });
     assert.equal(sessionRes.statusCode, 200);
     assert.equal(sessionRes.json().isAdmin, false);
@@ -262,6 +269,7 @@ test("anonymous visitors can read public stock APIs but are blocked with 401 on 
     for (const req of [
       { method: "POST" as const, url: "/api/stock/admin/telegraphs/900001/analyze" },
       { method: "POST" as const, url: "/api/stock/admin/reports/regenerate", payload: { slot: "evening" } },
+      { method: "POST" as const, url: "/api/stock/admin/daily/regenerate", payload: { date: "2026-11-25" } },
       { method: "POST" as const, url: "/api/stock/admin/xwlb", payload: { date: "2026-11-24", content: "测试新闻联播正文内容超过二十个字" } },
       { method: "GET" as const, url: "/api/stock/admin/sectors" },
     ]) {
@@ -271,4 +279,101 @@ test("anonymous visitors can read public stock APIs but are blocked with 401 on 
   } finally {
     await app.close();
   }
+});
+
+test("daily divergence baseline distinguishes positive resonance from negative divergence", () => {
+  const semi = STANDARD_SECTORS.find((s) => s.name === "半导体")!;
+  const aero = STANDARD_SECTORS.find((s) => s.name === "商业航天")!;
+  const rank1d = [
+    {
+      slug: semi.slug,
+      code: semi.code,
+      name: semi.name,
+      categoryGroup: semi.categoryGroup,
+      count: 2,
+      prevCount: 1,
+      delta: 1,
+      trend: "↑+1",
+      daysCovered: 1,
+      latestDate: "2026-11-25",
+      bullishCount: 2,
+      topSubConcepts: ["光刻机"],
+    },
+    {
+      slug: aero.slug,
+      code: aero.code,
+      name: aero.name,
+      categoryGroup: aero.categoryGroup,
+      count: 2,
+      prevCount: 0,
+      delta: 2,
+      trend: "新上榜",
+      daysCovered: 1,
+      latestDate: "2026-11-25",
+      bullishCount: 2,
+      topSubConcepts: ["卫星互联网"],
+    },
+  ];
+
+  // 场景一：联播偏多 + 盘面大涨 + 主力净流入 → 正向共振
+  const bull = computeDailyQuantBaseline({
+    indices: [
+      { key: "sh000001", name: "上证指数", short: "上证", value: "3400.00", change: 1.45, changeAmt: 48, closed: true },
+      { key: "sz399006", name: "创业板指", short: "创业", value: "2300.00", change: 2.3, changeAmt: 51, closed: true },
+    ],
+    signals: {
+      date: "2026-11-25",
+      updatedAt: "2026-11-25T12:00:00Z",
+      degraded: false,
+      sentiment: { ztCount: 85, zbCount: 12, dtCount: 2, breakRate: 12.4, maxHeight: 6, yztAvgPct: 3.1, promotionRate: 40, ladder: [] },
+      hotThemes: [],
+      leaders: [],
+      industryFlows: [],
+      conceptFlows: [],
+      boardFlowIndex: {},
+      hotStockReasonByCode: {},
+      sectorSignalsBySlug: {
+        [semi.slug]: { slug: semi.slug, sectorName: semi.name, matchedBoardName: semi.name, changePct: 3.1, mainNetYi: 15.2, leader: "中芯国际", hotStockCount: 5, hotSamples: [], matchedThemes: [], xwlb7dCount: 4, xwlb1dCount: 2, xwlbTrend: "↑", resonanceLevel: "三振强共振" },
+        [aero.slug]: { slug: aero.slug, sectorName: aero.name, matchedBoardName: aero.name, changePct: 2.5, mainNetYi: 8.6, leader: "中国卫星", hotStockCount: 3, hotSamples: [], matchedThemes: [], xwlb7dCount: 3, xwlb1dCount: 2, xwlbTrend: "↑", resonanceLevel: "政策×资金" },
+      },
+    },
+    slotMoods: [{ slot: "evening", mood: "偏多" }],
+    xwlbMood: "偏多",
+    rank1d,
+    rank7d: rank1d,
+  });
+  assert.equal(bull.baseline.baseDivergenceDirection, "正向共振");
+  assert.ok(bull.baseline.baseDivergenceScore >= 40, `expected >= 40, got ${bull.baseline.baseDivergenceScore}`);
+  assert.equal(bull.sectorBaselineMatrix[0]!.status, "正向共振");
+
+  // 场景二：联播偏多 + 盘面大跌 + 联播板块主力流出 → 反向背离
+  const bear = computeDailyQuantBaseline({
+    indices: [
+      { key: "sh000001", name: "上证指数", short: "上证", value: "3250.00", change: -1.35, changeAmt: -44, closed: true },
+      { key: "sz399006", name: "创业板指", short: "创业", value: "2120.00", change: -2.4, changeAmt: -52, closed: true },
+    ],
+    signals: {
+      date: "2026-11-25",
+      updatedAt: "2026-11-25T12:00:00Z",
+      degraded: false,
+      sentiment: { ztCount: 22, zbCount: 24, dtCount: 18, breakRate: 52.1, maxHeight: 2, yztAvgPct: -2.5, promotionRate: 10, ladder: [] },
+      hotThemes: [],
+      leaders: [],
+      industryFlows: [],
+      conceptFlows: [],
+      boardFlowIndex: {},
+      hotStockReasonByCode: {},
+      sectorSignalsBySlug: {
+        [semi.slug]: { slug: semi.slug, sectorName: semi.name, matchedBoardName: semi.name, changePct: -2.8, mainNetYi: -18.5, leader: "", hotStockCount: 0, hotSamples: [], matchedThemes: [], xwlb7dCount: 4, xwlb1dCount: 2, xwlbTrend: "↑", resonanceLevel: null },
+        [aero.slug]: { slug: aero.slug, sectorName: aero.name, matchedBoardName: aero.name, changePct: -1.4, mainNetYi: -6.2, leader: "", hotStockCount: 0, hotSamples: [], matchedThemes: [], xwlb7dCount: 3, xwlb1dCount: 2, xwlbTrend: "↑", resonanceLevel: null },
+      },
+    },
+    slotMoods: [{ slot: "evening", mood: "偏空" }],
+    xwlbMood: "偏多",
+    rank1d,
+    rank7d: rank1d,
+  });
+  assert.equal(bear.baseline.baseDivergenceDirection, "反向背离");
+  assert.ok(bear.baseline.baseDivergenceScore <= -40, `expected <= -40, got ${bear.baseline.baseDivergenceScore}`);
+  assert.equal(bear.sectorBaselineMatrix[0]!.status, "反向背离");
 });

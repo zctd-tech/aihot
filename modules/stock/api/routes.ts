@@ -4,6 +4,12 @@ import { sessionPrincipal, type AdminPrincipal } from "@aihot/backend/admin/auth
 import { PUBLIC_API_CORS } from "@aihot/contracts/http-policy";
 import { beijingDate } from "@aihot/contracts/time";
 import { fetchIndices } from "../backend/indices-fetcher.ts";
+import {
+  DailyEditionConflictError,
+  generateDailyEdition,
+  getDailyEditionPage,
+  getLatestDailyEditionPublic,
+} from "../backend/daily-edition-service.ts";
 import { getOverviewData, generateSlotReport, ReportConflictError } from "../backend/report-service.ts";
 import { getCrossLinkedMarketSignals } from "../backend/resonance-service.ts";
 import { getSectorDetail, getSectorRanking, listAllSectors, upsertSector } from "../backend/sector-service.ts";
@@ -31,6 +37,10 @@ const RegenerateSchema = z.object({
   markets: z.array(z.string()).optional(),
   horizons: z.array(z.string()).optional(),
   strengths: z.array(z.string()).optional(),
+});
+
+const RegenerateDailySchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
 });
 
 const ManualXwlbSchema = z.object({
@@ -210,6 +220,26 @@ export function registerStockRoutes(app: FastifyInstance): void {
     return reply.header("Cache-Control", "no-store").send({ data });
   });
 
+  app.get("/api/stock/daily", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const data = await getDailyEditionPage(q.date);
+    if (!data) return reply.code(404).send({ error: "not_found", message: "暂无该日期的股市日报" });
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/stock/daily/:date", async (req, reply) => {
+    const { date } = req.params as { date: string };
+    const data = await getDailyEditionPage(date);
+    if (!data || !data.edition) return reply.code(404).send({ error: "not_found", message: "暂无该日期的股市日报" });
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/v1/stock/daily/latest", async (_req, reply) => {
+    for (const [k, v] of Object.entries(PUBLIC_API_CORS)) reply.header(k, v);
+    const data = await getLatestDailyEditionPublic();
+    return reply.header("Cache-Control", "no-store").send({ data });
+  });
+
   /** 前端探测当前用户是否为 AIHOT 管理员（绝不泄露给共享缓存）。 */
   app.get("/api/stock/admin/session", async (req, reply) => {
     reply.header("Cache-Control", "private, no-store");
@@ -285,6 +315,28 @@ export function registerStockRoutes(app: FastifyInstance): void {
         return reply.code(409).send({ error: "conflict", message: error.message });
       }
       return reply.code(500).send({ error: "generation_failed", message: error instanceof Error ? error.message : "生成失败" });
+    }
+  });
+
+  app.post("/api/stock/admin/daily/regenerate", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const parsed = RegenerateDailySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "invalid_request", message: "日期格式应为 YYYY-MM-DD" });
+    }
+    const targetDate = parsed.data.date ?? beijingDate(Date.now());
+    try {
+      const edition = await generateDailyEdition(targetDate, {
+        generatedBy: "admin",
+        attemptTag: `admin:${Date.now()}`,
+      });
+      return { edition };
+    } catch (error) {
+      if (error instanceof DailyEditionConflictError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(500).send({ error: "generation_failed", message: error instanceof Error ? error.message : "股市日报生成失败" });
     }
   });
 
