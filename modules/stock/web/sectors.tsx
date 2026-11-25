@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { useLoaderData, useNavigate } from "react-router";
-import { SITE } from "@aihot/site";
 import { beijingStamp } from "@aihot/contracts/time";
 import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
@@ -8,6 +7,7 @@ import type { Screen } from "@aihot/web/components/shell/screens";
 import { Badge } from "@aihot/web/components/ui/Badge";
 import { EmptyState } from "@aihot/web/components/ui/Page";
 import type { MarketSignalsResponse, SectorDetailResponse, SectorsRankingResponse, SectorWindow } from "./api";
+import { FilterToggle } from "./components/FilterControls";
 
 export const handle: Screen = { tab: "stock", name: "投资板块" };
 export { pageHeaders as headers } from "@aihot/web/lib/api.server";
@@ -32,7 +32,7 @@ export async function loader({ request }: { request: Request }) {
 
 export function meta() {
   return pageMeta({
-    title: `投资板块 · 新闻联播提及排行 · ${SITE.name}`,
+    title: "投资板块 · 新闻联播提及排行",
     description: "按央视《新闻联播》近 7 天、近 30 天及当日提及次数排序的 A 股细分投资板块排行榜与原文溯源证据。",
     path: "/stock/sectors",
   });
@@ -103,17 +103,9 @@ export default function StockSectorsPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           {resonanceCount > 0 && (
-            <button
-              type="button"
-              onClick={() => setOnlyResonance((v) => !v)}
-              className={`rounded-control border px-2.5 py-1 text-ui-caption font-medium transition-colors ${
-                onlyResonance
-                  ? "border-accent bg-accent-soft text-accent"
-                  : "border-line bg-surface text-ink-3 hover:text-ink"
-              }`}
-            >
+            <FilterToggle on={onlyResonance} onToggle={() => setOnlyResonance((v) => !v)}>
               今日资金/涨停共振 ({resonanceCount})
-            </button>
+            </FilterToggle>
           )}
           <div className="inline-flex rounded-control border border-line bg-bg-sunk p-0.5">
             {([["all", "全部"], ["同花顺行业", "行业"], ["同花顺概念", "概念"]] as const).map(([val, lbl]) => (

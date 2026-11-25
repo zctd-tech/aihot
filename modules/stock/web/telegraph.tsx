@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { useLoaderData } from "react-router";
-import { SITE } from "@aihot/site";
 import { beijingStamp } from "@aihot/contracts/time";
 import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
@@ -31,7 +30,7 @@ export async function loader({ request }: { request: Request }) {
 
 export function meta() {
   return pageMeta({
-    title: `财联社实时电报 · ${SITE.name}`,
+    title: "财联社实时电报",
     description: "财联社电报秒级 SSE 实时推送，A/B 级重要电报自动预生成 AI 投研解读。",
     path: "/stock/telegraph",
   });

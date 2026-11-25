@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
 import { useLoaderData, useNavigate, useSearchParams } from "react-router";
-import { SITE } from "@aihot/site";
 import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
 import type { Screen } from "@aihot/web/components/shell/screens";
@@ -17,6 +16,7 @@ import {
   type SectorWindow,
   type StockQuoteView,
 } from "./api";
+import { FilterSelect, FilterToggle } from "./components/FilterControls";
 import { IndicesBar } from "./components/IndicesBar";
 import { MarketSignalsPanel } from "./components/MarketSignalsPanel";
 import { StockCard } from "./components/StockCard";
@@ -52,7 +52,7 @@ export async function loader({ request }: { request: Request }) {
 
 export function meta() {
   return pageMeta({
-    title: `A 股投资洞察 · ${SITE.name}`,
+    title: "A 股投资洞察",
     description: "融合每日《新闻联播》政策主线与财联社实时电报的双信号 A 股投资洞察、细分板块排行与个股关注清单。",
     path: "/stock",
   });
@@ -177,16 +177,15 @@ export default function StockOverviewPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           {overview.availableDates.length > 0 && (
-            <select
+            <FilterSelect
               aria-label="选择日期"
               value={overview.date}
               onChange={(e) => switchParams(e.target.value)}
-              className="rounded-control border border-line bg-surface px-2.5 py-1.5 text-ui-caption text-ink"
             >
               {overview.availableDates.map((d) => (
                 <option key={d} value={d}>{d}</option>
               ))}
-            </select>
+            </FilterSelect>
           )}
 
           <div className="inline-flex rounded-control border border-line bg-bg-sunk p-0.5">
@@ -253,48 +252,40 @@ export default function StockOverviewPage() {
         </section>
       )}
 
-      {/* 多维本地筛选（零模型调用） */}
+      {/* 多维本地筛选（零模型调用，统一胶囊风格） */}
       <div className="mb-4 flex flex-wrap items-center gap-2">
-        <select aria-label="按市场筛选" value={fMarket} onChange={(e) => setFMarket(e.target.value)} className="rounded-control border border-line bg-surface px-2.5 py-1.5 text-ui-caption text-ink">
+        <FilterSelect aria-label="按市场筛选" value={fMarket} active={Boolean(fMarket)} onChange={(e) => setFMarket(e.target.value)}>
           <option value="">全部市场</option>
           <option value="主板">主板</option>
           <option value="创业板">创业板</option>
           <option value="科创板">科创板</option>
           <option value="北交所">北交所</option>
-        </select>
-        <select aria-label="按周期筛选" value={fHorizon} onChange={(e) => setFHorizon(e.target.value)} className="rounded-control border border-line bg-surface px-2.5 py-1.5 text-ui-caption text-ink">
+        </FilterSelect>
+        <FilterSelect aria-label="按周期筛选" value={fHorizon} active={Boolean(fHorizon)} onChange={(e) => setFHorizon(e.target.value)}>
           <option value="">全部周期</option>
           <option value="短线">短线</option>
           <option value="中线">中线</option>
-        </select>
-        <select aria-label="按确定性筛选" value={fStrength} onChange={(e) => setFStrength(e.target.value)} className="rounded-control border border-line bg-surface px-2.5 py-1.5 text-ui-caption text-ink">
+        </FilterSelect>
+        <FilterSelect aria-label="按确定性筛选" value={fStrength} active={Boolean(fStrength)} onChange={(e) => setFStrength(e.target.value)}>
           <option value="">全部确定性</option>
           <option value="强">强</option>
           <option value="中">中</option>
           <option value="弱">弱</option>
-        </select>
-        <select aria-label="按驱动来源筛选" value={fSignal} onChange={(e) => setFSignal(e.target.value)} className="rounded-control border border-line bg-surface px-2.5 py-1.5 text-ui-caption text-ink">
+        </FilterSelect>
+        <FilterSelect aria-label="按驱动来源筛选" value={fSignal} active={Boolean(fSignal)} onChange={(e) => setFSignal(e.target.value)}>
           <option value="">全部驱动来源</option>
           <option value="双信号共振">双信号共振</option>
           <option value="新闻联播政策">新闻联播政策</option>
           <option value="财联社催化">财联社催化</option>
-        </select>
-        <button
-          type="button"
-          onClick={() => setFResonanceOnly((v) => !v)}
-          className={`rounded-control border px-2.5 py-1.5 text-ui-caption font-medium transition-colors ${
-            fResonanceOnly
-              ? "border-accent bg-accent-soft text-accent"
-              : "border-line bg-surface text-ink-3 hover:text-ink"
-          }`}
-        >
+        </FilterSelect>
+        <FilterToggle on={fResonanceOnly} onToggle={() => setFResonanceOnly((v) => !v)}>
           只看资金/盘面验证
-        </button>
+        </FilterToggle>
         {fSector && (
           <button
             type="button"
             onClick={() => setFSector("")}
-            className="rounded-control border border-accent bg-accent-soft px-2.5 py-1.5 text-ui-caption font-medium text-accent"
+            className="inline-flex h-9 shrink-0 items-center rounded-full border border-accent/40 bg-accent-soft px-3.5 text-ui-caption-lg font-medium text-accent transition-colors lg:h-8"
           >
             板块：{fSector} ×
           </button>
@@ -310,7 +301,7 @@ export default function StockOverviewPage() {
               setFSector("");
               setFResonanceOnly(false);
             }}
-            className="text-ui-caption text-accent hover:text-accent-ink"
+            className="inline-flex h-9 shrink-0 items-center rounded-full px-2.5 text-ui-caption-lg font-medium text-accent transition-colors hover:text-accent-ink lg:h-8"
           >
             重置筛选
           </button>

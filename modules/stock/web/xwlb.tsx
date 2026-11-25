@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { useLoaderData, useNavigate } from "react-router";
-import { SITE } from "@aihot/site";
 import { beijingDate } from "@aihot/contracts/time";
 import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
@@ -33,7 +32,7 @@ export async function loader({ request }: { request: Request }) {
 
 export function meta() {
   return pageMeta({
-    title: `每日《新闻联播》政策汇总 · ${SITE.name}`,
+    title: "每日《新闻联播》政策汇总",
     description: "每日自动抓取央视《新闻联播》逐条完整文字稿，结构化标注受益细分板块并产出政策洞察与个股关注清单。",
     path: "/stock/xwlb",
   });
