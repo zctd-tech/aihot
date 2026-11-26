@@ -443,10 +443,15 @@ test("quant and trading API endpoints enforce public read-only vs admin auth and
   assert.ok(plan.evidence_hash.length === 16);
   assert.ok(Array.isArray(plan.items_json) && plan.items_json.length >= 2);
 
-  // Every planned investment decision must be permanently archived in stock_decision_logs
+  // Every planned investment decision must be permanently archived in stock_decision_logs with binary Qwen Jev judgment
   const logged = await queryDecisionLogs({ date: "2026-11-25" });
   assert.ok(logged.length >= 2, `expected >= 2 logged decisions, got ${logged.length}`);
-  assert.ok(logged.some((d) => d.instrument === "SH600519" && d.planId === plan.plan_id));
+  const maotaiLog = logged.find((d) => d.instrument === "SH600519" && d.planId === plan.plan_id);
+  assert.ok(maotaiLog);
+  assert.ok(maotaiLog.jevDecision.verdict === "是" || maotaiLog.jevDecision.verdict === "否");
+  assert.equal(typeof maotaiLog.jevDecision.pass, "boolean");
+  assert.equal(typeof maotaiLog.jevDecision.riskVeto, "boolean");
+  assert.equal("rationale" in maotaiLog.jevDecision, false);
 
   // Daily investment review summarizes account, quant ranks & decision archive
   const review = await generateDailyInvestmentReview({ reviewDate: "2026-11-25" });

@@ -75,11 +75,11 @@ export default function StockTradingPage() {
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-ui-title-3 font-bold tracking-[-0.02em] text-ink">开放式模拟验证台</h1>
             <Badge tone="ok">无需登录 · 开放验证</Badge>
-            <Badge tone="accent">模式：{trading.systemExecutionMode.toUpperCase()} · Qwen Jev 驱动</Badge>
+            <Badge tone="accent">Qwen Jev（是/否裁决）+ DeepSeek（策略与复盘）</Badge>
             {account.killSwitchActive && <Badge tone="hot">回撤熔断已激活</Badge>}
           </div>
           <p className="mt-1.5 text-ui-caption text-ink-3">
-            所有模拟盘决策由 Qwen Jev 引擎基于冻结证据自动生成并放行，全程受 L1–L4 硬风控与 T+1 五档实盘行情约束；每笔决策自动写入学习档案。
+            Qwen Jev 仅负责标的「是/否」二元准入与风险否决，仓位、限价、分析依据与每日复盘由 DeepSeek 完成；全程受 L1–L4 硬风控与 T+1 五档实盘行情约束，自动写入学习档案。
           </p>
         </div>
 
@@ -99,7 +99,7 @@ export default function StockTradingPage() {
                   void runOpenAction(
                     "gen-review",
                     () => openGenerateReviewClient(),
-                    "已用 Qwen 总结当日投资数据并生成每日复盘与投资心得（可在「复盘学习」查看）",
+                    "已用 DeepSeek 总结当日投资数据并生成每日复盘与投资心得（可在「复盘学习」查看）",
                   )
                 }
                 className="rounded-control border border-line bg-surface px-3 py-1.5 text-ui-label font-medium text-ink-2 hover:text-ink disabled:opacity-50"
@@ -113,12 +113,12 @@ export default function StockTradingPage() {
                   void runOpenAction(
                     "gen-plan",
                     () => openGeneratePlanClient(),
-                    "已调用 Qwen Jev 引擎生成最新交易计划（AUTO_APPROVED），全部决策已写入学习档案",
+                    "已完成 Qwen Jev 是/否裁决 + DeepSeek 交易计划生成（AUTO_APPROVED），全部决策已写入学习档案",
                   )
                 }
                 className="rounded-control bg-accent px-3.5 py-1.5 text-ui-label font-medium text-accent-contrast disabled:opacity-50"
               >
-                {busy === "gen-plan" ? "Qwen 决策中..." : "生成今日交易计划"}
+                {busy === "gen-plan" ? "裁决与规划中..." : "生成今日交易计划"}
               </button>
             </>
           )}
@@ -301,12 +301,23 @@ export default function StockTradingPage() {
                             <td className="num py-2 px-2 text-right font-semibold text-ink">{it.targetWeightPct}%</td>
                             <td className="py-2 px-2 text-ui-caption-sm text-ink-3">{it.priceBand}</td>
                             <td className="py-2 pl-2 text-ui-caption-sm text-ink-2">
-                              {jev?.actionChoice && (
+                              {jev?.verdict && (
+                                <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                                  <Badge tone={jev.verdict === "是" ? "ok" : "hot"}>
+                                    Jev 是/否：{jev.verdict}
+                                  </Badge>
+                                  {jev.yesProb !== undefined && (
+                                    <span className="font-mono text-ui-caption-sm text-ink-3">
+                                      P(是)={(Number(jev.yesProb) * 100).toFixed(0)}% · 风险否决={jev.riskVeto ? "是" : "否"}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                              {!jev?.verdict && jev?.actionChoice && (
                                 <div className="mb-1 flex flex-wrap items-center gap-1.5 text-accent">
                                   <span className="font-mono font-semibold">
                                     Jev={jev.actionChoice} · 信心 {jev.convictionScore ?? "-"}/5 · 置信 {jev.confidence !== undefined ? `${(Number(jev.confidence) * 100).toFixed(0)}%` : "-"}
                                   </span>
-                                  {jev.rationale && <span className="text-ink-3">({jev.rationale})</span>}
                                 </div>
                               )}
                               <div>{it.rationale}</div>

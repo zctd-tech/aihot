@@ -148,7 +148,7 @@ export default function StockJournalPage() {
             {review && <Badge tone="accent">模型：{review.modelUsed}</Badge>}
           </div>
           <p className="mt-1.5 text-ui-caption text-ink-3">
-            每日收盘后（15:45）与晚间计划后（21:40）由 Qwen 自动总结投资数据、剖析每笔决策对错并沉淀可复用投资心得；所有历史决策永久留档。
+            每日收盘后（15:45）与晚间计划后（21:40）由 DeepSeek 自动总结投资数据、剖析每笔决策对错并沉淀投资心得；Qwen Jev 的「是/否」二元裁决与冻结证据永久留档。
           </p>
         </div>
 
@@ -165,7 +165,7 @@ export default function StockJournalPage() {
             onClick={() => void handleGenerateReview()}
             className="rounded-control bg-accent px-3.5 py-1.5 text-ui-label font-medium text-accent-contrast disabled:opacity-50"
           >
-            {generating ? "Qwen 复盘生成中..." : "立即生成 / 刷新今日复盘"}
+            {generating ? "DeepSeek 复盘生成中..." : "立即生成 / 刷新今日复盘"}
           </button>
         </div>
       </header>
@@ -442,14 +442,20 @@ export default function StockJournalPage() {
                     {d.quantScore !== null && <span>综合分 <strong className="num text-ink">{(d.quantScore * 100).toFixed(1)}</strong></span>}
                     {d.sentimentScore !== null && <span>点时情感 <strong className="num text-ink">{d.sentimentScore >= 0 ? "+" : ""}{d.sentimentScore.toFixed(2)}</strong></span>}
                     {d.riskTemp !== null && <span>风险温度 <strong className="num text-ink">{d.riskTemp}/100</strong></span>}
-                    {jev.actionChoice && (
+                    {jev.verdict && (
+                      <span>
+                        Jev 是/否 <strong className={jev.verdict === "是" ? "text-accent" : "text-warn"}>{jev.verdict}</strong>
+                        {jev.yesProb !== undefined ? `（P(是)=${(Number(jev.yesProb) * 100).toFixed(0)}%，风险否决=${jev.riskVeto ? "是" : "否"}）` : ""}
+                      </span>
+                    )}
+                    {!jev.verdict && jev.actionChoice && (
                       <span>
                         Jev 判别 <strong className="text-accent">{jev.actionChoice}</strong>
                         {jev.convictionScore ? ` · 信心 ${jev.convictionScore}/5` : ""}
                         {jev.confidence !== undefined ? ` · 置信 ${(Number(jev.confidence) * 100).toFixed(0)}%` : ""}
                       </span>
                     )}
-                    {probs.buy !== undefined && (
+                    {!jev.verdict && probs.buy !== undefined && (
                       <span className="font-mono">
                         P(买/持/卖/过)=
                         {(Number(probs.buy ?? 0) * 100).toFixed(0)}/

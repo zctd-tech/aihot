@@ -921,8 +921,13 @@ export interface InvestmentLessonView {
 export interface JevDecisionView {
   modelUsed?: string;
   protocol?: string;
-  actionChoice?: string;
+  pass?: boolean;
   riskVeto?: boolean;
+  yesProb?: number;
+  noProb?: number;
+  verdict?: "是" | "否";
+  // Legacy fields kept optional for older archived logs
+  actionChoice?: string;
   convictionScore?: number;
   confidence?: number;
   probabilities?: { buy?: number; hold?: number; sell?: number; skip?: number };

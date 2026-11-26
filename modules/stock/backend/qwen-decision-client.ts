@@ -3,13 +3,14 @@ import { config, credential } from "@aihot/backend/config";
 import { runStockChatJson } from "./llm.ts";
 
 /**
- * 阿里云百炼 Qwen 投资决策引擎（双系统协同）：
- * 1. System One（Jev 决策模型 `decision-model-preview`）：
- *    若配置了百炼 SystemOne 端点（DASHSCOPE_SYSTEMONE_URL 或 DASHSCOPE_WORKSPACE_ID）且账号已开通预览权限，
- *    直接通过官方 System One 协议一次前向传播输出严格校准的动作选择、风险是非判断与信心评分概率分布。
- * 2. System Two 兜底与深度推演（Qwen 旗舰模型 `qwen4-max`）：
- *    当 `decision-model-preview` 尚未开通或返回 403/404 时，无缝降级为百炼 `qwen4-max` 执行同构 Jev 结构化概率决策，
- *    并保留可追溯的模型路由标记（`protocol` / `modelUsed`）。
+ * 阿里云百炼 Qwen Jev 二元决策门禁（严格只做「是 / 否」判断）：
+ * - 职责边界：仅输出每个候选/持仓标的的「是 / 否」二元裁决（是否通过准入、是否触发一票否决）及校准概率；
+ *   不写任何分析长文、不生成仓位/价格/复盘心得——其余全部工作交由 DeepSeek 处理。
+ * - 双通道执行：
+ *   1. 原生百炼 System One Jev（`decision-model-preview`，需配置 `DASHSCOPE_WORKSPACE_ID` / `DASHSCOPE_SYSTEMONE_URL`）：
+ *      仅提交 `type: "noul"` 的严格是/否二元问题；
+ *   2. 百炼 Qwen 同构兜底通道（`stockJevGate` 能力，默认 `qwen3.8-max` 非思考模式）：
+ *      在 `decision-model-preview` 未开通时，输出同构纯布尔 `{ pass, risk_veto, yes_prob }`，绝不输出自由文本。
  */
 
 export interface JevDecisionCandidateInput {
@@ -26,35 +27,23 @@ export interface JevDecisionCandidateInput {
   riskFlags: string[];
 }
 
-export interface JevStructuredDecision {
+export interface JevBinaryJudgment {
   modelUsed: string;
-  protocol: "systemone_jev" | "qwen_jev_compatible" | "deterministic_fallback";
-  actionChoice: "BUY" | "HOLD" | "SELL" | "SKIP";
+  protocol: "systemone_jev_noul" | "qwen_jev_noul_fallback" | "deterministic_fallback";
+  pass: boolean;
   riskVeto: boolean;
-  convictionScore: number; // 1..5
-  probabilities: {
-    buy: number;
-    hold: number;
-    sell: number;
-    skip: number;
-  };
-  confidence: number; // 0..1
-  rationale: string;
+  yesProb: number;
+  noProb: number;
+  verdict: "是" | "否";
 }
 
-const QwenJevBatchSchema = z.object({
-  decisions: z.array(
+const QwenJevBinaryBatchSchema = z.object({
+  judgments: z.array(
     z.object({
       instrument: z.string().min(6),
-      action_choice: z.enum(["BUY", "HOLD", "SELL", "SKIP"]),
+      pass: z.boolean(),
       risk_veto: z.boolean().default(false),
-      conviction_score: z.number().min(1).max(5).default(3),
-      prob_buy: z.number().min(0).max(1).default(0.25),
-      prob_hold: z.number().min(0).max(1).default(0.25),
-      prob_sell: z.number().min(0).max(1).default(0.25),
-      prob_skip: z.number().min(0).max(1).default(0.25),
-      confidence: z.number().min(0).max(1).default(0.6),
-      rationale: z.string().min(4),
+      yes_prob: z.number().min(0).max(1).default(0.5),
     }),
   ).default([]),
 });
@@ -67,9 +56,20 @@ function resolveSystemOneUrl(): string | null {
   return null;
 }
 
-async function tryNativeSystemOneJev(
+function parseNoulBool(obj: Record<string, unknown>): { answer: boolean; yesProb: number } {
+  const raw = obj.answer;
+  const answer = raw === true || String(raw).toLowerCase() === "yes" || String(raw) === "是";
+  const probs = (obj.probabilities ?? {}) as Record<string, number>;
+  const yesProb = Number(probs.yes ?? probs.YES ?? probs.true ?? (answer ? 0.75 : 0.25));
+  return {
+    answer,
+    yesProb: Math.max(0, Math.min(1, Number.isFinite(yesProb) ? yesProb : answer ? 0.75 : 0.25)),
+  };
+}
+
+async function tryNativeSystemOneJevBinary(
   candidate: JevDecisionCandidateInput,
-): Promise<JevStructuredDecision | null> {
+): Promise<JevBinaryJudgment | null> {
   const endpoint = resolveSystemOneUrl();
   const apiKey = credential("models", "DASHSCOPE_API_KEY");
   if (!endpoint || !apiKey) return null;
@@ -89,6 +89,7 @@ async function tryNativeSystemOneJev(
   });
 
   try {
+    const modelName = process.env.DASHSCOPE_JEV_MODEL?.trim() || "decision-model-preview";
     const res = await fetch(endpoint, {
       method: "POST",
       headers: {
@@ -96,26 +97,18 @@ async function tryNativeSystemOneJev(
         authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: process.env.DASHSCOPE_JEV_MODEL?.trim() || "decision-model-preview",
+        model: modelName,
         state,
         questions: {
-          action_choice: {
-            type: "choice",
-            instructions: "结合 A 股 T+1 量化排名、下行风险与市场风险温度，判断该标的最优操作动作",
-            criteria: {
-              BUY: "高胜率与合理风报比，适合午后买入",
-              HOLD: "已持仓且动量与排名仍在保留区，适合继续持有",
-              SELL: "已持仓但跌出保留区或风险上升，适合早盘卖出",
-              SKIP: "当前性价比不足或大盘环境偏弱，暂不介入",
-            },
+          pass: {
+            type: "noul",
+            instructions: candidate.isHeld
+              ? "在当前量化排名与风险温度下，该持仓标的是否继续保留（是=保留，否=卖出）"
+              : "在当前量化排名、下行分位与市场温度下，该候选标的是否通过买入准入判断（是=通过，否=不买）",
           },
           risk_veto: {
             type: "noul",
-            instructions: "该标的是否存在应一票否决买入的高危风险",
-          },
-          conviction_level: {
-            type: "score",
-            criteria: ["极低", "偏低", "中性", "较高", "极高"],
+            instructions: "该标的是否存在应一票否决的高危风险（是=否决，否=无一票否决风险）",
           },
         },
       }),
@@ -124,28 +117,19 @@ async function tryNativeSystemOneJev(
     if (!res.ok) return null;
     const json = (await res.json()) as Record<string, unknown>;
     const answers = (json.answers ?? json.results ?? json) as Record<string, Record<string, unknown>>;
-    const actionObj = answers.action_choice ?? {};
-    const vetoObj = answers.risk_veto ?? {};
-    const convObj = answers.conviction_level ?? {};
-
-    const rawChoice = String(actionObj.answer ?? actionObj.choice ?? "SKIP").toUpperCase();
-    const actionChoice = (["BUY", "HOLD", "SELL", "SKIP"].includes(rawChoice) ? rawChoice : "SKIP") as JevStructuredDecision["actionChoice"];
-    const probs = (actionObj.probabilities ?? {}) as Record<string, number>;
+    const passParsed = parseNoulBool(answers.pass ?? {});
+    const vetoParsed = parseNoulBool(answers.risk_veto ?? {});
+    const finalPass = passParsed.answer && !vetoParsed.answer;
+    const yesProb = Number(passParsed.yesProb.toFixed(3));
 
     return {
-      modelUsed: process.env.DASHSCOPE_JEV_MODEL?.trim() || "decision-model-preview",
-      protocol: "systemone_jev",
-      actionChoice,
-      riskVeto: Boolean(vetoObj.answer === true || vetoObj.answer === "yes"),
-      convictionScore: Math.max(1, Math.min(5, Number(convObj.score ?? convObj.answer ?? 3) || 3)),
-      probabilities: {
-        buy: Number(probs.BUY ?? (actionChoice === "BUY" ? 0.7 : 0.1)),
-        hold: Number(probs.HOLD ?? (actionChoice === "HOLD" ? 0.7 : 0.1)),
-        sell: Number(probs.SELL ?? (actionChoice === "SELL" ? 0.7 : 0.1)),
-        skip: Number(probs.SKIP ?? (actionChoice === "SKIP" ? 0.7 : 0.1)),
-      },
-      confidence: Number(actionObj.confidence ?? 0.75),
-      rationale: `百炼 SystemOne Jev 决策模型给出 ${actionChoice}（置信度 ${(Number(actionObj.confidence ?? 0.75) * 100).toFixed(0)}%）`,
+      modelUsed: modelName,
+      protocol: "systemone_jev_noul",
+      pass: passParsed.answer,
+      riskVeto: vetoParsed.answer,
+      yesProb,
+      noProb: Number((1 - yesProb).toFixed(3)),
+      verdict: finalPass ? "是" : "否",
     };
   } catch {
     return null;
@@ -153,116 +137,94 @@ async function tryNativeSystemOneJev(
 }
 
 /**
- * 批量执行 Jev 风格结构化投资决策评估：
- * 优先尝试原生百炼 System One `decision-model-preview`，未开通时无缝切换至百炼 `qwen4-max` 同构校准评估。
+ * 批量执行 Qwen Jev 严格「是 / 否」二元判断：
+ * 绝不生成分析文本、仓位或复盘，仅输出布尔判断与是/否概率，供后续 DeepSeek 规划层消费。
  */
 export async function evaluateCandidatesWithQwenJev(opts: {
   businessDate: string;
   candidates: JevDecisionCandidateInput[];
   marketContext: Record<string, unknown>;
   attemptTag?: string;
-}): Promise<Record<string, JevStructuredDecision>> {
-  const out: Record<string, JevStructuredDecision> = {};
+}): Promise<Record<string, JevBinaryJudgment>> {
+  const out: Record<string, JevBinaryJudgment> = {};
   if (opts.candidates.length === 0) return out;
 
-  // 1. Try native DashScope System One Jev if workspace URL is configured
+  // 1. 优先尝试原生百炼 System One Jev（纯 noul 是/否原语）
   const remaining: JevDecisionCandidateInput[] = [];
   for (const c of opts.candidates) {
-    const nativeRes = await tryNativeSystemOneJev(c);
+    const nativeRes = await tryNativeSystemOneJevBinary(c);
     if (nativeRes) out[c.instrument] = nativeRes;
     else remaining.push(c);
   }
   if (remaining.length === 0) return out;
 
-  // 2. Fallback to Qwen flagship (`qwen4-max` via DashScope) emitting Jev-calibrated System-1 probability judgments
+  // 2. 降级调用 Qwen 专属二元门禁能力（stockJevGate），严格仅返回是/否布尔值与概率
   if (config.modelCallsEnabled) {
     try {
       const res = await runStockChatJson({
-        capability: "stockTradePlan",
-        purpose: "stock_jev_decision_eval",
-        subject: `jev_eval:${opts.businessDate}`,
-        promptVersion: "stock-jev-eval-v1",
+        capability: "stockJevGate",
+        purpose: "stock_jev_binary_gate",
+        subject: `jev_binary:${opts.businessDate}`,
+        promptVersion: "stock-jev-binary-v2",
         system:
-          "你是基于 Qwen 架构的 A 股结构化投资决策模型（Jev/System-1 校准风格）。你必须严格依据输入的量化排名、10%下行分位、点时情感与市场温度输出客观概率分布与明确决策理由，严禁编造输入之外的标的，只输出合法 JSON。",
-        user: `请对以下候选与持仓标的逐一输出 Jev 结构化决策（动作选择、风险否决、1-5 信心评分、四类动作校准概率分布与核心判断依据）：
+          "你是 Qwen Jev 是/否二元裁决器。你只做严格的布尔「是/否」判断（pass、risk_veto、yes_prob），严禁输出任何分析文字、理由、仓位或价格建议，只返回合法 JSON。",
+        user: `请对下列每只标的仅做「是/否」判断（未持仓判断：是否通过买入准入；已持仓判断：是否继续保留），只输出 JSON：
 {
-  "decisions": [
-    {
-      "instrument": "SH600050",
-      "action_choice": "BUY | HOLD | SELL | SKIP",
-      "risk_veto": false,
-      "conviction_score": 4,
-      "prob_buy": 0.62,
-      "prob_hold": 0.18,
-      "prob_sell": 0.05,
-      "prob_skip": 0.15,
-      "confidence": 0.74,
-      "rationale": "简洁具体的量化+情感+风控决策依据（30-70字）"
-    }
+  "judgments": [
+    { "instrument": "SH600050", "pass": true, "risk_veto": false, "yes_prob": 0.68 }
   ]
 }
+判断原则：
+- riskFlags 非空（ST/RISK_ONLY/LIMIT_DOWN_FREQ）必须 risk_veto=true 且 pass=false；
+- 市场风险温度偏低或盈亏比/排名不足时应果断给 pass=false。
 
-【宏观与账户上下文】
-${JSON.stringify(opts.marketContext, null, 2)}
+【市场上下文】
+${JSON.stringify(opts.marketContext)}
 
-【待评估标的列表】
-${JSON.stringify(remaining, null, 2)}`,
-        schema: QwenJevBatchSchema,
-        maxTokens: 2600,
-        temperature: 0.1,
+【标的列表】
+${JSON.stringify(remaining)}`,
+        schema: QwenJevBinaryBatchSchema,
+        maxTokens: 1200,
+        temperature: 0.0,
         attemptTag: opts.attemptTag,
       });
 
-      const modelLabel = `${res.model} (qwen-jev)`;
-      for (const d of res.data.decisions) {
-        const inst = d.instrument.trim().toUpperCase();
+      const modelLabel = `${res.model} (jev-yes/no)`;
+      for (const j of res.data.judgments) {
+        const inst = j.instrument.trim().toUpperCase();
+        const finalPass = j.pass && !j.risk_veto;
+        const yesProb = Number(Math.max(0, Math.min(1, j.yes_prob)).toFixed(3));
         out[inst] = {
           modelUsed: modelLabel,
-          protocol: "qwen_jev_compatible",
-          actionChoice: d.action_choice,
-          riskVeto: d.risk_veto,
-          convictionScore: d.conviction_score,
-          probabilities: {
-            buy: Number(d.prob_buy.toFixed(3)),
-            hold: Number(d.prob_hold.toFixed(3)),
-            sell: Number(d.prob_sell.toFixed(3)),
-            skip: Number(d.prob_skip.toFixed(3)),
-          },
-          confidence: Number(d.confidence.toFixed(3)),
-          rationale: d.rationale,
+          protocol: "qwen_jev_noul_fallback",
+          pass: j.pass,
+          riskVeto: j.risk_veto,
+          yesProb,
+          noProb: Number((1 - yesProb).toFixed(3)),
+          verdict: finalPass ? "是" : "否",
         };
       }
     } catch (err) {
-      console.warn("[stock/jev] Qwen Jev evaluation fell back to deterministic rules:", err instanceof Error ? err.message : String(err));
+      console.warn("[stock/jev] Qwen Jev yes/no gate fell back to deterministic rules:", err instanceof Error ? err.message : String(err));
     }
   }
 
-  // 3. Ensure every candidate has a deterministic fallback record if model skipped it
+  // 3. 确定性兜底，确保每只候选都有完整的是/否裁决记录
   for (const c of remaining) {
     if (out[c.instrument]) continue;
     const hasRisk = c.riskFlags.length > 0;
-    const actionChoice: JevStructuredDecision["actionChoice"] = hasRisk
-      ? c.isHeld ? "SELL" : "SKIP"
-      : c.isHeld
-        ? c.quantRank <= 5 ? "HOLD" : "SELL"
-        : c.quantRank <= 5 ? "BUY" : "SKIP";
+    const pass = !hasRisk && c.quantRank <= 5;
+    const yesProb = hasRisk ? 0.05 : pass ? 0.68 : 0.25;
     out[c.instrument] = {
       modelUsed: "deterministic-jev-fallback",
       protocol: "deterministic_fallback",
-      actionChoice,
+      pass,
       riskVeto: hasRisk,
-      convictionScore: hasRisk ? 1 : c.quantRank <= 3 ? 4 : 3,
-      probabilities: {
-        buy: actionChoice === "BUY" ? 0.65 : 0.1,
-        hold: actionChoice === "HOLD" ? 0.65 : 0.1,
-        sell: actionChoice === "SELL" ? 0.65 : 0.1,
-        skip: actionChoice === "SKIP" ? 0.65 : 0.1,
-      },
-      confidence: 0.65,
-      rationale: hasRisk
-        ? `命中风控标记（${c.riskFlags.join(",")}），判定 ${actionChoice}`
-        : `量化融合排名 #${c.quantRank}（评分 ${(c.quantScore * 100).toFixed(1)}），判定 ${actionChoice}`,
+      yesProb,
+      noProb: Number((1 - yesProb).toFixed(3)),
+      verdict: pass ? "是" : "否",
     };
   }
+
   return out;
 }

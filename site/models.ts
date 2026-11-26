@@ -58,6 +58,6 @@ export const PRESETS: Record<string, ModelPreset> = {
  * 例：{ score: "glm-5.3-flash-selection", groupReview: "mimo-v2.6-flash" }
  */
 export const DEFAULTS: Record<string, string> = {
-  stockTradePlan: "qwen4-max",
-  stockReview: "qwen4-max",
+  // Qwen Jev 只负责「是 / 否」二元投资判断；交易计划撰写、每日复盘与其余全部步骤仍默认交由 DeepSeek（default）
+  stockJevGate: "qwen3.8-max",
 };

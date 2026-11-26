@@ -269,7 +269,8 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     attemptTag: opts.attemptTag,
   });
 
-  let planModelUsed = Object.values(jevMap)[0]?.modelUsed ?? "deterministic-quant-v1";
+  const jevGateModel = Object.values(jevMap)[0]?.modelUsed ?? "deterministic-jev-fallback";
+  let planModelUsed = "deterministic-quant-v1";
   let rawSummary = "";
   let rawRegime = evidence.macro.windDirection;
   let draftItems: Array<{
@@ -284,10 +285,10 @@ export async function generateEvidenceFrozenTradePlan(opts: {
   if (config.modelCallsEnabled) {
     try {
       const promptSystem =
-        "你是严谨的 A 股量化组合经理（由 Qwen 决策引擎驱动）。你只能从冻结证据 EvidenceBundle 与 Qwen Jev 概率评估中的现有持仓与 Top12 候选池挑选标的，严禁编造列表之外的股票代码，只输出合法 JSON。";
-      const promptUser = `请结合以下已冻结的【EvidenceBundle】与【Qwen Jev 决策评估】生成次日交易计划草案（输出 JSON）：
+        "你是严谨的 A 股量化组合经理（由 DeepSeek 驱动）。Qwen Jev 门禁模型已完成每个标的的严格「是/否」二元准入判断；你负责结合冻结证据 EvidenceBundle 与 Qwen Jev 是/否结果，完成组合配置、仓位、限价带、分析理由与证伪条件设计。严禁编造列表之外的股票代码，只输出合法 JSON。";
+      const promptUser = `请结合以下已冻结的【EvidenceBundle】与【Qwen Jev 是/否二元裁决】生成次日交易计划草案（输出 JSON）：
 {
-  "summary": "60字内核心执行概要（结合市场风险温度、联播偏离度、Qwen Jev 概率倾向与量化融合 Top 候选）",
+  "summary": "60字内核心执行概要（结合市场风险温度、联播偏离度、Qwen Jev 是/否门禁通过情况与量化融合 Top 候选）",
   "market_regime": "市场状态标签（如 进攻偏多 / 结构轮动 / 震荡控仓 / 冰点防御）",
   "items": [
     {
@@ -295,17 +296,17 @@ export async function generateEvidenceFrozenTradePlan(opts: {
       "action": "BUY | SELL | HOLD",
       "target_weight_pct": 25,
       "price_band": "盘口限价区间说明",
-      "rationale": "结合 LightGBM/Ranking-LSTM 排名、Qwen Jev 信心评分、下行风险分位、情感与板块共振的依据",
+      "rationale": "结合 LightGBM/Ranking-LSTM 排名、下行风险分位、情感与板块共振的完整分析依据",
       "invalidation_rule": "明确的证伪或止损退仓条件"
     }
   ]
 }
 硬约束：
-1. BUY 标的最多选 3 只且不得包含 isSt=true、riskOnlyVeto=true 或近 10 日跌停 >2 次的标的；
-2. 现有持仓若排名跌出前 5 或达到最长持仓期应给出 SELL；仍在 Top5 内可给出 HOLD；
+1. BUY 标的最多选 3 只，优先从 Qwen Jev 裁决为「是」（verdict="是" 且 riskVeto=false）的标的中挑选；严禁买入 isSt=true、riskOnlyVeto=true、Jev riskVeto=true 或近 10 日跌停 >2 次的标的；
+2. 现有持仓若排名跌出前 5、Jev 裁决为「否」或达到最长持仓期应给出 SELL；仍在 Top5 内且 Jev 为「是」可给出 HOLD；
 3. 单票 target_weight_pct <= 35，总仓位结合 riskAppetiteScore 合理克制。
 
-【Qwen Jev 结构化决策评估】
+【Qwen Jev 是/否二元裁决结果（仅含是/否与概率）】
 ${JSON.stringify(jevMap, null, 2)}
 
 【EvidenceBundle】
@@ -470,7 +471,7 @@ ${JSON.stringify(evidence, null, 2)}`;
       ${planId}, ${businessDate}::date, ${executionMode}, ${initialStatus}, ${evidence.modelVersionId},
       ${evidenceHash}, ${sql.json(evidence as never)}, ${rawSummary.slice(0, 300)}, ${rawRegime},
       ${riskAudit.macroMaxExposurePct}, ${sql.json(finalItems as never)},
-      ${sql.json({ ...riskAudit, modelUsed: planModelUsed, jevDecisions: jevMap } as never)},
+      ${sql.json({ ...riskAudit, modelUsed: planModelUsed, jevGateModel, jevDecisions: jevMap } as never)},
       ${opts.generatedBy ?? "schedule"},
       ${autoApprovePaper ? "system:open-paper-auto" : null},
       ${autoApprovePaper ? "开放式模拟验证自动放行（仍受 L1–L4 硬风控约束）" : null},
@@ -528,7 +529,7 @@ ${JSON.stringify(evidence, null, 2)}`;
       stockName: it.stockName,
       sectorName: it.sectorName,
       action: it.riskBlocked ? "RISK_BLOCKED" : it.action,
-      modelUsed: jev?.modelUsed ?? planModelUsed,
+      modelUsed: `${planModelUsed} + ${jev?.modelUsed ?? jevGateModel}`,
       jevDecision: (jev ?? {}) as unknown as Record<string, unknown>,
       quantRank: it.rank,
       quantScore: it.quantScore,
@@ -542,7 +543,7 @@ ${JSON.stringify(evidence, null, 2)}`;
         invalidationRule: it.invalidationRule,
         candidateMeta: r?.meta_json ?? {},
       },
-      reasoningMd: `${it.rationale}${jev?.rationale ? `\n\n**Qwen Jev 评估**：${jev.rationale}（信心 ${jev.convictionScore}/5 · 置信 ${(jev.confidence * 100).toFixed(0)}%）` : ""}\n\n**证伪条件**：${it.invalidationRule}`,
+      reasoningMd: `${it.rationale}${jev ? `\n\n**Qwen Jev 是/否裁决**：${jev.verdict}（P(是)=${(jev.yesProb * 100).toFixed(0)}% · 风险否决=${jev.riskVeto ? "是" : "否"}）` : ""}\n\n**证伪条件**：${it.invalidationRule}`,
       riskVerdict: it.riskBlocked ? "BLOCK" : riskAudit.macroMaxExposurePct < 85 ? "CAP" : "ALLOW",
     });
   }

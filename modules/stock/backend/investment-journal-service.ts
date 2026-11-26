@@ -230,7 +230,7 @@ export async function generateDailyInvestmentReview(opts: {
         subject: `investment_review:${reviewDate}`,
         promptVersion: INVESTMENT_REVIEW_PROMPT_VERSION,
         system:
-          "你是资深 A 股量化交易员与投资复盘教练（由 Qwen 驱动）。请客观、犀利、不粉饰错误地复盘当日投资数据与全部决策，提炼真正可落地改进系统的投资心得与纪律，严格输出 JSON。",
+          "你是资深 A 股量化交易员与投资复盘教练（由 DeepSeek 驱动）。请客观、犀利、不粉饰错误地复盘当日投资数据与全部决策，提炼真正可落地改进系统的投资心得与纪律，严格输出 JSON。",
         user: `请基于以下【当日投资数据、量化排名、全部投资决策档案、风控拦截与历史心得】，撰写今日投资复盘与投资心得（供投资者长期查询学习），严格输出 JSON：
 {
   "headline": "35字内核心复盘标题（点出市场温度、操作纪律与盈亏/风控焦点）",

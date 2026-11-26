@@ -112,13 +112,18 @@ export const stockServerModule = defineServerModule({
       env: "STOCK_DAILY_MODEL",
       purposes: ["stock_daily_edition"],
     },
+    stockJevGate: {
+      label: "Qwen Jev 是/否门禁裁决（只做是/否二元判断，不做文本生成与仓位分析）",
+      env: "STOCK_JEV_GATE_MODEL",
+      purposes: ["stock_jev_binary_gate"],
+    },
     stockTradePlan: {
-      label: "Qwen Jev 投资决策（基于冻结量化与风控证据进行概率评估与交易计划生成）",
+      label: "DeepSeek 交易计划生成（结合冻结证据与 Qwen Jev 是/否裁决生成仓位、限价与依据）",
       env: "STOCK_TRADE_PLAN_MODEL",
-      purposes: ["stock_trade_plan_generate", "stock_jev_decision_eval"],
+      purposes: ["stock_trade_plan_generate"],
     },
     stockReview: {
-      label: "每日投资复盘与心得（基于当日投资数据、决策档案与成交闭环生成复盘总结）",
+      label: "DeepSeek 每日投资复盘与心得（基于当日投资数据、决策档案与成交闭环生成复盘总结）",
       env: "STOCK_REVIEW_MODEL",
       purposes: ["stock_daily_investment_review"],
     },
