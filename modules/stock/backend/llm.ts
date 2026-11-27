@@ -1,8 +1,9 @@
-import type { z } from "zod";
+import { z } from "zod";
 import { config, credential } from "@aihot/backend/config";
 import { modelFor } from "@aihot/backend/editorial/models";
 import { sha256 } from "@aihot/backend/lib/ids";
 import { chatJson, MODELS, type ChatJsonResult } from "@aihot/backend/providers/llm";
+import { isGeminiApiService } from "@aihot/backend/providers/gemini-api";
 import {
   assertAccepted,
   completeReceipt,
@@ -13,7 +14,7 @@ import {
 import { sql } from "@aihot/backend/db";
 
 export async function runStockChatJson<S extends z.ZodType>(opts: {
-  capability: "stockTelegraph" | "stockXwlb" | "stockReport" | "stockDaily" | "stockJevGate" | "stockTradePlan" | "stockReview";
+  capability: "stockTelegraph" | "stockXwlb" | "stockReport" | "stockDaily" | "stockTradePlan" | "stockReview";
   purpose: string;
   subject: string;
   promptVersion: string;
@@ -57,6 +58,26 @@ export async function runStockStreamChat(opts: {
   const spec = MODELS[modelKey];
   if (!spec) throw new Error(`Unknown model ${modelKey}`);
   if (!config.modelCallsEnabled) throw new ModelUnavailableError("Model calls are disabled (MODEL_CALLS_ENABLED=false)");
+  if (isGeminiApiService(spec.service) || spec.fallbackChain?.length) {
+    // 带多段降级链或非 OpenAI 流式通道使用完整响应，完成后一次性发出，避免主备切换时向管理员重复输出半截内容。
+    const res = await chatJson({
+      model: modelKey,
+      purpose: opts.purpose,
+      subject: opts.subject,
+      promptVersion: opts.promptVersion,
+      system: opts.system,
+      user: opts.user,
+      schema: z.string(),
+      maxTokens: 2500,
+      temperature: 0.2,
+      attemptTag: opts.attemptTag,
+      json: false,
+      parse: content => content,
+    });
+    await completeReceipt(sql, res.receiptId);
+    opts.onDelta(res.data);
+    return { text: res.data, receiptId: res.receiptId };
+  }
   const baseUrl = credential("models", spec.baseUrlEnv);
   const apiKey = credential("models", spec.apiKeyEnv);
   if (!baseUrl || !apiKey || !spec.model) {

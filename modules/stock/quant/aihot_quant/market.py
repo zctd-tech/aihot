@@ -16,6 +16,7 @@ from aihot_quant.config import (
     SHANGHAI_TZ,
     limit_rate_for,
     normalize_instrument,
+    to_baostock_code,
     to_six_digit,
     to_tencent_code,
 )
@@ -335,8 +336,199 @@ def fetch_tencent_minute5_summary(instrument: str) -> dict[str, float] | None:
         return None
 
 
-def enrich_derived_daily(df: pd.DataFrame, quote: FiveLevelQuote | None = None) -> pd.DataFrame:
-    """Compute derived daily fields (preclose, vwap, pct_chg, limit flags, valuation logs)."""
+def _triangular_weights(grid: np.ndarray, low: float, high: float, avg: float) -> np.ndarray:
+    """Triangular chip distribution weights over [low, high] peaking at avg (a-stock-data §4.6)."""
+    w = np.zeros_like(grid, dtype=np.float64)
+    if not np.isfinite([low, high, avg]).all() or high < low:
+        return w
+    if high - low < 1e-9:
+        w[int(np.argmin(np.abs(grid - low)))] = 1.0
+        return w
+    avg = min(max(avg, low), high)
+    left = (grid >= low) & (grid <= avg)
+    right = (grid > avg) & (grid <= high)
+    if avg - low > 1e-9:
+        w[left] = (grid[left] - low) / (avg - low)
+    else:
+        w[left] = 1.0
+    if high - avg > 1e-9:
+        w[right] = (high - grid[right]) / (high - avg)
+    else:
+        w[right] = 1.0
+    total = float(w.sum())
+    if total > 0:
+        return w / total
+    w[int(np.argmin(np.abs(grid - avg)))] = 1.0
+    return w
+
+
+def attach_cyq_features(df: pd.DataFrame, grid_size: int = 120, decay: float = 1.0) -> pd.DataFrame:
+    """
+    Causal point-in-time rolling chip distribution CYQ (a-stock-data §4.6):
+    - Time-ascending recursion seeded with day-0 full float (no zero-start bias);
+    - Skips suspended days (tradestatus == 0) from turnover decay;
+    - Produces daily cyq_profit_ratio, cyq_avg_cost, cyq_cost_gap, cyq_concentration_90, cyq_peak_price.
+    """
+    if df.empty:
+        return df
+    out = df.sort_values("trade_date").copy()
+    n = len(out)
+    profit_ratios = np.full(n, 0.5, dtype=np.float64)
+    avg_costs = out["close"].astype(float).to_numpy().copy()
+    cost_gaps = np.zeros(n, dtype=np.float64)
+    conc_90 = np.full(n, 0.15, dtype=np.float64)
+    peak_prices = avg_costs.copy()
+
+    highs = pd.to_numeric(out["high"], errors="coerce").to_numpy(dtype=np.float64)
+    lows = pd.to_numeric(out["low"], errors="coerce").to_numpy(dtype=np.float64)
+    closes = pd.to_numeric(out["close"], errors="coerce").to_numpy(dtype=np.float64)
+    turns = (
+        pd.to_numeric(out["turnover_rate"], errors="coerce").fillna(1.5).to_numpy(dtype=np.float64)
+        if "turnover_rate" in out.columns
+        else np.full(n, 1.5, dtype=np.float64)
+    )
+    trade_status = (
+        pd.to_numeric(out["tradestatus"], errors="coerce").fillna(1).to_numpy(dtype=np.int64)
+        if "tradestatus" in out.columns
+        else np.ones(n, dtype=np.int64)
+    )
+
+    valid_mask = np.isfinite(highs) & np.isfinite(lows) & np.isfinite(closes) & (highs > 0) & (lows > 0)
+    if valid_mask.any():
+        lo = float(np.nanmin(lows[valid_mask]))
+        hi = float(np.nanmax(highs[valid_mask]))
+        pad = (hi - lo) * 0.02 or max(lo * 0.02, 0.01)
+        grid = np.linspace(lo - pad, hi + pad, grid_size, dtype=np.float64)
+
+        chips: np.ndarray | None = None
+        for i in range(n):
+            if not valid_mask[i]:
+                if i > 0:
+                    profit_ratios[i] = profit_ratios[i - 1]
+                    avg_costs[i] = avg_costs[i - 1]
+                    cost_gaps[i] = cost_gaps[i - 1]
+                    conc_90[i] = conc_90[i - 1]
+                    peak_prices[i] = peak_prices[i - 1]
+                continue
+            c_i = float(closes[i])
+            if trade_status[i] != 0:
+                avg_i = (float(highs[i]) + float(lows[i]) + c_i) / 3.0
+                w = _triangular_weights(grid, float(lows[i]), float(highs[i]), avg_i)
+                if float(w.sum()) > 0:
+                    if chips is None:
+                        chips = w.copy()
+                    else:
+                        t = min(max(float(turns[i]) / 100.0 * decay, 0.0), 1.0)
+                        chips = chips * (1.0 - t) + w * t
+            if chips is None:
+                continue
+            tot = float(chips.sum())
+            if tot <= 0:
+                continue
+            norm_chips = chips / tot
+            cum = np.cumsum(norm_chips)
+            p_ratio = float(norm_chips[grid <= c_i].sum())
+            avg_c = float(np.dot(grid, norm_chips))
+            p05 = float(np.interp(0.05, cum, grid))
+            p95 = float(np.interp(0.95, cum, grid))
+            profit_ratios[i] = p_ratio
+            avg_costs[i] = avg_c
+            cost_gaps[i] = (c_i / max(avg_c, 1e-6)) - 1.0
+            conc_90[i] = (p95 - p05) / max(p95 + p05, 1e-6)
+            peak_prices[i] = float(grid[int(np.argmax(norm_chips))])
+
+    out["cyq_profit_ratio"] = profit_ratios
+    out["cyq_avg_cost"] = avg_costs
+    out["cyq_cost_gap"] = cost_gaps
+    out["cyq_concentration_90"] = conc_90
+    out["cyq_peak_price"] = peak_prices
+    return out
+
+
+def fetch_baostock_universe_history(
+    instruments: list[str],
+    start_date: str,
+    end_date: str,
+) -> tuple[dict[str, pd.DataFrame], dict[str, dict[str, Any]]]:
+    """
+    Fetch historical daily valuation (peTTM/pbMRQ/psTTM/turn/tradestatus/isST, a-stock-data §6.5)
+    and stock basic listing/delisting metadata (ipoDate/outDate/status, §6.6) via a single baostock session.
+    Strictly skips BJ instruments before querying (baostock rejects 4/8/92 prefixes).
+    """
+    try:
+        import baostock as bs
+    except ImportError:
+        LOGGER.warning("baostock not installed; skipping historical valuation enrichment")
+        return {}, {}
+
+    eligible = [inst for inst in instruments if inst.startswith(("SH", "SZ"))]
+    if not eligible:
+        return {}, {}
+
+    val_map: dict[str, pd.DataFrame] = {}
+    basic_map: dict[str, dict[str, Any]] = {}
+
+    lg = bs.login()
+    if lg.error_code != "0":
+        LOGGER.warning("baostock login failed: %s %s", lg.error_code, lg.error_msg)
+        return {}, {}
+
+    fields = "date,peTTM,pbMRQ,psTTM,pcfNcfTTM,turn,tradestatus,isST"
+    try:
+        for inst in eligible:
+            bs_code = to_baostock_code(inst)
+            try:
+                rs = bs.query_history_k_data_plus(
+                    bs_code,
+                    fields,
+                    start_date=start_date,
+                    end_date=end_date,
+                    frequency="d",
+                    adjustflag="3",
+                )
+                if rs.error_code == "0":
+                    rows = []
+                    while rs.next():
+                        rows.append(rs.get_row_data())
+                    if rows:
+                        vdf = pd.DataFrame(rows, columns=rs.fields)
+                        vdf["trade_date"] = pd.to_datetime(vdf["date"])
+                        for col in ("peTTM", "pbMRQ", "psTTM", "pcfNcfTTM", "turn"):
+                            vdf[col] = pd.to_numeric(vdf[col], errors="coerce")
+                        vdf["tradestatus"] = pd.to_numeric(vdf["tradestatus"], errors="coerce").fillna(1).astype(int)
+                        vdf["isST"] = vdf["isST"].astype(str).str.strip() == "1"
+                        val_map[inst] = vdf[
+                            ["trade_date", "peTTM", "pbMRQ", "psTTM", "turn", "tradestatus", "isST"]
+                        ].drop_duplicates(subset=["trade_date"])
+
+                rs_basic = bs.query_stock_basic(code=bs_code)
+                if rs_basic.error_code == "0" and rs_basic.next():
+                    rec = dict(zip(rs_basic.fields, rs_basic.get_row_data()))
+                    out_date = str(rec.get("outDate") or "").strip()
+                    status = str(rec.get("status") or "1").strip()
+                    basic_map[inst] = {
+                        "ipo_date": str(rec.get("ipoDate") or "").strip(),
+                        "out_date": out_date,
+                        "is_delisted": status == "0" or bool(out_date),
+                    }
+            except Exception as err:
+                LOGGER.debug("baostock fetch failed for %s: %s", inst, err)
+                continue
+    finally:
+        try:
+            bs.logout()
+        except Exception:
+            pass
+
+    return val_map, basic_map
+
+
+def enrich_derived_daily(
+    df: pd.DataFrame,
+    quote: FiveLevelQuote | None = None,
+    val_hist: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Compute derived daily fields (preclose, vwap, pct_chg, limit flags, point-in-time valuation & CYQ)."""
     if df.empty:
         return df
     out = df.sort_values("trade_date").copy()
@@ -355,11 +547,51 @@ def enrich_derived_daily(df: pd.DataFrame, quote: FiveLevelQuote | None = None) 
     out["is_limit_down_locked"] = (out["high"] <= limit_down_px + 0.01) & (out["close"] <= limit_down_px + 0.01)
     out["hit_limit_down"] = out["close"] <= limit_down_px + 0.01
     out["recent_limit_downs_10d"] = out["hit_limit_down"].astype(int).rolling(10, min_periods=1).sum()
-    out["turnover_rate"] = float(quote.turnover_pct) if quote else 0.0
-    out["signed_log_pe"] = float(np.sign(quote.pe_ttm) * np.log1p(abs(quote.pe_ttm))) if quote else 0.0
-    out["signed_log_pb"] = float(np.sign(quote.pb) * np.log1p(abs(quote.pb))) if quote else 0.0
+
+    # Default fallback from Tencent snapshot
+    fallback_turn = float(quote.turnover_pct) if quote else 1.5
+    fallback_pe = float(quote.pe_ttm) if quote else 0.0
+    fallback_pb = float(quote.pb) if quote else 0.0
+    fallback_st = bool(quote.is_st) if quote else False
+
+    out["turnover_rate"] = fallback_turn
+    out["pe_ttm"] = fallback_pe
+    out["pb_mrq"] = fallback_pb
+    out["ps_ttm"] = 0.0
+    out["tradestatus"] = 1
+    out["is_st"] = fallback_st
+
+    # Point-in-time historical valuation merge (eliminates look-ahead bias!)
+    if val_hist is not None and not val_hist.empty:
+        vh = val_hist.copy()
+        vh["trade_date"] = pd.to_datetime(vh["trade_date"])
+        out = out.merge(vh, on="trade_date", how="left", suffixes=("", "_bs"))
+        if "turn" in out.columns:
+            out["turnover_rate"] = out["turn"].ffill().fillna(fallback_turn).astype(float)
+        if "peTTM" in out.columns:
+            out["pe_ttm"] = out["peTTM"].ffill().fillna(fallback_pe).astype(float)
+        if "pbMRQ" in out.columns:
+            out["pb_mrq"] = out["pbMRQ"].ffill().fillna(fallback_pb).astype(float)
+        if "psTTM" in out.columns:
+            out["ps_ttm"] = out["psTTM"].ffill().fillna(0.0).astype(float)
+        if "tradestatus_bs" in out.columns:
+            out["tradestatus"] = out["tradestatus_bs"].fillna(1).astype(int)
+        if "isST" in out.columns:
+            out["is_st"] = out["isST"].fillna(fallback_st).astype(bool)
+        drop_cols = [c for c in ("turn", "peTTM", "pbMRQ", "psTTM", "tradestatus_bs", "isST") if c in out.columns]
+        if drop_cols:
+            out = out.drop(columns=drop_cols)
+
+    pe_arr = pd.to_numeric(out["pe_ttm"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    pb_arr = pd.to_numeric(out["pb_mrq"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    ps_arr = pd.to_numeric(out["ps_ttm"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    out["signed_log_pe"] = np.sign(pe_arr) * np.log1p(np.abs(pe_arr))
+    out["signed_log_pb"] = np.sign(pb_arr) * np.log1p(np.abs(pb_arr))
+    out["signed_log_ps"] = np.sign(ps_arr) * np.log1p(np.abs(ps_arr))
     out["log_mcap"] = float(np.log1p(max(quote.mcap_yi, 0.0))) if quote else 0.0
-    out["is_st"] = bool(quote.is_st) if quote else False
+
+    # Attach causal CYQ chip distribution features
+    out = attach_cyq_features(out)
     return out
 
 
@@ -383,13 +615,72 @@ class ParquetMarketLake:
     def minute5_summary_path(self) -> Path:
         return self._cfg.derived_dir / "minute5_summary.parquet"
 
+    @property
+    def baostock_val_path(self) -> Path:
+        return self._cfg.derived_dir / "baostock_valuation.parquet"
+
+    @property
+    def stock_basic_path(self) -> Path:
+        return self._cfg.derived_dir / "stock_basic.parquet"
+
+    def _load_or_fetch_baostock(
+        self,
+        instruments: list[str],
+        start_date: str,
+        end_date: str,
+    ) -> tuple[dict[str, pd.DataFrame], dict[str, dict[str, Any]]]:
+        """Cache daily baostock valuation & listing/delisting basic info in Parquet (refreshed once per day)."""
+        today_str = datetime.now(SHANGHAI_TZ).date().isoformat()
+        val_map: dict[str, pd.DataFrame] = {}
+        basic_map: dict[str, dict[str, Any]] = {}
+
+        if self.baostock_val_path.is_file() and self.stock_basic_path.is_file():
+            try:
+                mtime_day = datetime.fromtimestamp(self.baostock_val_path.stat().st_mtime, tz=SHANGHAI_TZ).date().isoformat()
+                if mtime_day == today_str:
+                    cached_val = pd.read_parquet(self.baostock_val_path)
+                    cached_basic = pd.read_parquet(self.stock_basic_path)
+                    covered = set(cached_val["instrument"].astype(str).unique()) if not cached_val.empty else set()
+                    eligible = [i for i in instruments if i.startswith(("SH", "SZ"))]
+                    if len(covered) >= int(len(eligible) * 0.8):
+                        for inst, sub in cached_val.groupby("instrument", sort=False):
+                            val_map[str(inst)] = sub.drop(columns=["instrument"]).reset_index(drop=True)
+                        for rec in cached_basic.to_dict("records"):
+                            basic_map[str(rec["instrument"])] = {
+                                "ipo_date": str(rec.get("ipo_date") or ""),
+                                "out_date": str(rec.get("out_date") or ""),
+                                "is_delisted": bool(rec.get("is_delisted", False)),
+                            }
+                        return val_map, basic_map
+            except Exception as err:
+                LOGGER.warning("Failed reading baostock parquet cache, refreshing: %s", err)
+
+        val_map, basic_map = fetch_baostock_universe_history(instruments, start_date, end_date)
+        if val_map:
+            all_val = pd.concat(
+                [df.assign(instrument=inst) for inst, df in val_map.items()],
+                ignore_index=True,
+            )
+            tmp_v = self.baostock_val_path.with_suffix(".parquet.tmp")
+            all_val.to_parquet(tmp_v, index=False)
+            tmp_v.replace(self.baostock_val_path)
+        if basic_map:
+            basic_df = pd.DataFrame.from_records(
+                [{"instrument": inst, **info} for inst, info in basic_map.items()]
+            )
+            tmp_b = self.stock_basic_path.with_suffix(".parquet.tmp")
+            basic_df.to_parquet(tmp_b, index=False)
+            tmp_b.replace(self.stock_basic_path)
+        return val_map, basic_map
+
     def collect_universe(
         self,
         extra_codes: list[tuple[str, str, str]] | None = None,
         lookback_bars: int = 320,
         max_workers: int = 12,
+        use_baostock: bool = True,
     ) -> dict[str, Any]:
-        """Collect multi-source daily K-lines, live 5-level snapshots, and 5m summaries into Parquet."""
+        """Collect multi-source daily K-lines, live 5-level snapshots, baostock point-in-time valuation/CYQ, and 5m summaries into Parquet."""
         meta_map: dict[str, dict[str, str]] = {}
         for code, name, sector in CORE_A_SHARE_UNIVERSE:
             inst = normalize_instrument(code)
@@ -405,7 +696,7 @@ class ParquetMarketLake:
         instruments = sorted(meta_map.keys())
         quotes = fetch_tencent_five_level_quotes(instruments)
 
-        frames: list[pd.DataFrame] = []
+        raw_bars: dict[str, pd.DataFrame] = {}
         failed: list[str] = []
         minute5_rows: list[dict[str, Any]] = []
 
@@ -425,17 +716,45 @@ class ParquetMarketLake:
                         continue
                     raw_path = self._cfg.raw_dir / f"{inst}.parquet"
                     raw_df.to_parquet(raw_path, index=False)
+                    raw_bars[inst] = raw_df
                     q = quotes.get(inst)
                     if q and q.name:
                         meta_map[inst]["name"] = q.name
-                    derived = enrich_derived_daily(raw_df, q)
-                    frames.append(derived)
                     if m5:
                         m5["instrument"] = inst
                         minute5_rows.append(m5)
                 except Exception as err:
                     LOGGER.warning("Failed collecting %s: %s", inst, err)
                     failed.append(inst)
+
+        if not raw_bars:
+            raise RuntimeError("No market bars collected; check network connectivity")
+
+        # Point-in-time historical valuation + listing/delisting status from baostock (§6.5 & §6.6)
+        bs_val_map: dict[str, pd.DataFrame] = {}
+        bs_basic_map: dict[str, dict[str, Any]] = {}
+        if use_baostock:
+            min_dt = min(pd.Timestamp(df["trade_date"].min()) for df in raw_bars.values()).date().isoformat()
+            max_dt = max(pd.Timestamp(df["trade_date"].max()) for df in raw_bars.values()).date().isoformat()
+            try:
+                bs_val_map, bs_basic_map = self._load_or_fetch_baostock(list(raw_bars.keys()), min_dt, max_dt)
+            except Exception as err:
+                LOGGER.warning("Baostock historical valuation step skipped due to error: %s", err)
+
+        frames: list[pd.DataFrame] = []
+        latest_cyq_map: dict[str, dict[str, float]] = {}
+        for inst, raw_df in raw_bars.items():
+            q = quotes.get(inst)
+            derived = enrich_derived_daily(raw_df, q, val_hist=bs_val_map.get(inst))
+            frames.append(derived)
+            if not derived.empty:
+                last_r = derived.iloc[-1]
+                latest_cyq_map[inst] = {
+                    "cyq_profit_ratio": float(last_r.get("cyq_profit_ratio", 0.5)),
+                    "cyq_avg_cost": float(last_r.get("cyq_avg_cost", last_r["close"])),
+                    "cyq_concentration_90": float(last_r.get("cyq_concentration_90", 0.15)),
+                    "cyq_peak_price": float(last_r.get("cyq_peak_price", last_r["close"])),
+                }
 
         expected = len(instruments)
         usable = len(frames)
@@ -445,10 +764,9 @@ class ParquetMarketLake:
             "usableCodes": usable,
             "failedCodes": len(failed),
             "coverageRate": round(coverage, 4),
+            "baostockCovered": len(bs_val_map),
             "valid": coverage >= self._cfg.data_quality_min_ratio,
         }
-        if not frames:
-            raise RuntimeError("No market bars collected; check network connectivity")
 
         all_daily = pd.concat(frames, ignore_index=True)
         all_daily = all_daily.sort_values(["trade_date", "instrument"]).reset_index(drop=True)
@@ -459,6 +777,9 @@ class ParquetMarketLake:
         uni_rows = []
         for inst, info in meta_map.items():
             q = quotes.get(inst)
+            basic = bs_basic_map.get(inst, {})
+            cyq = latest_cyq_map.get(inst, {})
+            is_delisted = bool(basic.get("is_delisted", False))
             uni_rows.append(
                 {
                     "instrument": inst,
@@ -468,7 +789,14 @@ class ParquetMarketLake:
                     "last_price": q.price if q else 0.0,
                     "mcap_yi": q.mcap_yi if q else 0.0,
                     "is_st": q.is_st if q else False,
-                    "is_stale": q.is_stale if q else False,
+                    "is_stale": bool((q.is_stale if q else False) or is_delisted),
+                    "is_delisted": is_delisted,
+                    "ipo_date": str(basic.get("ipo_date") or ""),
+                    "out_date": str(basic.get("out_date") or ""),
+                    "cyq_profit_ratio": float(cyq.get("cyq_profit_ratio", 0.5)),
+                    "cyq_avg_cost": float(cyq.get("cyq_avg_cost", q.price if q else 0.0)),
+                    "cyq_concentration_90": float(cyq.get("cyq_concentration_90", 0.15)),
+                    "cyq_peak_price": float(cyq.get("cyq_peak_price", q.price if q else 0.0)),
                 }
             )
         uni_df = pd.DataFrame.from_records(uni_rows)
@@ -485,6 +813,7 @@ class ParquetMarketLake:
             "latestDate": latest_date,
             "rows": int(len(all_daily)),
             "minute5Rows": len(minute5_rows),
+            "baostockCovered": len(bs_val_map),
             "dataQuality": quality,
         }
 

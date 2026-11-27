@@ -431,6 +431,8 @@
 @keyframes aihot-zoom-out { to { transform: scale(0.98); } }
 @keyframes aihot-sheet-in { from { transform: translateY(100%); } }
 @keyframes aihot-sheet-out { to { transform: translateY(100%); } }
+@keyframes aihot-drawer-in { from { transform: translateX(100%); } }
+@keyframes aihot-drawer-out { to { transform: translateX(100%); } }
 @keyframes aihot-swap-in { from { opacity: 0; transform: scale(0.7); } }
 @keyframes aihot-bump { from { transform: scale(0.7); } 55% { transform: scale(1.08); } to { transform: scale(1); } }
 @keyframes aihot-pop-in { from { opacity: 0; transform: scale(0.6); } 60% { opacity: 1; transform: scale(1.05); } to { transform: scale(1); } }
@@ -446,6 +448,8 @@
 .anim-fade-out > .lightbox-img { animation: aihot-zoom-out 160ms ease-in both; }
 .anim-sheet-in { animation: aihot-sheet-in 320ms cubic-bezier(0.22, 1, 0.36, 1) both; }
 .anim-fade-out > .sheet-panel { animation: aihot-sheet-out 220ms cubic-bezier(0.4, 0, 1, 1) both; }
+.anim-drawer-in { animation: aihot-drawer-in 300ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.anim-fade-out > .drawer-panel { animation: aihot-drawer-out 220ms cubic-bezier(0.4, 0, 1, 1) both; }
 .anim-swap-in { animation: aihot-swap-in 120ms var(--ease-out-quart) both; }
 .anim-bump { animation: aihot-bump 320ms var(--ease-out-quart) both; }
 .anim-pop-in { animation: aihot-pop-in 460ms var(--ease-out-quart) both; }

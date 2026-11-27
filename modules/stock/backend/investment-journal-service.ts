@@ -3,9 +3,19 @@ import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
 import { beijingDate } from "@aihot/contracts/time";
 import { runStockChatJson } from "./llm.ts";
+import { getTrackingDashboardData } from "./position-tracking-service.ts";
 import { getQuantDashboardData, getTradingConsoleData } from "./quant-console-service.ts";
+import {
+  distillInsightsFromLessons,
+  listDistilledInsights,
+  persistDistilledReviewInsights,
+  type DistilledInsightInput,
+  type DistilledInsightView,
+} from "./review-insights-service.ts";
 
-export const INVESTMENT_REVIEW_PROMPT_VERSION = "stock-investment-review-v1";
+export { listDistilledInsights, type DistilledInsightView } from "./review-insights-service.ts";
+
+export const INVESTMENT_REVIEW_PROMPT_VERSION = "stock-investment-review-v2";
 
 export interface DecisionLogInput {
   decisionKey: string;
@@ -46,6 +56,17 @@ const DailyReviewSchema = z.object({
       title: z.string().min(2),
       detail: z.string().min(6),
       rule_update: z.string().default(""),
+    }),
+  ).default([]),
+  distilled_insights: z.array(
+    z.object({
+      insight_key: z.string().optional(),
+      category: z.string().min(1),
+      title: z.string().min(2),
+      summary: z.string().min(6),
+      action_rule: z.string().min(4),
+      applies_to: z.enum(["BUY", "SELL", "HOLD", "RISK", "ALL"]).default("ALL"),
+      confidence: z.number().min(0.4).max(0.95).optional(),
     }),
   ).default([]),
   next_day_focus: z.array(z.string()).default([]),
@@ -138,9 +159,14 @@ export async function generateDailyInvestmentReview(opts: {
   const reviewDate = opts.reviewDate ?? beijingDate(Date.now());
   await syncDecisionOutcomesFromLedger();
 
-  const [quant, trading, dayDecisions, dailyRows, prevReviews] = await Promise.all([
+  const [quant, trading, tracking, dayDecisions, dailyRows, prevReviews, existingInsights] = await Promise.all([
     getQuantDashboardData(),
     getTradingConsoleData(),
+    getTrackingDashboardData().catch(() => ({
+      holding: [],
+      postSell: [],
+      stats: { holdingCount: 0, postSellCount: 0, strongSellAlerts: 0, validatedExits: 0, missedExits: 0 },
+    })),
     sql<{
       decision_key: string;
       decision_type: string;
@@ -190,6 +216,7 @@ export async function generateDailyInvestmentReview(opts: {
       ORDER BY review_date DESC
       LIMIT 3
     `,
+    listDistilledInsights({ status: "ACTIVE", limit: 15 }).catch(() => [] as DistilledInsightView[]),
   ]);
 
   const dailyEd = dailyRows[0];
@@ -220,6 +247,7 @@ export async function generateDailyInvestmentReview(opts: {
   let dailyReviewMd = "";
   let insightsMd = "";
   let lessons: InvestmentLesson[] = [];
+  let distilledInputs: DistilledInsightInput[] = [];
   let nextDayFocus: string[] = [];
 
   if (config.modelCallsEnabled) {
@@ -230,18 +258,29 @@ export async function generateDailyInvestmentReview(opts: {
         subject: `investment_review:${reviewDate}`,
         promptVersion: INVESTMENT_REVIEW_PROMPT_VERSION,
         system:
-          "你是资深 A 股量化交易员与投资复盘教练（由 DeepSeek 驱动）。请客观、犀利、不粉饰错误地复盘当日投资数据与全部决策，提炼真正可落地改进系统的投资心得与纪律，严格输出 JSON。",
-        user: `请基于以下【当日投资数据、量化排名、全部投资决策档案、风控拦截与历史心得】，撰写今日投资复盘与投资心得（供投资者长期查询学习），严格输出 JSON：
+          "你是资深 A 股量化交易员与投资复盘教练。请客观、犀利、不粉饰错误地复盘当日投资数据、长期跟踪标的（含持有中与卖后追踪验证）与全部决策，并将真正可复用、可落地到下一阶段开放验证（买点准入、卖点离场、持仓跟踪与仓位风控）的复盘心得沉淀进长期心得库，严格输出 JSON。",
+        user: `请基于以下【当日投资数据、量化排名、持仓与卖后长期跟踪档案、全部投资决策档案、风控拦截、历史心得与已沉淀复盘心得库】，撰写今日投资复盘与投资心得，并更新可长期沉淀给「开放验证」直接执行的复盘心得库，严格输出 JSON：
 {
   "headline": "35字内核心复盘标题（点出市场温度、操作纪律与盈亏/风控焦点）",
-  "daily_review_md": "结构化 Markdown 每日复盘（含：一、今日投资数据与仓位体检；二、逐笔决策质量剖析（买入/卖出/持有/风控拦截的对错归因）；三、量化因子、情感信号与市场温度的一致性检验）",
-  "insights_md": "深度投资心得（200-450字，结合今日真实盘面与纪律执行，写给投资者复盘学习的干货认知）",
+  "daily_review_md": "结构化 Markdown 每日复盘（含：一、今日投资数据与仓位体检；二、持有中与已卖出标的长期跟踪复盘（结合板块、新闻联播与买卖后走势验证）；三、逐笔决策质量剖析与因子一致性检验）",
+  "insights_md": "深度投资心得（200-450字，结合今日真实盘面、卖后验证与纪律执行，写给投资者复盘学习的干货认知）",
   "lessons": [
     {
-      "tag": "仓位管理 | 情绪周期 | 风控纪律 | 量化因子 | 择时执行",
+      "tag": "仓位管理 | 情绪周期 | 风控纪律 | 量化因子 | 择时执行 | 长期跟踪",
       "title": "简短心得标题",
       "detail": "具体观察与原因剖析",
       "rule_update": "可沉淀为下一交易日规则或检查项的具体动作"
+    }
+  ],
+  "distilled_insights": [
+    {
+      "insight_key": "可选：若本次复盘再次印证或修正了【已沉淀复盘心得库】里的某条心得，请原样填入其 insight_key 以完成强化沉淀；全新心得留空",
+      "category": "买点纪律 | 卖点纪律 | 仓位管理 | 风控纪律 | 情绪周期 | 量化因子 | 长期跟踪",
+      "title": "18字内精炼可复用心得标题",
+      "summary": "60字内提炼的底层经验与适用场景",
+      "action_rule": "60字内给「开放验证」AI 交易计划与准入裁决直接执行的硬规则或检查项",
+      "applies_to": "BUY | SELL | HOLD | RISK | ALL",
+      "confidence": 0.78
     }
   ],
   "next_day_focus": ["明日重点观察项1", "明日重点观察项2", "明日重点观察项3"],
@@ -256,16 +295,70 @@ ${JSON.stringify(dataSummary, null, 2)}
 【当前持仓与成交】
 ${JSON.stringify({ positions: trading.positions, recentOrders: trading.orderAttempts.slice(0, 10), realizedTrades: trading.realizedTrades.slice(0, 10) }, null, 2)}
 
+【买入后 & 卖出后长期跟踪档案（含板块/联播/投资洞察最新研判）】
+${JSON.stringify(
+  {
+    stats: tracking.stats,
+    holding: tracking.holding.map((w) => ({
+      stock: `${w.stockName}(${w.code})`,
+      sector: w.sectorName,
+      entryDate: w.entryDate,
+      entryPrice: w.entryPrice,
+      lastPrice: w.lastPrice,
+      sinceEntryPct: w.sinceEntryPct,
+      trackingDays: w.trackingDays,
+      stance: w.latestStance,
+      signalScore: w.latestSignalScore,
+      summary: w.latestSummary,
+      actionSuggestion: w.notes[0]?.actionSuggestion ?? "",
+      latestAnalysisSnippet: w.notes[0]?.analysisMd?.slice(0, 420) ?? "",
+    })),
+    postSell: tracking.postSell.map((w) => ({
+      stock: `${w.stockName}(${w.code})`,
+      sector: w.sectorName,
+      exitDate: w.exitDate,
+      exitPrice: w.exitPrice,
+      lastPrice: w.lastPrice,
+      sinceExitPct: w.sinceExitPct,
+      trackingDays: w.trackingDays,
+      stance: w.latestStance,
+      signalScore: w.latestSignalScore,
+      summary: w.latestSummary,
+      actionSuggestion: w.notes[0]?.actionSuggestion ?? "",
+      latestAnalysisSnippet: w.notes[0]?.analysisMd?.slice(0, 420) ?? "",
+    })),
+  },
+  null,
+  2,
+)}
+
 【近期投资决策档案】
 ${JSON.stringify(dayDecisions.slice(0, 15), null, 2)}
 
 【股市日报大势参考】
 ${JSON.stringify(dailyEd ?? {}, null, 2)}
 
+【已沉淀的长期复盘心得库（请在此基础上强化、迭代或补充新心得，避免重复造词）】
+${JSON.stringify(
+  existingInsights.map((ins) => ({
+    insight_key: ins.insightKey,
+    category: ins.category,
+    applies_to: ins.appliesTo,
+    title: ins.title,
+    summary: ins.summary,
+    action_rule: ins.actionRule,
+    reinforce_count: ins.reinforceCount,
+    applied_count: ins.appliedCount,
+    last_review_date: ins.lastReviewDate,
+  })),
+  null,
+  2,
+)}
+
 【最近历史复盘（用于连续进化，避免重复废话）】
 ${JSON.stringify(prevReviews, null, 2)}`,
         schema: DailyReviewSchema,
-        maxTokens: 3200,
+        maxTokens: 8192,
         temperature: 0.25,
         attemptTag: opts.attemptTag,
       });
@@ -279,6 +372,15 @@ ${JSON.stringify(prevReviews, null, 2)}`,
         title: l.title,
         detail: l.detail,
         ruleUpdate: l.rule_update,
+      }));
+      distilledInputs = res.data.distilled_insights.slice(0, 5).map((d) => ({
+        insightKey: d.insight_key,
+        category: d.category,
+        title: d.title,
+        summary: d.summary,
+        actionRule: d.action_rule,
+        appliesTo: d.applies_to,
+        confidence: d.confidence,
       }));
       nextDayFocus = res.data.next_day_focus.slice(0, 5);
 
@@ -351,6 +453,15 @@ ${JSON.stringify(prevReviews, null, 2)}`,
               data_summary_json, daily_review_md, insights_md, lessons_json,
               next_day_focus_json, decision_count, created_at, updated_at
   `;
+
+  // 将本次复盘心得沉淀进长期复盘心得库（若模型未单独输出 distilled_insights，则从 lessons 自动提炼）
+  const insightsToPersist =
+    distilledInputs.length > 0 ? distilledInputs : distillInsightsFromLessons(lessons);
+  await persistDistilledReviewInsights({
+    reviewDate,
+    insights: insightsToPersist,
+  });
+
   return saved!;
 }
 
@@ -437,9 +548,9 @@ export async function queryDecisionLogs(opts: {
   }));
 }
 
-/** 开放只读查询：复盘学习主页数据（每日复盘归档 + 指定/最新复盘详情 + 决策统计与列表）。 */
+/** 开放只读查询：复盘学习主页数据（每日复盘归档 + 指定/最新复盘详情 + 沉淀复盘心得库 + 决策统计与列表）。 */
 export async function getInvestmentJournalPage(opts: { date?: string; q?: string; action?: string; outcome?: string } = {}) {
-  const [archiveRows, statsRows, decisions] = await Promise.all([
+  const [archiveRows, statsRows, decisions, distilledInsights] = await Promise.all([
     sql<{
       review_date: string;
       headline: string;
@@ -468,6 +579,7 @@ export async function getInvestmentJournalPage(opts: { date?: string; q?: string
       FROM stock_decision_logs
     `,
     queryDecisionLogs({ q: opts.q, action: opts.action, outcome: opts.outcome, date: opts.date, limit: 80 }),
+    listDistilledInsights({ status: "ACTIVE", limit: 24 }),
   ]);
 
   const targetDate = opts.date && /^\d{4}-\d{2}-\d{2}$/.test(opts.date)
@@ -529,6 +641,7 @@ export async function getInvestmentJournalPage(opts: { date?: string; q?: string
       buyCount: Number(st?.buy_cnt ?? 0),
       sellCount: Number(st?.sell_cnt ?? 0),
     },
+    distilledInsights,
     decisions,
   };
 }

@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { NAV, subjectAfter, withSubject } from "@aihot/site";
 import { webModules } from "../../site-modules";
 import {
-  IconBolt, IconBookmark, IconDoc, IconFlame, IconGrid, IconHeart, IconHistory, IconList, IconMessage, IconPlug, IconUser,
+  IconBolt, IconBookmark, IconDoc, IconFlame, IconGrid, IconHeart, IconList, IconPlug, IconUser,
 } from "../icons";
 
 export interface NavItem {
@@ -22,9 +22,9 @@ export interface NavItem {
 const SECTIONS: Array<{ key: string; title: string; items: NavItem[] }> = [
   {
     key: "content",
-    title: "内容",
+    title: "AI 行业观察",
     items: [
-      { to: "/", label: "精选", icon: IconBolt, end: true },
+      { to: "/featured", label: "精选", icon: IconBolt, end: true },
       { to: "/all", label: subjectAfter("全部", "动态"), icon: IconList },
       { to: "/hot", label: "热点榜", icon: IconFlame },
       { to: "/daily", label: withSubject("日报"), icon: IconDoc, covers: ["/weekly", "/monthly"] },
@@ -38,8 +38,6 @@ const SECTIONS: Array<{ key: string; title: string; items: NavItem[] }> = [
     items: [
       { to: "/agent", label: "Agent 接入", icon: IconPlug },
       { to: "/about", label: "关于", icon: IconHeart },
-      { to: "/changelog", label: "更新日志", icon: IconHistory, changelog: true },
-      { to: "/feedback", label: "反馈", icon: IconMessage },
     ],
   },
 ];
@@ -60,31 +58,39 @@ const UP = {
  * phone tab it sits under, `crumbs` its breadcrumb after the site's home.
  */
 export function navUp(entry: keyof typeof UP): { to: string; name: string; back: string; tab: TabKey; crumbs: Array<{ name: string; path: string }> } {
-  if (!inNav(entry)) return { to: "/", name: "精选", back: "精选", tab: "featured", crumbs: [] };
+  if (!inNav(entry)) return { to: "/featured", name: "精选", back: "精选", tab: "featured", crumbs: [] };
   return { to: entry, ...UP[entry], crumbs: [{ name: UP[entry].name, path: entry }] };
 }
 
 /**
- * The sidebar: the engine's sections with the modules' between 内容 and 更多; a module naming a section
- * that is already there adds to it.
+ * The sidebar: A 股情报 on top, AI 行业观察 in the middle, other modules below it, and 更多 at the bottom;
+ * a module naming a section that is already there adds to it.
  */
 export function sidebar(): Array<{ key: string; title: string; items: NavItem[] }> {
   const [content, ...rest] = SECTIONS;
   const more = rest.pop()!;
-  const sections = [content!, ...rest].map((s) => ({ ...s, items: s.items.filter((i) => inNav(i.to)) }));
+  const engineSections = [content!, ...rest].map((s) => ({ ...s, items: s.items.filter((i) => inNav(i.to)) }));
+  const leadingModules: Array<{ key: string; title: string; items: NavItem[] }> = [];
+  const trailingModules: Array<{ key: string; title: string; items: NavItem[] }> = [];
   for (const m of webModules()) {
     if (!m.sidebar) continue;
     const sectionKey = m.sidebar.sectionKey ?? m.sidebar.section;
-    const section = sections.find((s) => s.key === sectionKey || s.title === m.sidebar!.section);
-    if (section) section.items.push(...m.sidebar.items);
-    else sections.push({ key: sectionKey, title: m.sidebar.section, items: [...m.sidebar.items] });
+    const existing = [...leadingModules, ...engineSections, ...trailingModules].find(
+      (s) => s.key === sectionKey || s.title === m.sidebar!.section,
+    );
+    if (existing) {
+      existing.items.push(...m.sidebar.items);
+    } else {
+      const target = sectionKey === "stock" ? leadingModules : trailingModules;
+      target.push({ key: sectionKey, title: m.sidebar.section, items: [...m.sidebar.items] });
+    }
   }
-  return [...sections, more];
+  return [...leadingModules, ...engineSections, ...trailingModules, more];
 }
 
 /** A sidebar entry is lit on its pages and the ones it covers (日报 also covers weekly and monthly reports). */
 export function sidebarIsActive(item: Pick<NavItem, "to" | "end" | "covers">, pathname: string): boolean {
-  if (item.end) return pathname === item.to;
+  if (item.end) return [item.to, ...(item.covers ?? [])].includes(pathname);
   return [item.to, ...(item.covers ?? [])].some((to) => pathname === to || pathname.startsWith(`${to}/`));
 }
 
@@ -124,23 +130,36 @@ export interface Tab {
 }
 
 const ENGINE_TABS: Tab[] = [
-  { key: "featured", to: "/", label: "精选", icon: IconBolt },
+  { key: "featured", to: "/featured", label: "精选", icon: IconBolt },
   { key: "hot", to: "/hot", label: "热点", icon: IconFlame },
   { key: "daily", to: "/daily", label: "日报", icon: IconDoc, covers: ["/weekly", "/monthly"] },
-  { key: "me", to: "/more", label: "我的", icon: IconUser, changelog: true },
+  { key: "me", to: "/more", label: "我的", icon: IconUser },
 ];
 
-/** The tab bar: the engine's, the modules' before 我的. */
+/** The phone H5 tab bar: strictly A股, 复盘, 新闻联播, 精选, 独开. */
 export function tabs(): Tab[] {
-  return [...ENGINE_TABS.slice(0, -1).filter((t) => inNav(t.to)), ...webModules().flatMap((m) => m.tabs ?? []), ENGINE_TABS.at(-1)!];
+  const moduleTabs = webModules().flatMap((m) => m.tabs ?? []);
+  const stockTab = moduleTabs.find((t) => t.key === "stock");
+  const reviewTab = moduleTabs.find((t) => t.key === "stock-review");
+  const xwlbTab = moduleTabs.find((t) => t.key === "stock-xwlb");
+  const featuredTab: Tab = {
+    ...ENGINE_TABS[0]!,
+    covers: ["/all", "/hot", "/daily", "/weekly", "/monthly", "/topics", "/starred"],
+  };
+  const indieTab = moduleTabs.find((t) => t.key === "indie");
+  return [stockTab, reviewTab, xwlbTab, featuredTab, indieTab].filter((t): t is Tab => Boolean(t));
 }
 
 /**
- * The rail that stands in for the sidebar on narrow desktops (unfolded foldables, tablets upright): the
- * tabs, with 全部 after 精选 since desktop pages have no 精选 | 全部 switch.
+ * The rail that stands in for the sidebar on narrow desktops (unfolded foldables, tablets upright):
+ * keeps the full set of sections with 全部 after 精选 and 我的 at the end.
  */
 export function rail(): Tab[] {
-  const all = tabs();
+  const moduleTabs = webModules().flatMap((m) => m.tabs ?? []);
+  const stockKeys = new Set(["stock", "stock-review", "stock-xwlb"]);
+  const leadingTabs = moduleTabs.filter((t) => stockKeys.has(t.key));
+  const trailingTabs = moduleTabs.filter((t) => !stockKeys.has(t.key));
+  const all = [...leadingTabs, ...ENGINE_TABS.slice(0, -1).filter((t) => inNav(t.to)), ...trailingTabs, ENGINE_TABS.at(-1)!];
   if (!inNav("/all")) return all;
   const at = all.findIndex((t) => t.key === "featured") + 1;
   return [...all.slice(0, at), { key: "all", to: "/all", label: "全部", icon: IconList }, ...all.slice(at)];
@@ -149,5 +168,8 @@ export function rail(): Tab[] {
 /** A rail entry is lit on its pages; 我的 also on the pages that sit under it on phones. */
 export function railIsActive(tab: Tab, pathname: string, screenTab: TabKey | undefined): boolean {
   if (tab.key === "me") return pathname === tab.to || screenTab === "me";
-  return sidebarIsActive({ to: tab.to, end: tab.to === "/", covers: tab.covers }, pathname);
+  if (tab.to === "/") {
+    return pathname === "/" || (tab.covers ?? []).some((to) => pathname === to || pathname.startsWith(`${to}/`));
+  }
+  return sidebarIsActive({ to: tab.to, covers: tab.covers }, pathname);
 }

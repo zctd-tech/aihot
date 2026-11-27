@@ -21,11 +21,14 @@ import { useHydratedFlag } from "./lib/hydration";
 import { titled } from "./lib/seo";
 import { webModules } from "./site-modules";
 
+const ICON_VER = "2";
+
 export const links: Route.LinksFunction = () => [
-  { rel: "icon", href: "/favicon.ico", sizes: "any" },
-  { rel: "icon", type: "image/png", href: "/icon.png" },
-  { rel: "apple-touch-icon", href: "/apple-icon.png" },
-  { rel: "manifest", href: "/manifest.webmanifest" },
+  { rel: "icon", href: `/favicon.ico?v=${ICON_VER}`, sizes: "any" },
+  { rel: "icon", type: "image/svg+xml", href: `/logo.svg?v=${ICON_VER}` },
+  { rel: "icon", type: "image/png", href: `/icon.png?v=${ICON_VER}` },
+  { rel: "apple-touch-icon", href: `/apple-icon.png?v=${ICON_VER}` },
+  { rel: "manifest", href: `/manifest.webmanifest?v=${ICON_VER}` },
   { rel: "alternate", type: "application/rss+xml", title: `${SITE.name} — 精选`, href: "/feed.xml" },
 ];
 
@@ -155,7 +158,7 @@ export function ErrorBoundary() {
             重新加载
           </Link>}
           <Link reloadDocument to="/" className={buttonClass(notFound ? "primary" : "secondary")}>
-            回到精选
+            回到首页
           </Link>
           <Link reloadDocument to="/all" className={buttonClass("secondary")}>
             浏览全部动态

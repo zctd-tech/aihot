@@ -19,6 +19,12 @@ export interface Scheduled {
   cron: string;
   run: () => Promise<unknown>;
   missed?: "skip" | "once";
+  /** Retry limit on failure (defaults to 1). */
+  retryLimit?: number;
+  /** Delay between retries in seconds (defaults to 30). */
+  retryDelay?: number;
+  /** Lease expiry in seconds before pg-boss reclaims a stalled run (defaults to 3600). */
+  expireInSeconds?: number;
   /** Read when the worker starts, after the modules are installed: false removes the schedule and its execution queue; run history remains. */
   when?: () => boolean;
 }

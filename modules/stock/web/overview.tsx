@@ -1,23 +1,29 @@
 import { useEffect, useMemo, useState } from "react";
-import { useLoaderData, useNavigate, useSearchParams } from "react-router";
+import { redirect, useLoaderData, useLocation, useNavigate, useSearchParams } from "react-router";
+import { SITE } from "@aihot/site";
 import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
-import { pageMeta } from "@aihot/web/lib/seo";
+import { pageMeta, siteLd } from "@aihot/web/lib/seo";
 import type { Screen } from "@aihot/web/components/shell/screens";
 import { Badge } from "@aihot/web/components/ui/Badge";
 import { EmptyState, MoreLink } from "@aihot/web/components/ui/Page";
 import {
+  fetchStockFundamentalsClient,
   fetchStockQuotesClient,
   regenerateReportClient,
   SLOT_LABELS,
   type IndexQuoteView,
+  type MacroRadarResponse,
   type MarketSignalsResponse,
   type OverviewResponse,
   type ReportSlot,
+  type RiskRadarResponse,
   type SectorWindow,
+  type StockFundamentalView,
   type StockQuoteView,
 } from "./api";
 import { FilterSelect, FilterToggle } from "./components/FilterControls";
 import { IndicesBar } from "./components/IndicesBar";
+import { MacroRiskBar } from "./components/MacroRiskBar";
 import { MarketSignalsPanel } from "./components/MarketSignalsPanel";
 import { StockCard } from "./components/StockCard";
 import { useStockAdmin } from "./layout";
@@ -27,16 +33,25 @@ export { pageHeaders as headers } from "@aihot/web/lib/api.server";
 
 export async function loader({ request }: { request: Request }) {
   const url = new URL(request.url);
+  if (url.pathname === "/") {
+    const q = url.searchParams.get("q");
+    if (q && q.trim()) throw redirect(`/all${url.search}`);
+    if (url.searchParams.has("category") || url.searchParams.has("channel") || url.searchParams.has("tag")) {
+      throw redirect(`/featured${url.search}`);
+    }
+  }
   const date = url.searchParams.get("date");
   const slot = url.searchParams.get("slot");
   const qs = new URLSearchParams();
   if (date) qs.set("date", date);
   if (slot) qs.set("slot", slot);
   const query = qs.toString();
-  const [overview, indices, signals] = await Promise.all([
+  const [overview, indices, signals, macro, riskRadar] = await Promise.all([
     loadOr404<OverviewResponse>(`/api/stock/overview${query ? `?${query}` : ""}`, { signal: request.signal }),
     loadOr404<{ items: IndexQuoteView[] }>("/api/stock/indices", { signal: request.signal }).catch(() => ({ items: [] })),
     loadOr404<MarketSignalsResponse>(`/api/stock/signals${query ? `?${query}` : ""}`, { signal: request.signal }).catch(() => null),
+    loadOr404<MacroRadarResponse>("/api/stock/macro", { signal: request.signal }).catch(() => null),
+    loadOr404<RiskRadarResponse>("/api/stock/risk-radar", { signal: request.signal }).catch(() => null),
   ]);
   const codes = (overview.report?.stocks ?? []).map((s) => s.code);
   const quotes = codes.length > 0
@@ -47,28 +62,31 @@ export async function loader({ request }: { request: Request }) {
         .then((r) => r.quotes ?? {})
         .catch(() => ({} as Record<string, StockQuoteView>))
     : ({} as Record<string, StockQuoteView>);
-  return cachedPage(30, { overview, indices: indices.items, signals, quotes });
+  return cachedPage(30, { overview, indices: indices.items, signals, macro, riskRadar, quotes });
 }
 
 export function meta() {
-  return pageMeta({
-    title: "A 股投资洞察",
+  const tags = pageMeta({
     description: "融合每日《新闻联播》政策主线与财联社实时电报的双信号 A 股投资洞察、细分板块排行与个股关注清单。",
-    path: "/stock",
+    path: "/",
+    jsonLd: siteLd(),
   });
+  return [...tags, ...Object.entries(SITE.siteVerification).map(([name, content]) => ({ name, content }))];
 }
 
 const ALL_SLOTS: ReportSlot[] = ["pre", "mid", "post", "evening"];
 const RANK_COLOR = ["text-rank-1", "text-rank-2", "text-rank-3"];
 
 export default function StockOverviewPage() {
-  const { overview, indices, signals, quotes: initialQuotes } = useLoaderData<typeof loader>();
+  const { overview, indices, signals, macro, riskRadar, quotes: initialQuotes } = useLoaderData<typeof loader>();
   const admin = useStockAdmin();
+  const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
   const [report, setReport] = useState(overview.report);
   const [quotes, setQuotes] = useState<Record<string, StockQuoteView>>(initialQuotes);
+  const [fundamentals, setFundamentals] = useState<Record<string, StockFundamentalView>>({});
   const [sectorWin, setSectorWin] = useState<SectorWindow>("7d");
   const [fMarket, setFMarket] = useState("");
   const [fHorizon, setFHorizon] = useState("");
@@ -106,6 +124,21 @@ export default function StockOverviewPage() {
     };
   }, [stockCodesKey]);
 
+  // 客户端按需异步拉取个股基本面（新浪财报三表 + 同花顺一致预期 EPS + CYQ 筹码分布），不阻塞首屏 SSR
+  useEffect(() => {
+    if (!stockCodesKey) return;
+    let active = true;
+    const codes = stockCodesKey.split(",").filter(Boolean).slice(0, 12);
+    void fetchStockFundamentalsClient(codes).then((next) => {
+      if (active && Object.keys(next).length > 0) {
+        setFundamentals((prev) => ({ ...prev, ...next }));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [stockCodesKey]);
+
   const activeSlot: ReportSlot = report?.slot
     ?? ((searchParams.get("slot") as ReportSlot | null) || "evening");
 
@@ -140,7 +173,8 @@ export default function StockOverviewPage() {
     const qs = new URLSearchParams();
     if (nextDate) qs.set("date", nextDate);
     if (nextSlot) qs.set("slot", nextSlot);
-    void navigate(`/stock?${qs.toString()}`);
+    const base = location.pathname === "/stock" ? "/stock" : "/";
+    void navigate(`${base}?${qs.toString()}`);
   };
 
   const handleRegenerate = async () => {
@@ -166,11 +200,12 @@ export default function StockOverviewPage() {
   return (
     <div>
       <IndicesBar initial={indices} />
+      <MacroRiskBar macro={macro} riskRadar={riskRadar} />
 
       <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-ui-heading-lg font-semibold leading-tight text-ink">A 股投资洞察</h1>
-          <p className="mt-0.5 text-ui-caption-lg text-ink-3">
+          <h1 data-page-title="" className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">A 股投资洞察</h1>
+          <p className="mt-1 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">
             融合《新闻联播》政策主线与财联社实时电报 · 每日 4 时段自动生成
           </p>
         </div>
@@ -197,7 +232,7 @@ export default function StockOverviewPage() {
                   key={slot}
                   type="button"
                   onClick={() => switchParams(overview.date, slot)}
-                  className={`rounded-mark px-2.5 py-1 text-ui-caption font-medium transition-colors ${
+                  className={`rounded-mark px-2.5 py-1 text-ui-label font-medium transition-colors ${
                     active
                       ? "bg-surface text-ink shadow-[var(--shadow-thumb)]"
                       : has
@@ -216,7 +251,7 @@ export default function StockOverviewPage() {
               type="button"
               disabled={regenerating}
               onClick={() => { void handleRegenerate(); }}
-              className="rounded-control bg-accent px-3 py-1.5 text-ui-caption font-semibold text-accent-contrast transition-colors hover:bg-accent-ink disabled:opacity-50"
+              className="rounded-control bg-accent px-3.5 py-1.5 text-ui-label font-semibold text-accent-contrast transition-colors hover:bg-accent-ink disabled:opacity-50"
             >
               {regenerating ? "AI 生成中…" : report ? "按条件重新生成" : "立即生成本时段"}
             </button>
@@ -225,7 +260,7 @@ export default function StockOverviewPage() {
       </header>
 
       {errMsg && (
-        <div role="alert" className="mb-4 flex items-center justify-between gap-2 rounded-control border border-hot bg-hot-soft px-3.5 py-2.5 text-ui-caption-lg text-hot">
+        <div role="alert" className="mb-4 flex items-center justify-between gap-2 rounded-control border border-hot bg-hot-soft px-3.5 py-2.5 text-ui-label text-hot">
           <span>{errMsg}</span>
           <button type="button" onClick={() => setErrMsg(null)} className="text-ui-caption underline">关闭</button>
         </div>
@@ -240,15 +275,15 @@ export default function StockOverviewPage() {
 
       {/* 核心主线摘要卡 */}
       {report && (
-        <section className="mb-4 rounded-card border border-line bg-surface px-4 py-3.5 shadow-[var(--shadow-card)]">
-          <div className="mb-1.5 flex flex-wrap items-center gap-2">
+        <section className="mb-4 rounded-card border border-line bg-surface px-4.5 py-4 shadow-[var(--shadow-card)]">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
             <Badge tone={report.marketMood === "偏多" ? "hot" : report.marketMood === "偏空" ? "ok" : "amber"}>
               市场情绪：{report.marketMood || "震荡"}
             </Badge>
             <Badge tone="neutral">{report.date} · {SLOT_LABELS[report.slot]}</Badge>
             {report.generatedBy === "admin" && <Badge tone="accent">管理员条件重算</Badge>}
           </div>
-          <p className="text-ui-body-plus font-semibold leading-snug text-ink">{report.summary}</p>
+          <p className="text-ui-subheading-sm font-[650] leading-[1.55] text-ink">{report.summary}</p>
         </section>
       )}
 
@@ -285,7 +320,7 @@ export default function StockOverviewPage() {
           <button
             type="button"
             onClick={() => setFSector("")}
-            className="inline-flex h-9 shrink-0 items-center rounded-full border border-accent/40 bg-accent-soft px-3.5 text-ui-caption-lg font-medium text-accent transition-colors lg:h-8"
+            className="inline-flex h-9 shrink-0 items-center rounded-full border border-accent/40 bg-accent-soft px-3.5 text-ui-label font-medium text-accent transition-colors lg:h-8"
           >
             板块：{fSector} ×
           </button>
@@ -301,7 +336,7 @@ export default function StockOverviewPage() {
               setFSector("");
               setFResonanceOnly(false);
             }}
-            className="inline-flex h-9 shrink-0 items-center rounded-full px-2.5 text-ui-caption-lg font-medium text-accent transition-colors hover:text-accent-ink lg:h-8"
+            className="inline-flex h-9 shrink-0 items-center rounded-full px-2.5 text-ui-label font-medium text-accent transition-colors hover:text-accent-ink lg:h-8"
           >
             重置筛选
           </button>
@@ -313,12 +348,12 @@ export default function StockOverviewPage() {
         <section className="rounded-card border border-line bg-surface shadow-[var(--shadow-card)]">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
             <div className="flex items-center gap-2">
-              <h2 className="text-ui-body-sm-plus font-semibold text-ink">重点关注标的</h2>
+              <h2 className="text-ui-body-lg font-semibold text-ink">重点关注标的</h2>
               <Badge tone="neutral">{filteredStocks.length} 只</Badge>
             </div>
-            <span className="text-ui-caption-sm text-ink-4">6 位代码前缀已校验 · 筛选不触发模型调用</span>
+            <span className="text-ui-caption text-ink-4">6 位代码前缀已校验 · 筛选不触发模型调用</span>
           </div>
-          <div className="space-y-2.5 p-3.5">
+          <div className="space-y-3 p-4">
             {!report ? (
               <EmptyState title="当前时段暂无已生成报告">
                 系统会在工作日盘前 08:30、午间 12:00、盘后 15:30 及每晚《新闻联播》解析后自动生成融合报告。
@@ -337,6 +372,8 @@ export default function StockOverviewPage() {
                     sectorSlug={slug}
                     sectorSignal={secSig}
                     hotStockReason={signals?.hotStockReasonByCode?.[st.code] ?? null}
+                    riskBadge={riskRadar?.riskByCode?.[st.code] ?? null}
+                    fundamental={fundamentals[st.code] ?? null}
                   />
                 );
               })
@@ -346,14 +383,14 @@ export default function StockOverviewPage() {
 
         <aside className="rounded-card border border-line bg-surface shadow-[var(--shadow-card)]">
           <div className="flex items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
-            <h2 className="text-ui-body-sm-plus font-semibold text-ink">新闻联播板块排行</h2>
+            <h2 className="text-ui-body-lg font-semibold text-ink">新闻联播板块排行</h2>
             <div className="inline-flex rounded-control border border-line bg-bg-sunk p-0.5">
               {(["7d", "30d", "1d"] as const).map((w) => (
                 <button
                   key={w}
                   type="button"
                   onClick={() => setSectorWin(w)}
-                  className={`rounded-mark px-2 py-0.5 text-ui-caption-sm font-medium ${
+                  className={`rounded-mark px-2.5 py-0.5 text-ui-caption-lg font-medium ${
                     sectorWin === w ? "bg-surface text-ink shadow-[var(--shadow-thumb)]" : "text-ink-3 hover:text-ink"
                   }`}
                 >
@@ -376,19 +413,19 @@ export default function StockOverviewPage() {
                     key={sec.slug}
                     type="button"
                     onClick={() => { void navigate(`/stock/sectors?window=${sectorWin}&slug=${sec.slug}`); }}
-                    className="grid w-full grid-cols-[24px_minmax(0,1fr)_auto] items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors hover:bg-bg-sunk"
+                    className="grid w-full grid-cols-[24px_minmax(0,1fr)_auto] items-center gap-2.5 px-4 py-3 text-left transition-colors hover:bg-bg-sunk"
                   >
-                    <span className={`font-mono text-ui-body-sm font-bold ${RANK_COLOR[idx] ?? "text-rank-rest"}`}>
+                    <span className={`font-mono text-ui-body font-bold ${RANK_COLOR[idx] ?? "text-rank-rest"}`}>
                       {idx + 1}
                     </span>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate text-ui-label font-semibold text-ink">{sec.name}</span>
+                        <span className="truncate text-ui-body-sm font-semibold text-ink">{sec.name}</span>
                         {secSig?.resonanceLevel && <Badge tone="hot">共振</Badge>}
                         {sec.topSubConcepts[0] && <Badge tone="neutral">{sec.topSubConcepts[0]}</Badge>}
                       </div>
                       {secSig && (secSig.mainNetYi !== null || secSig.hotStockCount > 0) && (
-                        <div className="mt-0.5 flex items-center gap-2 font-mono text-ui-caption-sm text-ink-3">
+                        <div className="mt-0.5 flex items-center gap-2 font-mono text-ui-caption text-ink-3">
                           {secSig.mainNetYi !== null && (
                             <span className={secSig.mainNetYi >= 0 ? "text-hot" : "text-ok"}>
                               主力{secSig.mainNetYi >= 0 ? "+" : ""}
@@ -403,8 +440,8 @@ export default function StockOverviewPage() {
                       </div>
                     </div>
                     <div className="text-right">
-                      <div className="font-mono text-ui-label font-bold text-ink">{sec.count} 次</div>
-                      <div className={`text-ui-caption-sm ${sec.trend.startsWith("↑") || sec.trend.includes("新") ? "text-hot" : "text-ink-4"}`}>
+                      <div className="font-mono text-ui-body-sm font-bold text-ink">{sec.count} 次</div>
+                      <div className={`text-ui-caption ${sec.trend.startsWith("↑") || sec.trend.includes("新") ? "text-hot" : "text-ink-4"}`}>
                         {sec.trend}
                       </div>
                     </div>
@@ -414,7 +451,7 @@ export default function StockOverviewPage() {
             </div>
           )}
 
-          <div className="flex items-center justify-between border-t border-line-soft px-4 py-2.5 text-ui-caption-sm text-ink-4">
+          <div className="flex items-center justify-between border-t border-line-soft px-4 py-2.5 text-ui-caption text-ink-4">
             <span>截至 {overview.topSectors.endDate}</span>
             <MoreLink to={`/stock/sectors?window=${sectorWin}`}>完整榜单与原文证据</MoreLink>
           </div>

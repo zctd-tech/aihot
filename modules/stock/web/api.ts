@@ -447,6 +447,89 @@ export interface DailyEditionPageResponse {
   relatedStocks: StockPickView[];
 }
 
+export type StockReviewKind = "daily" | "weekly" | "monthly";
+export type StockPeriodKind = "weekly" | "monthly";
+
+export interface PeriodEditionNavView {
+  key: string;
+  kind: StockPeriodKind;
+  issueNumber: number;
+  periodStart: string;
+  periodEnd: string;
+  title: string;
+  windDirection: WindDirection;
+  riskAppetiteScore: number;
+  xwlbDivergenceDirection: DivergenceDirection;
+  xwlbDivergenceScore: number;
+  coveredDays: number;
+}
+
+export interface PeriodCoveredDailyView {
+  date: string;
+  issueNumber: number;
+  title: string;
+  windDirection: WindDirection;
+  riskAppetiteScore: number;
+  xwlbDivergenceDirection: DivergenceDirection;
+  xwlbDivergenceScore: number;
+}
+
+export interface PeriodMarketSnapshotView {
+  periodStart: string;
+  periodEnd: string;
+  coveredDays: number;
+  avgRiskAppetiteScore: number;
+  avgDivergenceScore: number;
+  avgZtCount: number | null;
+  avgDtCount: number | null;
+  topSectors: Array<{ name: string; slug: string | null; count: number }>;
+  readingMinutes: number;
+}
+
+export interface StockPeriodEditionView {
+  id: number;
+  kind: StockPeriodKind;
+  key: string;
+  issueNumber: number;
+  periodStart: string;
+  periodEnd: string;
+  title: string;
+  leadParagraph: string;
+  windDirection: WindDirection;
+  riskAppetiteScore: number;
+  xwlbDivergenceDirection: DivergenceDirection;
+  xwlbDivergenceScore: number;
+  coveredDays: number;
+  prevKey: string | null;
+  nextKey: string | null;
+  marketSnapshot: PeriodMarketSnapshotView;
+  content: DailyEditionContentView;
+  generatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PeriodTrendPointView {
+  key: string;
+  label: string;
+  to: string;
+  issueNumber: number;
+  windDirection: WindDirection;
+  xwlbDivergenceDirection: DivergenceDirection;
+  xwlbDivergenceScore: number;
+}
+
+export interface PeriodEditionPageResponse {
+  kind: StockPeriodKind;
+  today: string;
+  currentPeriodKey: string;
+  edition: StockPeriodEditionView | null;
+  index: PeriodEditionNavView[];
+  trend: PeriodTrendPointView[];
+  coveredDailies: PeriodCoveredDailyView[];
+  relatedStocks: StockPickView[];
+}
+
 export const SLOT_LABELS: Record<ReportSlot, string> = {
   pre: "盘前 08:30",
   mid: "午间 12:00",
@@ -514,7 +597,25 @@ export async function regenerateDailyEditionClient(
     body: JSON.stringify(body),
   });
   const json = (await res.json().catch(() => ({}))) as { edition?: StockDailyEditionView; message?: string };
-  if (!res.ok || !json.edition) throw new Error(json.message ?? `股市日报生成失败 (HTTP ${res.status})`);
+  if (!res.ok || !json.edition) throw new Error(json.message ?? `股市复盘日报生成失败 (HTTP ${res.status})`);
+  return json.edition;
+}
+
+export async function regeneratePeriodEditionClient(
+  csrf: string,
+  kind: StockPeriodKind,
+  body: { key?: string },
+): Promise<StockPeriodEditionView> {
+  const res = await fetch(`/api/stock/admin/${kind}/regenerate`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json().catch(() => ({}))) as { edition?: StockPeriodEditionView; message?: string };
+  if (!res.ok || !json.edition) {
+    throw new Error(json.message ?? `股市复盘${kind === "weekly" ? "周报" : "月报"}生成失败 (HTTP ${res.status})`);
+  }
   return json.edition;
 }
 
@@ -720,9 +821,71 @@ export interface TradePlanItemView {
   quantScore: number | null;
   downsideQ10: number | null;
   sentimentScore: number | null;
+  signalScore?: number | null;
+  signalLevel?: "STRONG_BUY" | "STRONG_SELL" | "HOLD_TRACK" | "FILTERED";
+  signalReasons?: string[];
   rationale: string;
   invalidationRule: string;
   riskBlocked?: boolean;
+}
+
+export interface TrackingNoteView {
+  id: number;
+  instrument: string;
+  trackDate: string;
+  phase: "HOLDING" | "POST_SELL";
+  stance:
+    | "STRONG_HOLD"
+    | "WATCH"
+    | "WARN_EXIT"
+    | "STRONG_SELL"
+    | "POST_SELL_VALIDATED"
+    | "POST_SELL_MISSED"
+    | "POST_SELL_TRACKING";
+  signalStrength: number;
+  priceSnapshot: number;
+  pnlSinceEntryPct: number | null;
+  changeSinceExitPct: number | null;
+  quantRank: number | null;
+  quantScore: number | null;
+  sentimentScore: number | null;
+  sectorContext: Record<string, unknown>;
+  xwlbContext: Record<string, unknown>;
+  insightContext: Record<string, unknown>;
+  analysisMd: string;
+  actionSuggestion: string;
+  modelUsed: string;
+  updatedAt: string;
+}
+
+export interface TrackingWatchView {
+  id: number;
+  instrument: string;
+  code: string;
+  stockName: string;
+  sectorName: string;
+  status: "HOLDING" | "POST_SELL" | "ARCHIVED";
+  entryDate: string | null;
+  entryTime?: string | null;
+  entryPrice: number;
+  entrySignalScore: number | null;
+  entryThesis: string;
+  exitDate: string | null;
+  exitTime?: string | null;
+  exitPrice: number | null;
+  exitSignalScore: number | null;
+  exitThesis: string;
+  lastPrice: number;
+  sinceEntryPct: number | null;
+  sinceExitPct: number | null;
+  latestStance: TrackingNoteView["stance"];
+  latestSignalScore: number | null;
+  latestSummary: string;
+  lastTrackedDate: string | null;
+  trackingDays: number;
+  trackUntilDate: string | null;
+  updatedAt: string;
+  notes: TrackingNoteView[];
 }
 
 export interface TradePlanView {
@@ -745,6 +908,22 @@ export interface TradePlanView {
 
 export interface TradingConsoleResponse {
   systemExecutionMode: string;
+  signalThresholds?: {
+    buy: number;
+    sell: number;
+  };
+  distilledInsights?: DistilledInsightView[];
+  tracking?: {
+    holding: TrackingWatchView[];
+    postSell: TrackingWatchView[];
+    stats: {
+      holdingCount: number;
+      postSellCount: number;
+      strongSellAlerts: number;
+      validatedExits: number;
+      missedExits: number;
+    };
+  };
   account: {
     accountKey: string;
     executionMode: string;
@@ -775,6 +954,7 @@ export interface TradingConsoleResponse {
     marketValue: number;
     unrealizedPct: number;
     buyDate: string;
+    buyTime?: string | null;
     planId: string | null;
     rankGraceUsed: boolean;
   }>;
@@ -818,6 +998,8 @@ export interface TradingConsoleResponse {
     stock_name: string;
     buy_date: string;
     sell_date: string;
+    buy_time?: string | null;
+    sell_time?: string | null;
     quantity: number;
     buy_price: number;
     sell_price: number;
@@ -918,6 +1100,36 @@ export interface InvestmentLessonView {
   ruleUpdate: string;
 }
 
+export type InsightAppliesToView = "BUY" | "SELL" | "HOLD" | "RISK" | "ALL";
+
+export interface DistilledInsightView {
+  id: number;
+  insightKey: string;
+  category: string;
+  title: string;
+  summary: string;
+  actionRule: string;
+  appliesTo: InsightAppliesToView;
+  status: "ACTIVE" | "ARCHIVED";
+  confidence: number;
+  reinforceCount: number;
+  appliedCount: number;
+  firstReviewDate: string;
+  lastReviewDate: string;
+  lastAppliedDate: string | null;
+  sourceDates: string[];
+  updatedAt: string;
+}
+
+export interface AppliedReviewInsightView {
+  insightKey: string;
+  category: string;
+  appliesTo: InsightAppliesToView;
+  title: string;
+  actionRule: string;
+  reinforceCount?: number;
+}
+
 export interface JevDecisionView {
   modelUsed?: string;
   protocol?: string;
@@ -993,6 +1205,7 @@ export interface InvestmentJournalResponse {
     buyCount: number;
     sellCount: number;
   };
+  distilledInsights: DistilledInsightView[];
   decisions: DecisionLogView[];
 }
 
@@ -1061,4 +1274,289 @@ export async function fetchDecisionLogsClient(params: {
   const res = await fetch(`/api/stock/decisions?${sp.toString()}`);
   const json = (await res.json().catch(() => ({ items: [] }))) as { items?: DecisionLogView[] };
   return Array.isArray(json.items) ? json.items : [];
+}
+
+// ── Batch 1-3: 宏观前瞻 / 短线排雷雷达 / 个股基本面与筹码 CYQ ──────────────
+
+export interface StockRiskBadgeView {
+  code: string;
+  name: string;
+  level: "CRITICAL" | "HIGH" | "WARN" | "INFO";
+  inMonitorPool: boolean;
+  monitorWindow: string | null;
+  hasPriceAnomaly: boolean;
+  anomalyRule: string | null;
+  lockupRatioPct: number | null;
+  lockupDate: string | null;
+  lockupDaysAway: number | null;
+  reductionPctTotal: number | null;
+  pledgeRatioPct: number | null;
+  lhbNetBuyWan: number | null;
+  tags: string[];
+}
+
+export interface RiskRadarResponse {
+  date: string;
+  updatedAt: string;
+  degraded: boolean;
+  monitorPool: Array<{
+    code: string;
+    name: string;
+    market: string;
+    startDate: string;
+    endDate: string;
+    link: string | null;
+  }>;
+  anomalyDate: string;
+  anomalyPool: Array<{
+    code: string;
+    name: string;
+    market: string;
+    changePct: number;
+    deviationPct: number;
+    days: number;
+    ruleCode: number;
+    rule: string;
+    isToday: boolean;
+  }>;
+  crossAlerts: Array<{
+    code: string;
+    name: string;
+    market: string;
+    changePct: number;
+    deviationPct: number;
+    rule: string;
+  }>;
+  dragonTigerDate: string;
+  dragonTigerTopBuy: Array<{
+    code: string;
+    name: string;
+    reason: string;
+    close: number;
+    changePct: number;
+    netBuyWan: number;
+    turnoverPct: number;
+  }>;
+  dragonTigerTopSell: Array<{
+    code: string;
+    name: string;
+    reason: string;
+    close: number;
+    changePct: number;
+    netBuyWan: number;
+    turnoverPct: number;
+  }>;
+  upcomingLockups: Array<{
+    code: string;
+    name: string;
+    freeDate: string;
+    shareType: string;
+    ratioPct: number;
+    marketCapYi: number;
+  }>;
+  recentReductions: Array<{
+    code: string;
+    name: string;
+    holder: string;
+    changePctTotal: number;
+    noticeDate: string;
+  }>;
+  recentIncreases: Array<{
+    code: string;
+    name: string;
+    holder: string;
+    changePctTotal: number;
+    noticeDate: string;
+  }>;
+  pledgeStatDate: string;
+  highPledges: Array<{
+    code: string;
+    name: string;
+    industry: string;
+    pledgeRatioPct: number;
+    pledgedMktcapYi: number;
+  }>;
+  riskByCode: Record<string, StockRiskBadgeView>;
+}
+
+export interface MacroRadarResponse {
+  date: string;
+  updatedAt: string;
+  a50: {
+    symbol: string;
+    name: string;
+    last: number;
+    preSettle: number;
+    changeAmt: number;
+    changePct: number;
+    datetime: string;
+  } | null;
+  yieldCurve: {
+    date: string;
+    y1: number | null;
+    y5: number | null;
+    y10: number | null;
+    y30: number | null;
+    y10ChangeBp: number | null;
+  } | null;
+  lpr: {
+    date: string;
+    lpr1y: number;
+    lpr5y: number | null;
+  } | null;
+  csiValuations: Array<{
+    code: string;
+    name: string;
+    date: string;
+    peTotal: number | null;
+    peCalc: number | null;
+    dividendYieldPct: number | null;
+  }>;
+  equityRiskPremiumPct: number | null;
+  macroCalendar: Array<{
+    id: string;
+    time: string;
+    country: string;
+    title: string;
+    kind: "data" | "event";
+    importance: number;
+    actual: string | null;
+    forecast: string | null;
+    previous: string | null;
+    unit: string | null;
+  }>;
+}
+
+export interface StockFundamentalView {
+  code: string;
+  updatedAt: string;
+  financials: {
+    reportPeriod: string;
+    revenueYi: number | null;
+    revenueYoyPct: number | null;
+    netProfitYi: number | null;
+    netProfitYoyPct: number | null;
+    debtRatioPct: number | null;
+    operatingCashflowYi: number | null;
+  } | null;
+  epsForecast: Array<{
+    year: string;
+    orgCount: number;
+    minEps: number | null;
+    meanEps: number;
+    maxEps: number | null;
+  }>;
+  forwardPe: number | null;
+  epsGrowthPct: number | null;
+  peg: number | null;
+  cyq: {
+    asOfDate: string;
+    price: number;
+    profitRatioPct: number;
+    avgCost: number;
+    cost90Low: number;
+    cost90High: number;
+    concentration90Pct: number;
+    peakPrice: number;
+  } | null;
+}
+
+export async function fetchMacroRadarClient(): Promise<MacroRadarResponse | null> {
+  try {
+    const res = await fetch("/api/stock/macro");
+    if (!res.ok) return null;
+    return (await res.json()) as MacroRadarResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchRiskRadarClient(): Promise<RiskRadarResponse | null> {
+  try {
+    const res = await fetch("/api/stock/risk-radar");
+    if (!res.ok) return null;
+    return (await res.json()) as RiskRadarResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchStockFundamentalsClient(
+  codes: string[],
+): Promise<Record<string, StockFundamentalView>> {
+  const uniq = Array.from(new Set(codes.map((c) => c.trim()).filter(Boolean))).slice(0, 12);
+  if (uniq.length === 0) return {};
+  try {
+    const res = await fetch(`/api/stock/fundamentals?codes=${encodeURIComponent(uniq.join(","))}`);
+    if (!res.ok) return {};
+    const json = (await res.json()) as { fundamentals?: Record<string, StockFundamentalView> };
+    return json.fundamentals ?? {};
+  } catch {
+    return {};
+  }
+}
+
+export type FishTierView = "深海大鱼" | "浪尖肥鱼" | "暗流潜鱼";
+
+export interface SentimentWaveStockView {
+  code: string;
+  name: string;
+  waveScore: number;
+  fishTier: FishTierView;
+  dualListResonance: boolean;
+  thsRank: number | null;
+  thsHeat: number | null;
+  thsRankChg: number | null;
+  thsTag: string | null;
+  emRank: number | null;
+  emRankChg: number | null;
+  concepts: string[];
+  price: number | null;
+  changePct: number | null;
+  turnoverPct: number | null;
+  amplitudePct: number | null;
+  mcapYi: number | null;
+  telegraphHits24h: number;
+  lhbNetBuyWan: number | null;
+  quantRank: number | null;
+  hasInteractionReply: boolean;
+  reefWarnings: string[];
+  valueReason: string;
+}
+
+export interface InteractionQaView {
+  id: string;
+  platform: "深市互动易" | "上证e互动";
+  code: string;
+  name: string;
+  question: string;
+  answer: string;
+  time: string;
+  inHotList: boolean;
+}
+
+export interface SentimentWaveResponse {
+  updatedAt: string;
+  degraded: boolean;
+  summary: {
+    totalTracked: number;
+    dualResonanceCount: number;
+    deepSeaCount: number;
+    maxWaveScore: number;
+    lhbOverlapCount: number;
+    interactionCount: number;
+    hottestConcepts: Array<{ name: string; count: number }>;
+  };
+  stocks: SentimentWaveStockView[];
+  interactions: InteractionQaView[];
+}
+
+export async function fetchSentimentWaveClient(): Promise<SentimentWaveResponse | null> {
+  try {
+    const res = await fetch("/api/stock/sentiment-wave");
+    if (!res.ok) return null;
+    return (await res.json()) as SentimentWaveResponse;
+  } catch {
+    return null;
+  }
 }

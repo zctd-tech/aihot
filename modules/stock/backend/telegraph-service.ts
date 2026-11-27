@@ -99,35 +99,90 @@ function mapRow(r: {
   };
 }
 
-/** 批量幂等写入电报，并返回本次新入库且需要自动预解读的 A/B 级电报 ID。 */
-export async function saveTelegraphs(items: ClsRawItem[], opts: { autoQueueAB?: boolean } = {}): Promise<{ inserted: number; queued: number }> {
-  if (!items.length) return { inserted: 0, queued: 0 };
+const LEVEL_RANK: Record<TelegraphLevel, number> = { A: 3, B: 2, C: 1 };
+
+/** 合并全量流与加红流中的同 ID 电报：同批次冲突时优先保留更高等级与更完整文本。 */
+export function mergeClsBatch(batches: ClsRawItem[][]): ClsRawItem[] {
+  const byId = new Map<number, ClsRawItem>();
+  for (const list of batches) {
+    for (const item of list) {
+      const prev = byId.get(item.id);
+      if (!prev) {
+        byId.set(item.id, item);
+        continue;
+      }
+      const nextLevel = LEVEL_RANK[item.level] >= LEVEL_RANK[prev.level] ? item.level : prev.level;
+      byId.set(item.id, {
+        ...prev,
+        ...item,
+        level: nextLevel,
+        title: item.title ?? prev.title,
+        content: item.content.length >= prev.content.length ? item.content : prev.content,
+      });
+    }
+  }
+  return [...byId.values()];
+}
+
+/** 批量幂等写入/更新电报：支持财联社后置标红（C -> B/A、B -> A）同步，并为新升为 A/B 级的条目补排 AI 预解读。 */
+export async function saveTelegraphs(
+  items: ClsRawItem[],
+  opts: { autoQueueAB?: boolean } = {},
+): Promise<{ inserted: number; updated: number; queued: number }> {
+  if (!items.length) return { inserted: 0, updated: 0, queued: 0 };
   const autoQueue = opts.autoQueueAB !== false;
   let inserted = 0;
+  let updated = 0;
   let queued = 0;
 
   for (const item of items) {
     const initialAiStatus = autoQueue && (item.level === "A" || item.level === "B") ? "pending" : "none";
-    const rows = await sql<{ id: string }[]>`
-      INSERT INTO stock_telegraphs (id, ctime, level, title, content, ai_status)
-      VALUES (${item.id}, ${item.ctime}, ${item.level}, ${item.title}, ${item.content}, ${initialAiStatus})
-      ON CONFLICT (id) DO NOTHING
-      RETURNING id
+    const rows = await sql<{ id: string; was_inserted: boolean; should_queue: boolean }[]>`
+      WITH prev AS (
+        SELECT id, ai_status FROM stock_telegraphs WHERE id = ${item.id}
+      ),
+      upserted AS (
+        INSERT INTO stock_telegraphs (id, ctime, level, title, content, ai_status)
+        VALUES (${item.id}, ${item.ctime}, ${item.level}, ${item.title}, ${item.content}, ${initialAiStatus})
+        ON CONFLICT (id) DO UPDATE SET
+          level = EXCLUDED.level,
+          title = COALESCE(EXCLUDED.title, stock_telegraphs.title),
+          content = EXCLUDED.content,
+          ai_status = CASE
+            WHEN stock_telegraphs.ai_status = 'none' AND EXCLUDED.ai_status = 'pending' THEN 'pending'
+            ELSE stock_telegraphs.ai_status
+          END
+        WHERE stock_telegraphs.level IS DISTINCT FROM EXCLUDED.level
+           OR stock_telegraphs.title IS DISTINCT FROM COALESCE(EXCLUDED.title, stock_telegraphs.title)
+           OR stock_telegraphs.content IS DISTINCT FROM EXCLUDED.content
+           OR (stock_telegraphs.ai_status = 'none' AND EXCLUDED.ai_status = 'pending')
+        RETURNING id, ai_status
+      )
+      SELECT
+        u.id,
+        (p.id IS NULL) AS was_inserted,
+        (u.ai_status = 'pending' AND COALESCE(p.ai_status, 'none') = 'none') AS should_queue
+      FROM upserted u
+      LEFT JOIN prev p ON p.id = u.id
     `;
-    if (rows.length > 0) {
-      inserted++;
-      if (initialAiStatus === "pending" && config.modelCallsEnabled) {
+    const row = rows[0];
+    if (row) {
+      if (row.was_inserted) inserted++;
+      else updated++;
+      if (row.should_queue && config.modelCallsEnabled) {
         await enqueueOn(stockTelegraphQueue, { telegraphId: item.id }, { singletonKey: `tele:${item.id}` });
         queued++;
       }
     }
   }
-  return { inserted, queued };
+  return { inserted, updated, queued };
 }
 
-/** 单次增量抓取（自动根据库内最新 ctime 选择全量首抓或增量轮询，断档自动回补最多 2 小时）。 */
-export async function pollClsOnce(): Promise<{ fetched: number; inserted: number; queued: number }> {
-  if (Date.now() < lastBackoffUntil) return { fetched: 0, inserted: 0, queued: 0 };
+/** 单次增量抓取（保留最近窗口内修订与后置标红，includeRed=true 时并拉取加红流以捕获晚于全量窗口的 A/B 升级）。 */
+export async function pollClsOnce(
+  opts: { includeRed?: boolean } = {},
+): Promise<{ fetched: number; inserted: number; updated: number; queued: number }> {
+  if (Date.now() < lastBackoffUntil) return { fetched: 0, inserted: 0, updated: 0, queued: 0 };
 
   const [latest] = await sql<{ max_ctime: string | null }[]>`SELECT max(ctime) AS max_ctime FROM stock_telegraphs`;
   const maxCtime = latest?.max_ctime ? Number(latest.max_ctime) : null;
@@ -135,21 +190,24 @@ export async function pollClsOnce(): Promise<{ fetched: number; inserted: number
 
   try {
     const batchSize = !maxCtime || nowSec - maxCtime > 900 ? 30 : 20;
-    const rawItems = await fetchClsList(batchSize);
-    const floor = !maxCtime
-      ? 0
-      : nowSec - maxCtime > 900
-        ? Math.max(maxCtime, nowSec - 7200)
-        : maxCtime;
-    const items = floor > 0 ? rawItems.filter((i) => i.ctime >= floor) : rawItems;
+    const rawMain = await fetchClsList(batchSize, undefined, "");
+    const rawRed = opts.includeRed ? await fetchClsList(20, undefined, "red").catch(() => [] as ClsRawItem[]) : [];
 
-    const { inserted, queued } = await saveTelegraphs(items, { autoQueueAB: true });
+    // 保留最近 2 小时内的全部电报（含刚被财联社编辑从 C 升级为 B/A 的条目），不再按 maxCtime 截断旧条更新。
+    const floor = !maxCtime ? 0 : nowSec - 7200;
+    const mainFiltered = floor > 0 ? rawMain.filter((i) => i.ctime >= floor) : rawMain;
+    // 加红流窗口更宽（24 小时），确保跨数小时后置升级为 A/B 级加红的电报也能同步升级入库。
+    const redFloor = !maxCtime ? 0 : nowSec - 86400;
+    const redFiltered = redFloor > 0 ? rawRed.filter((i) => i.ctime >= redFloor) : rawRed;
+    const items = mergeClsBatch([mainFiltered, redFiltered]);
+
+    const { inserted, updated, queued } = await saveTelegraphs(items, { autoQueueAB: true });
     consecutivePollFailures = 0;
     lastPollSuccessAt = Date.now();
     lastPollError = null;
     lastBackoffUntil = 0;
     healthCache = null;
-    return { fetched: items.length, inserted, queued };
+    return { fetched: items.length, inserted, updated, queued };
   } catch (error) {
     consecutivePollFailures++;
     lastPollError = error instanceof Error ? error.message : String(error);
@@ -160,20 +218,22 @@ export async function pollClsOnce(): Promise<{ fetched: number; inserted: number
   }
 }
 
-/** 每分钟 cron 内部运行 3 次间隔 15s 的轮询（总时长 ~31s，留足 15s 调度拾取余量防止队列积压）。 */
-export async function pollClsMinuteWindow(): Promise<{ rounds: number; inserted: number; queued: number }> {
+/** 每分钟 cron 内部运行 3 次间隔 15s 的轮询（首轮同步回扫加红流，总时长 ~31s，留足 15s 调度拾取余量防止队列积压）。 */
+export async function pollClsMinuteWindow(): Promise<{ rounds: number; inserted: number; updated: number; queued: number }> {
   let rounds = 0;
   let succeeded = 0;
   let inserted = 0;
+  let updated = 0;
   let queued = 0;
   let lastErr: unknown = null;
   for (let i = 0; i < 3; i++) {
     if (shutdownSignal.signal.aborted) break;
     try {
-      const r = await pollClsOnce();
+      const r = await pollClsOnce({ includeRed: i === 0 });
       rounds++;
       succeeded++;
       inserted += r.inserted;
+      updated += r.updated;
       queued += r.queued;
     } catch (error) {
       rounds++;
@@ -185,7 +245,7 @@ export async function pollClsMinuteWindow(): Promise<{ rounds: number; inserted:
     }
   }
   if (succeeded === 0 && lastErr) throw lastErr;
-  return { rounds, inserted, queued };
+  return { rounds, inserted, updated, queued };
 }
 
 /** 后台队列消费：为 A/B 级电报自动生成 1 行摘要 + 5 段完整解读。 */

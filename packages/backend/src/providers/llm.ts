@@ -5,13 +5,16 @@
 import type { z } from "zod";
 import type { ModelPreset } from "@aihot/contracts/site-config";
 import { PRESETS } from "@aihot/site/models";
+import { sql } from "../db.ts";
 import { config, credential } from "../config.ts";
 import { sha256 } from "../lib/ids.ts";
 import {
-  assertAccepted, failureKind, logicalKeyFor, ModelOutputError, ModelUnavailableError, paidRequest, ProviderRejectedError, receiptState, rejectReceivedResponse,
+  assertAccepted, BudgetExceededError, failureKind, logicalKeyFor, ModelOutputError, ModelUnavailableError, paidRequest, ProviderRejectedError, receiptState, rejectReceivedResponse,
   type ReceiptRequest,
 } from "./receipts.ts";
 import { enterModelCircuit, recordModelHealth, type CircuitPermit } from "./circuit.ts";
+import { ensureGeminiBudget, isGeminiApiService, runGeminiApi } from "./gemini-api.ts";
+import { notifyGeminiDeepSeekFallback } from "../notify/wechat.ts";
 
 export interface ModelSpec extends ModelPreset {
   key: string;
@@ -138,6 +141,8 @@ const TIMEOUT_MS = 120_000;
  * call held its work for the full wait before failing.
  */
 const FAILOVER_TIMEOUT_MS = 30_000;
+/** Reasoning / Gemini CLI models routinely need 30–60s+ on long reports; 30s aborted healthy calls. */
+const REASONING_FAILOVER_TIMEOUT_MS = 300_000;
 
 /**
  * With a backup (fallbackModel: editorial/models.ts picks one at another provider), a primary whose
@@ -145,7 +150,83 @@ const FAILOVER_TIMEOUT_MS = 30_000;
  * besides the one release in operations/recover.ts, the other place where an unknown outcome is
  * followed by a second paid request.
  */
+const isFailoverChainService = (service: string) => service === "kimi" || isGeminiApiService(service);
+
+const ensuredKimiBudget = { done: false };
+async function ensureKimiBudget(): Promise<void> {
+  if (ensuredKimiBudget.done) return;
+  await sql`
+    INSERT INTO budgets (service, per_minute, per_hour, per_day, note)
+    VALUES ('kimi', 60, 1000, 10000, '模型调用熔断（Kimi 3.1 Pro）')
+    ON CONFLICT (service) DO NOTHING`;
+  ensuredKimiBudget.done = true;
+}
+
+function chainContinues(spec: ModelSpec, error: unknown): boolean {
+  const kind = failureKind(error);
+  if (kind === "unknown" || kind === "outage" || kind === "off") return true;
+  if (!isFailoverChainService(spec.service)) return false;
+  if (kind === "unusable") return true;
+  if (kind === "budget" && error instanceof BudgetExceededError && error.message.endsWith("(provider)")) {
+    return true;
+  }
+  if (kind !== "refused" || !(error instanceof ProviderRejectedError)) return false;
+  return [401, 402, 403, 404, 429].includes(error.status ?? 0);
+}
+
+async function notifyChain(opts: { purpose: string; subject: string; primaryService: string }, success: boolean, errors: string[]) {
+  try {
+    await notifyGeminiDeepSeekFallback({ ...opts, success, errors });
+  } catch (error) {
+    console.warn(`[model/failover] notification state failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+async function chatChain<S extends z.ZodType>(opts: ChatJsonOptions<S>, fallbacks: string[]): Promise<ChatJsonResult<z.infer<S>>> {
+  const primary = MODELS[opts.model]!;
+  const fallbackFor = logicalKeyFor(requestFor(opts, primary).request);
+  // Reuse a completed/received/pending fallback first so an earlier timed-out intermediate
+  // fallback cannot mask a later fallback that already succeeded.
+  for (const model of fallbacks) {
+    const saved = await receiptState(requestFor({ ...opts, model }, MODELS[model]!).request);
+    if (saved === "completed" || saved === "received" || saved === "pending") {
+      return chatOnce({ ...opts, model }, true, fallbackFor);
+    }
+  }
+
+  const errors: string[] = [];
+  let unknownCount = 0;
+  try {
+    return await chatOnce(opts, true);
+  } catch (error) {
+    if (!chainContinues(primary, error)) throw error;
+    if (failureKind(error) === "unknown") unknownCount++;
+    errors.push(error instanceof Error ? error.message : String(error));
+  }
+
+  for (const model of fallbacks) {
+    const spec = MODELS[model]!;
+    try {
+      const result = await chatOnce({ ...opts, model }, true, fallbackFor);
+      if (spec.service === "deepseek") await notifyChain({ ...opts, primaryService: primary.service }, true, errors);
+      return result;
+    } catch (error) {
+      if (spec.service === "deepseek") await notifyChain({ ...opts, primaryService: primary.service }, false, errors);
+      // A second unknown outcome may be billed too: do not buy another provider after it.
+      if (failureKind(error) === "unknown") {
+        unknownCount++;
+        if (unknownCount > 1) throw error;
+      }
+      if (!chainContinues(spec, error)) throw error;
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  throw new Error(`No usable model in fallback chain for ${opts.subject}`);
+}
+
 export async function chatJson<S extends z.ZodType>(opts: ChatJsonOptions<S>): Promise<ChatJsonResult<z.infer<S>>> {
+  const chain = MODELS[opts.model]?.fallbackChain;
+  if (chain?.length && config.modelCallsEnabled) return chatChain(opts, chain);
   if (!opts.fallbackModel) return chatOnce(opts);
   const backupOpts = { ...opts, model: opts.fallbackModel };
   const fallbackFor = logicalKeyFor(requestFor(opts, MODELS[opts.model]!).request);
@@ -165,12 +246,21 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, circuit =
   const spec = MODELS[opts.model];
   if (!spec) throw new Error(`Unknown model ${opts.model}`);
   if (!config.modelCallsEnabled) throw new ModelUnavailableError("Model calls are disabled (MODEL_CALLS_ENABLED=false)");
-  const baseUrl = credential("models", spec.baseUrlEnv);
-  const apiKey = credential("models", spec.apiKeyEnv);
-  if (!baseUrl || !apiKey || !spec.model) throw new ModelUnavailableError(`Model ${opts.model} is not configured (${spec.baseUrlEnv}, ${spec.apiKeyEnv}${spec.key === "default" ? ", LLM_MODEL" : ""})`);
+  const cli = isGeminiApiService(spec.service);
+  let configured = credential("models", spec.baseUrlEnv) ?? "";
+  let apiKey = credential("models", spec.apiKeyEnv) ?? "";
+  if (spec.service === "deepseek") {
+    configured ||= credential("models", "LLM_BASE_URL") ?? "";
+    apiKey ||= credential("models", "LLM_API_KEY") ?? "";
+  }
+  const missing = !spec.model || (cli ? false : !configured || !apiKey);
+  if (missing) throw new ModelUnavailableError(`Model ${opts.model} is not configured (${spec.baseUrlEnv}, ${spec.apiKeyEnv}${spec.key === "default" ? ", LLM_MODEL" : ""})`);
 
   const { request, temperature, maxTokens, userText } = requestFor(opts, spec);
-  const timeoutMs = opts.timeoutMs ?? (circuit ? FAILOVER_TIMEOUT_MS : TIMEOUT_MS);
+  const failoverTimeout = spec.reasoningTokens || isFailoverChainService(spec.service) ? REASONING_FAILOVER_TIMEOUT_MS : FAILOVER_TIMEOUT_MS;
+  const timeoutMs = opts.timeoutMs ?? (circuit ? failoverTimeout : TIMEOUT_MS);
+  if (cli) await ensureGeminiBudget(spec.service);
+  if (spec.service === "kimi") await ensureKimiBudget();
   let permit: CircuitPermit;
   const body: Record<string, unknown> = {
     model: spec.model,
@@ -193,7 +283,22 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, circuit =
       let res: Response;
       let text: string;
       try {
-        res = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
+        if (cli) {
+          const outcome = await runGeminiApi({
+            spec,
+            executable: configured || "gemini-api",
+            apiKey,
+            system: opts.system,
+            userText,
+            temperature,
+            maxTokens,
+            json: spec.jsonMode && opts.json !== false,
+            timeoutMs,
+          });
+          if (circuit) await recordModelHealth(spec.service, permit!, false);
+          return outcome;
+        }
+        res = await fetch(`${configured.replace(/\/$/, "")}/chat/completions`, {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
           body: JSON.stringify(body),

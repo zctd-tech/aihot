@@ -95,8 +95,8 @@ export default function StockSectorsPage() {
     <div>
       <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-ui-heading-lg font-semibold leading-tight text-ink">投资板块 · 新闻联播提及排行</h1>
-          <p className="mt-0.5 text-ui-caption-lg text-ink-3">
+          <h1 className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">投资板块 · 新闻联播提及排行</h1>
+          <p className="mt-1 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">
             基于同花顺官方全量行业（90）与概念（361）板块严格归口计数 · 点击任一板块下钻查看原文摘录、关联电报与标的
           </p>
         </div>
@@ -113,7 +113,7 @@ export default function StockSectorsPage() {
                 key={val}
                 type="button"
                 onClick={() => setGroupFilter(val)}
-                className={`rounded-mark px-2.5 py-1 text-ui-caption font-medium ${
+                className={`rounded-mark px-2.5 py-1 text-ui-label font-medium ${
                   groupFilter === val ? "bg-surface text-ink shadow-[var(--shadow-thumb)]" : "text-ink-3 hover:text-ink"
                 }`}
               >
@@ -128,7 +128,7 @@ export default function StockSectorsPage() {
                 key={w}
                 type="button"
                 onClick={() => switchWindow(w)}
-                className={`rounded-mark px-3 py-1 text-ui-caption font-medium ${
+                className={`rounded-mark px-3 py-1 text-ui-label font-medium ${
                   ranking.window === w ? "bg-surface text-ink shadow-[var(--shadow-thumb)]" : "text-ink-3 hover:text-ink"
                 }`}
               >
@@ -151,10 +151,10 @@ export default function StockSectorsPage() {
           <section className="rounded-card border border-line bg-surface shadow-[var(--shadow-card)]">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
               <div className="flex items-center gap-2">
-                <h2 className="text-ui-body-sm-plus font-semibold text-ink">板块提及次数排名</h2>
+                <h2 className="text-ui-body-lg font-semibold text-ink">板块提及次数排名</h2>
                 <Badge tone="neutral">{filteredItems.length} 个上榜</Badge>
               </div>
-              <span className="text-ui-caption-sm text-ink-4">
+              <span className="text-ui-caption text-ink-4">
                 区间：{ranking.startDate} 至 {ranking.endDate}
               </span>
             </div>
@@ -171,17 +171,17 @@ export default function StockSectorsPage() {
                     key={sec.slug}
                     type="button"
                     onClick={() => { void selectSector(sec.slug); }}
-                    className={`grid w-full grid-cols-[28px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 text-left transition-colors ${
+                    className={`grid w-full grid-cols-[28px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3.5 text-left transition-colors ${
                       active ? "bg-accent-soft" : "hover:bg-bg-sunk"
                     }`}
                   >
-                    <span className={`text-center font-mono text-ui-body-sm font-bold ${RANK_COLOR[idx] ?? "text-rank-rest"}`}>
+                    <span className={`text-center font-mono text-ui-body font-bold ${RANK_COLOR[idx] ?? "text-rank-rest"}`}>
                       {idx + 1}
                     </span>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-ui-body-sm font-semibold text-ink">{sec.name}</span>
-                        {sec.code && <span className="font-mono text-ui-caption-sm text-ink-4">{sec.code}</span>}
+                        <span className="text-ui-body font-semibold text-ink">{sec.name}</span>
+                        {sec.code && <span className="font-mono text-ui-caption text-ink-4">{sec.code}</span>}
                         <Badge tone={sec.categoryGroup === "同花顺行业" ? "amber" : "neutral"}>
                           {sec.categoryGroup === "同花顺行业" ? "行业" : "概念"}
                         </Badge>
@@ -191,7 +191,7 @@ export default function StockSectorsPage() {
                           </Badge>
                         )}
                         {liveFlow && (
-                          <span className={`font-mono text-ui-caption-sm font-semibold ${liveFlow.changePct >= 0 ? "text-hot" : "text-ok"}`}>
+                          <span className={`font-mono text-ui-caption-lg font-semibold ${liveFlow.changePct >= 0 ? "text-hot" : "text-ok"}`}>
                             {liveFlow.changePct >= 0 ? "+" : ""}{liveFlow.changePct.toFixed(2)}%
                             {" · "}
                             主力{liveFlow.mainNetYi >= 0 ? "+" : ""}{liveFlow.mainNetYi.toFixed(1)}亿
@@ -209,8 +209,8 @@ export default function StockSectorsPage() {
                       </div>
                     </div>
                     <div className="text-right">
-                      <div className="font-mono text-ui-body-sm font-bold text-ink">{sec.count} 次</div>
-                      <div className={`text-ui-caption-sm ${sec.trend.startsWith("↑") || sec.trend.includes("新") ? "text-hot" : "text-ink-4"}`}>
+                      <div className="font-mono text-ui-body font-bold text-ink">{sec.count} 次</div>
+                      <div className={`text-ui-caption ${sec.trend.startsWith("↑") || sec.trend.includes("新") ? "text-hot" : "text-ink-4"}`}>
                         {sec.trend} · {sec.daysCovered}天
                       </div>
                     </div>
@@ -228,11 +228,11 @@ export default function StockSectorsPage() {
               </div>
             ) : (
               <div>
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-4 py-3.5">
                   <div>
-                    <h2 className="text-ui-body-sm-plus font-semibold text-ink">{detail.sector.name}</h2>
+                    <h2 className="text-ui-heading-sm font-semibold text-ink">{detail.sector.name}</h2>
                     {detail.sector.scopeHint && (
-                      <p className="text-ui-caption-sm text-ink-4">{detail.sector.scopeHint}</p>
+                      <p className="mt-0.5 text-ui-caption text-ink-4">{detail.sector.scopeHint}</p>
                     )}
                   </div>
                   <Badge tone="accent">{winLabel} {detail.mentionCount} 次</Badge>
@@ -243,16 +243,16 @@ export default function StockSectorsPage() {
                     const liveSig = detail.liveSignal ?? signals?.sectorSignalsBySlug?.[detail.sector.slug] ?? null;
                     if (!liveSig || (liveSig.mainNetYi === null && liveSig.hotStockCount === 0)) return null;
                     return (
-                      <div className="rounded-control border border-line bg-accent-softer p-3">
+                      <div className="rounded-control border border-line bg-accent-softer p-3.5">
                         <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
-                          <span className="text-ui-caption font-semibold text-ink">今日盘面与主力资金验证</span>
+                          <span className="text-ui-label font-semibold text-ink">今日盘面与主力资金验证</span>
                           {liveSig.resonanceLevel && (
                             <Badge tone={liveSig.resonanceLevel === "三振强共振" ? "hot" : "accent"}>
                               {liveSig.resonanceLevel}
                             </Badge>
                           )}
                         </div>
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-ui-caption text-ink-2">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-ui-label text-ink-2">
                           {liveSig.changePct !== null && (
                             <span>
                               今日涨跌{" "}
@@ -279,7 +279,7 @@ export default function StockSectorsPage() {
                           )}
                         </div>
                         {liveSig.hotSamples.length > 0 && (
-                          <div className="mt-1.5 text-ui-caption-sm text-ink-3">
+                          <div className="mt-1.5 text-ui-caption-lg text-ink-3">
                             盘面代表股：{liveSig.hotSamples.join("、")}
                           </div>
                         )}
@@ -289,7 +289,7 @@ export default function StockSectorsPage() {
 
                   {detail.subConcepts.length > 0 && (
                     <div>
-                      <div className="mb-1.5 text-ui-caption font-semibold text-ink-3">窗口内高频细分概念</div>
+                      <div className="mb-1.5 text-ui-label font-semibold text-ink-3">窗口内高频细分概念</div>
                       <div className="flex flex-wrap gap-1.5">
                         {detail.subConcepts.map((sub) => <Badge key={sub} tone="accent">{sub}</Badge>)}
                       </div>
@@ -297,24 +297,24 @@ export default function StockSectorsPage() {
                   )}
 
                   <div>
-                    <div className="mb-2 text-ui-caption font-semibold text-ink-3">
+                    <div className="mb-2 text-ui-label font-semibold text-ink-3">
                       《新闻联播》原文摘录证据（{detail.evidences.length} 条）
                     </div>
-                    <div className="space-y-2">
+                    <div className="space-y-2.5">
                       {detail.evidences.map((ev) => (
-                        <div key={ev.id} className="rounded-control border border-line-soft bg-well p-2.5">
-                          <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                        <div key={ev.id} className="rounded-control border border-line-soft bg-well p-3">
+                          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
                             <Badge tone="neutral">{ev.date}</Badge>
                             <Badge tone={ev.direction === "利好" ? "hot" : ev.direction === "承压" ? "ok" : "neutral"}>{ev.direction}</Badge>
                             {ev.sourceUrl ? (
-                              <a href={ev.sourceUrl} target="_blank" rel="noreferrer" className="text-ui-caption-lg font-semibold text-ink hover:text-accent">
+                              <a href={ev.sourceUrl} target="_blank" rel="noreferrer" className="text-ui-body-sm font-semibold text-ink hover:text-accent">
                                 {ev.title}
                               </a>
                             ) : (
-                              <span className="text-ui-caption-lg font-semibold text-ink">{ev.title}</span>
+                              <span className="text-ui-body-sm font-semibold text-ink">{ev.title}</span>
                             )}
                           </div>
-                          <p className="text-ui-caption-lg text-ink-2">“{ev.excerpt}”</p>
+                          <p className="text-ui-body-sm leading-[1.7] text-ink-2">“{ev.excerpt}”</p>
                         </div>
                       ))}
                     </div>
@@ -322,13 +322,13 @@ export default function StockSectorsPage() {
 
                   {detail.relatedTelegraphs.length > 0 && (
                     <div>
-                      <div className="mb-2 text-ui-caption font-semibold text-ink-3">近 7 天关联财联社电报</div>
+                      <div className="mb-2 text-ui-label font-semibold text-ink-3">近 7 天关联财联社电报</div>
                       <div className="space-y-2">
                         {detail.relatedTelegraphs.slice(0, 4).map((t) => (
-                          <div key={t.id} className="rounded-control border border-line-soft px-3 py-2 text-ui-caption-lg text-ink-2">
-                            <div className="mb-0.5 flex items-center gap-1.5">
+                          <div key={t.id} className="rounded-control border border-line-soft px-3.5 py-2.5 text-ui-body-sm leading-[1.65] text-ink-2">
+                            <div className="mb-1 flex items-center gap-1.5">
                               <Badge tone={t.level === "A" ? "hot" : t.level === "B" ? "amber" : "neutral"}>{t.level}级</Badge>
-                              <span className="font-mono text-ui-caption-sm text-ink-4">{beijingStamp(t.ctime * 1000)}</span>
+                              <span className="font-mono text-ui-caption text-ink-4">{beijingStamp(t.ctime * 1000)}</span>
                             </div>
                             <div>{t.title || t.content.slice(0, 90)}</div>
                           </div>
@@ -339,7 +339,7 @@ export default function StockSectorsPage() {
 
                   {detail.relatedStocks.length > 0 && (
                     <div>
-                      <div className="mb-2 text-ui-caption font-semibold text-ink-3">近期关联推荐标的</div>
+                      <div className="mb-2 text-ui-label font-semibold text-ink-3">近期关联推荐标的</div>
                       <div className="flex flex-wrap gap-1.5">
                         {detail.relatedStocks.map((st) => (
                           <Badge key={st.code} tone="ok">{st.name}（{st.code}）</Badge>

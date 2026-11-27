@@ -4,6 +4,7 @@ import { defineServerModule } from "@aihot/backend/modules";
 import { beijingDate } from "@aihot/contracts/time";
 import { registerStockRoutes } from "./api/routes.ts";
 import { generateDailyEdition, hasDailyEdition } from "./backend/daily-edition-service.ts";
+import { composeDueStockPeriodEdition } from "./backend/period-edition-service.ts";
 import { warmMarketSignals } from "./backend/market-signals-fetcher.ts";
 import {
   bindStockQueueRunners,
@@ -24,6 +25,7 @@ import {
   retainTelegraphs,
 } from "./backend/telegraph-service.ts";
 import { generateDailyInvestmentReview } from "./backend/investment-journal-service.ts";
+import { runLongTermTrackingUpdate, syncTrackedStocksFromPortfolio } from "./backend/position-tracking-service.ts";
 import { generateEvidenceFrozenTradePlan } from "./backend/trade-plan-service.ts";
 import { isTradingDay } from "./backend/trading-calendar.ts";
 import { analyzeXwlbDay, probeXwlbDay } from "./backend/xwlb-service.ts";
@@ -108,22 +110,22 @@ export const stockServerModule = defineServerModule({
       purposes: ["stock_slot_report"],
     },
     stockDaily: {
-      label: "股市日报（跨日关联、股市风向、联播偏离度与短中长三周期策略）",
+      label: "股市复盘（日报/周报/月报：跨日关联、股市风向、联播偏离度与短中长三周期策略）",
       env: "STOCK_DAILY_MODEL",
-      purposes: ["stock_daily_edition"],
+      purposes: ["stock_daily_edition", "stock_weekly_edition", "stock_monthly_edition"],
     },
     stockJevGate: {
-      label: "Qwen Jev 是/否门禁裁决（只做是/否二元判断，不做文本生成与仓位分析）",
+      label: "百炼决策模型（decision-model，System One 是/否二元门禁裁决，不生成文本）",
       env: "STOCK_JEV_GATE_MODEL",
       purposes: ["stock_jev_binary_gate"],
     },
     stockTradePlan: {
-      label: "DeepSeek 交易计划生成（结合冻结证据与 Qwen Jev 是/否裁决生成仓位、限价与依据）",
+      label: "Gemini 交易计划生成（结合冻结证据与 Qwen Jev 是/否裁决，DeepSeek 降级）",
       env: "STOCK_TRADE_PLAN_MODEL",
       purposes: ["stock_trade_plan_generate"],
     },
     stockReview: {
-      label: "DeepSeek 每日投资复盘与心得（基于当日投资数据、决策档案与成交闭环生成复盘总结）",
+      label: "Gemini 每日投资复盘与心得（基于当日投资数据、决策档案与成交闭环，DeepSeek 降级）",
       env: "STOCK_REVIEW_MODEL",
       purposes: ["stock_daily_investment_review"],
     },
@@ -168,6 +170,9 @@ export const stockServerModule = defineServerModule({
       name: "stock.report-pre",
       cron: "30 8 * * 1-5",
       missed: "once",
+      retryLimit: 3,
+      retryDelay: 60,
+      expireInSeconds: 900,
       when: () => collecting() && config.modelCallsEnabled,
       run: async () => {
         const today = beijingDate(Date.now());
@@ -179,6 +184,9 @@ export const stockServerModule = defineServerModule({
       name: "stock.report-mid",
       cron: "0 12 * * 1-5",
       missed: "once",
+      retryLimit: 3,
+      retryDelay: 60,
+      expireInSeconds: 900,
       when: () => collecting() && config.modelCallsEnabled,
       run: async () => {
         const today = beijingDate(Date.now());
@@ -190,6 +198,9 @@ export const stockServerModule = defineServerModule({
       name: "stock.report-post",
       cron: "30 15 * * 1-5",
       missed: "once",
+      retryLimit: 3,
+      retryDelay: 60,
+      expireInSeconds: 900,
       when: () => collecting() && config.modelCallsEnabled,
       run: async () => {
         const today = beijingDate(Date.now());
@@ -201,6 +212,9 @@ export const stockServerModule = defineServerModule({
       name: "stock.daily-edition",
       cron: "30 21 * * 1-5",
       missed: "once",
+      retryLimit: 3,
+      retryDelay: 60,
+      expireInSeconds: 900,
       when: () => collecting() && config.modelCallsEnabled,
       run: async () => {
         const today = beijingDate(Date.now());
@@ -208,6 +222,26 @@ export const stockServerModule = defineServerModule({
         if (await hasDailyEdition(today)) return;
         return generateDailyEdition(today, { generatedBy: "schedule" });
       },
+    },
+    {
+      name: "stock.weekly-edition",
+      cron: "0 9 * * 6",
+      missed: "once",
+      retryLimit: 3,
+      retryDelay: 120,
+      expireInSeconds: 900,
+      when: () => collecting() && config.modelCallsEnabled,
+      run: () => composeDueStockPeriodEdition("weekly"),
+    },
+    {
+      name: "stock.monthly-edition",
+      cron: "30 9 1 * *",
+      missed: "once",
+      retryLimit: 3,
+      retryDelay: 120,
+      expireInSeconds: 900,
+      when: () => collecting() && config.modelCallsEnabled,
+      run: () => composeDueStockPeriodEdition("monthly"),
     },
     {
       name: "stock.quant-morning-sentiment",
@@ -228,7 +262,20 @@ export const stockServerModule = defineServerModule({
       run: async () => {
         const today = beijingDate(Date.now());
         if (!(await isTradingDay(today))) return;
-        return runQuantCli(["execute", "--side", "SELL"], { lockKey: "exec-sell" });
+        const res = await runQuantCli(["execute", "--side", "SELL"], { lockKey: "exec-sell" });
+        await syncTrackedStocksFromPortfolio().catch(() => {});
+        return res;
+      },
+    },
+    {
+      name: "stock.tracking-midday",
+      cron: "35 11 * * 1-5",
+      missed: "skip",
+      when: collecting,
+      run: async () => {
+        const today = beijingDate(Date.now());
+        if (!(await isTradingDay(today))) return;
+        return runLongTermTrackingUpdate({ trackDate: today, attemptTag: `midday:${today}` });
       },
     },
     {
@@ -239,7 +286,9 @@ export const stockServerModule = defineServerModule({
       run: async () => {
         const today = beijingDate(Date.now());
         if (!(await isTradingDay(today))) return;
-        return runQuantCli(["execute", "--side", "BUY"], { lockKey: "exec-buy" });
+        const res = await runQuantCli(["execute", "--side", "BUY"], { lockKey: "exec-buy" });
+        await syncTrackedStocksFromPortfolio().catch(() => {});
+        return res;
       },
     },
     {
@@ -257,10 +306,14 @@ export const stockServerModule = defineServerModule({
       name: "stock.daily-investment-review-post",
       cron: "45 15 * * 1-5",
       missed: "skip",
+      retryLimit: 3,
+      retryDelay: 60,
+      expireInSeconds: 900,
       when: collecting,
       run: async () => {
         const today = beijingDate(Date.now());
         if (!(await isTradingDay(today))) return;
+        await runLongTermTrackingUpdate({ trackDate: today, attemptTag: `post:${today}` }).catch(() => {});
         return generateDailyInvestmentReview({ reviewDate: today });
       },
     },
@@ -279,10 +332,15 @@ export const stockServerModule = defineServerModule({
       name: "stock.trade-plan-evening",
       cron: "40 21 * * 1-5",
       missed: "skip",
+      retryLimit: 3,
+      retryDelay: 60,
+      expireInSeconds: 900,
       when: collecting,
       run: async () => {
         const today = beijingDate(Date.now());
         if (!(await isTradingDay(today))) return;
+        // 晚间《新闻联播》+ 股市日报出刊后，先刷新持有中 & 卖后标的长期跟踪分析，再基于强信号门槛生成次日交易计划
+        await runLongTermTrackingUpdate({ trackDate: today, attemptTag: `evening:${today}` }).catch(() => {});
         const plan = await generateEvidenceFrozenTradePlan({ businessDate: today, generatedBy: "schedule" });
         await generateDailyInvestmentReview({ reviewDate: today }).catch(() => {});
         return plan;

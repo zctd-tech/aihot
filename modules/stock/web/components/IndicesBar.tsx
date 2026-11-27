@@ -25,7 +25,7 @@ export function IndicesBar({ initial = [] }: { initial?: IndexQuoteView[] }) {
   return (
     <div className="mb-4">
       <div className="mb-1.5 flex items-center justify-between">
-        <span className="text-ui-caption-sm font-medium text-ink-4">A 股核心指数</span>
+        <span className="text-ui-caption font-medium text-ink-4">A 股核心指数</span>
         {closed && <Badge tone="neutral">休市</Badge>}
       </div>
       <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
@@ -36,13 +36,13 @@ export function IndicesBar({ initial = [] }: { initial?: IndexQuoteView[] }) {
           return (
             <div
               key={idx.key}
-              className="flex items-baseline justify-between gap-2 rounded-tile border border-line bg-surface px-3 py-2.5 shadow-[var(--shadow-card)]"
+              className="flex items-baseline justify-between gap-2 rounded-tile border border-line bg-surface px-3.5 py-2.5 shadow-[var(--shadow-card)]"
             >
               <div className="min-w-0">
-                <div className="truncate text-ui-caption-sm font-medium text-ink-3">{idx.name}</div>
-                <div className="font-mono text-ui-body font-semibold text-ink">{idx.value}</div>
+                <div className="truncate text-ui-caption-lg font-medium text-ink-3">{idx.name}</div>
+                <div className="font-mono text-ui-body-lg font-semibold text-ink">{idx.value}</div>
               </div>
-              <div className={`shrink-0 font-mono text-ui-caption font-semibold ${up ? "text-hot" : down ? "text-ok" : "text-ink-4"}`}>
+              <div className={`shrink-0 font-mono text-ui-label font-semibold ${up ? "text-hot" : down ? "text-ok" : "text-ink-4"}`}>
                 {sign}{idx.change.toFixed(2)}%
               </div>
             </div>

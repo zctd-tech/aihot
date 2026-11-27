@@ -2,9 +2,11 @@ import { sql } from "@aihot/backend/db";
 import { addDays, beijingAt, beijingDate, beijingTime, isValidDate } from "@aihot/contracts/time";
 import { sanitizeStocks } from "./code-validator.ts";
 import { runStockChatJson } from "./llm.ts";
+import { fetchMacroRadar } from "./macro-fetcher.ts";
 import { fetchMarketSignals } from "./market-signals-fetcher.ts";
 import { buildSlotReportPrompt, SLOT_REPORT_PROMPT_VERSION, SlotReportSchema } from "./prompts.ts";
 import { enrichMarketSignalsWithXwlb } from "./resonance-matcher.ts";
+import { fetchRiskRadar } from "./risk-radar-fetcher.ts";
 import { ensureStandardSectors, STANDARD_SECTORS } from "./sectors-seed.ts";
 import { getSectorRanking } from "./sector-service.ts";
 import type { ReportConstraints, ReportSlot, StockPick } from "./types.ts";
@@ -57,7 +59,7 @@ export async function generateSlotReport(
     await ensureStandardSectors();
     const { startSec, endSec } = slotWindowBounds(reportDate, slot);
 
-    const [abTeles, cTeles, rank7d, rank1d, xwlbRow, sectorRows, marketSignals] = await Promise.all([
+    const [abTeles, cTeles, rank7d, rank1d, xwlbRow, sectorRows, marketSignals, macroRadar, riskRadar] = await Promise.all([
       sql<{ ctime: string; level: string; title: string | null; content: string }[]>`
         SELECT ctime, level, title, content
         FROM stock_telegraphs
@@ -79,6 +81,8 @@ export async function generateSlotReport(
       `,
       sql<{ name: string }[]>`SELECT name FROM stock_sectors WHERE enabled = true`,
       fetchMarketSignals().catch(() => null),
+      fetchMacroRadar({ waitForFresh: false }).catch(() => null),
+      fetchRiskRadar({ waitForFresh: false }).catch(() => null),
     ]);
 
     let telegraphs = [...abTeles, ...cTeles];
@@ -126,6 +130,8 @@ export async function generateSlotReport(
         content: t.content,
       })),
       marketSignals: enrichedSignals,
+      macroRadar,
+      riskRadar,
       constraints: opts.constraints,
     });
 

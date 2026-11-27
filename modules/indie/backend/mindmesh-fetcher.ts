@@ -12,7 +12,7 @@ import {
 } from "./types.ts";
 
 const HEADERS: Record<string, string> = {
-  "User-Agent": "MyHOTBot/1.0 (+https://aihot.yofoon.com)",
+  "User-Agent": "GuanlanBot/1.0 (+https://aihot.yofoon.com)",
   Accept: "application/json, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
 };
 

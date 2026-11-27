@@ -26,7 +26,12 @@ export function TabBar({ changelogVersion }: { changelogVersion: string | null }
   const restored = useSyncExternalStore(subscribe, () => rememberedTab(key), serverTab);
   const items = tabs();
   const requested = screen.tab ?? restored ?? last.current ?? screen.home;
-  const active = requested && !items.some((t) => t.key === requested) ? "featured" : requested;
+  const mapped = requested && !items.some((t) => t.key === requested)
+    ? ((requested === "hot" || requested === "daily") && items.some((t) => t.key === "featured")
+        ? "featured"
+        : (items[0]?.key ?? "featured"))
+    : requested;
+  const active = mapped;
   useIsoLayoutEffect(() => {
     // Do not overwrite a saved entry with the server fallback before hydration reads this browser's tab.
     if (restored === null) return;

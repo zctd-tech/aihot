@@ -5,6 +5,9 @@ import { pointModels, Reply, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { spawn } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { z } from "zod";
 import { sql, closeDb } from "@aihot/backend/db";
 import { chatJson } from "@aihot/backend/providers/llm";
@@ -150,4 +153,186 @@ test("429 account refusals stop at the primary while temporary throttling can us
   primaryAnswer = () => new Reply(429, { error: { code: "1302", message: "请求频率过高" } });
   assert.equal((await chatJson({ ...opts, subject: `${opts.subject}-rate`, user: "rate-limited" })).model, "qwen3.8-flash");
   assert.equal(backup.hits(), calls + 1);
+});
+
+test("Gemini CLI falls back to DeepSeek and throttles the WeChat alert", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "aihot-gemini-failover-"));
+  const cli = path.join(dir, "gemini-api.cjs");
+  const alertScript = path.join(dir, "wechat-alert.cjs");
+  const bodyFile = path.join(dir, "body.json");
+  const alertFile = path.join(dir, "alerts.txt");
+  await writeFile(cli, `#!${process.execPath}
+const fs = require("node:fs");
+fs.writeFileSync(process.env.AIHOT_TEST_CLI_BODY, fs.readFileSync(0, "utf8"));
+const mode = process.env.FAKE_GEMINI_MODE || "ok";
+if (mode === "deepseek") {
+  process.stderr.write(JSON.stringify({ status_code: 429, error: { code: "too_many_requests", message: "temporary test limit" } }));
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify({ id: "int-fake", status: "completed", output_text: JSON.stringify({ value: "gemini-main" }), usage: { total_input_tokens: 11, total_output_tokens: 7, total_cached_tokens: 3 } }));
+`, { mode: 0o755 });
+  await writeFile(alertScript, `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(process.env.AIHOT_TEST_ALERT_OUT, process.argv[2] + "\\n---\\n");
+`, { mode: 0o755 });
+
+  const deepseek = await stub(() => answer("deepseek"));
+  const names = [
+    "GEMINI_API_CLI_PATH", "GEMINI_API_KEY", "FAKE_GEMINI_MODE",
+    "AIHOT_TEST_CLI_BODY", "AIHOT_WECHAT_ALERT_SCRIPT", "AIHOT_TEST_ALERT_OUT", "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY",
+  ];
+  const saved: Record<string, string | undefined> = Object.fromEntries(names.map(name => [name, process.env[name]]));
+  const geminiRequest = (name: string) => ({
+    model: "gemini-4-neon", purpose: "summarize_article", subject: `failover:${T}:gemini-${name}`,
+    promptVersion: "failover-test", system: "Return the requested value.", user: `${T}:gemini-${name}`,
+    schema: z.object({ value: z.string() }),
+  });
+  await sql`DELETE FROM settings WHERE key = 'model.gemini.deepseek-fallback-notice'`;
+  try {
+    process.env.GEMINI_API_CLI_PATH = cli;
+    process.env.GEMINI_API_KEY = "main-key";
+    process.env.AIHOT_TEST_CLI_BODY = bodyFile;
+    process.env.AIHOT_WECHAT_ALERT_SCRIPT = alertScript;
+    process.env.AIHOT_TEST_ALERT_OUT = alertFile;
+    pointModels(deepseek.url, ["deepseek-flash"]);
+
+    process.env.FAKE_GEMINI_MODE = "ok";
+    const first = await chatJson(geminiRequest("primary"));
+    assert.equal(first.model, "gemini-4-neon");
+    assert.equal(first.data.value, "gemini-main");
+    assert.equal(first.usage?.prompt_tokens, 11);
+    assert.equal(first.usage?.completion_tokens, 7);
+    const body = JSON.parse(await readFile(bodyFile, "utf8"));
+    assert.equal(body.model, "gemini-4-neon");
+    assert.equal(body.input, geminiRequest("primary").user);
+    assert.equal(body.system_instruction, "Return the requested value.");
+    assert.equal(body.store, false);
+    assert.equal("stream" in body, false);
+    assert.equal(body.response_format.mime_type, "application/json");
+    assert.equal(body.generation_config.max_output_tokens, 9500);
+
+    process.env.FAKE_GEMINI_MODE = "deepseek";
+    const third = await chatJson(geminiRequest("deepseek"));
+    assert.equal(third.model, "deepseek-flash");
+    assert.equal(third.data.value, "deepseek");
+    await assert.rejects(readFile(alertFile, "utf8"), "first transient degradation does not spam WeChat");
+    const receipts = await sql<{ service: string; status: string }[]>`
+      SELECT service, status FROM receipts WHERE subject = ${geminiRequest("deepseek").subject} ORDER BY id`;
+    assert.deepEqual(receipts.map(r => [r.service, r.status]), [
+      ["gemini-api", "failed"], ["deepseek", "received"],
+    ]);
+    const [budget] = await sql<{ service: string; per_day: number }[]>`
+      SELECT service, per_day FROM budgets WHERE service = 'gemini-api'`;
+    assert.equal(budget?.per_day, 10000);
+
+    assert.equal((await chatJson(geminiRequest("deepseek-2"))).model, "deepseek-flash");
+    await assert.rejects(readFile(alertFile, "utf8"), "second degradation still below threshold 3");
+
+    assert.equal((await chatJson(geminiRequest("deepseek-3"))).model, "deepseek-flash");
+    const alert = await readFile(alertFile, "utf8");
+    assert.match(alert, /近 15 分钟内已累计降级 3 次/);
+    assert.match(alert, /DeepSeek 结果：调用成功/);
+
+    const fourth = await chatJson(geminiRequest("alert-throttled"));
+    assert.equal(fourth.model, "deepseek-flash");
+    assert.equal(await readFile(alertFile, "utf8"), alert, "a later degradation within 30 minutes does not re-notify");
+  } finally {
+    for (const name of names) {
+      const value = saved[name];
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    await sql`DELETE FROM settings WHERE key = 'model.gemini.deepseek-fallback-notice'`;
+    await deepseek.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Kimi 3.1 Pro sends temperature=1 and fails over directly to DeepSeek", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "aihot-kimi-failover-"));
+  const alertScript = path.join(dir, "wechat-alert.cjs");
+  const alertFile = path.join(dir, "alerts.txt");
+  await writeFile(alertScript, `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(process.env.AIHOT_TEST_ALERT_OUT, process.argv[2] + "\\n---\\n");
+`, { mode: 0o755 });
+
+  let kimiMode: "ok" | "fail" | "hang" | "truncated" = "ok";
+  let lastKimiBody: Record<string, unknown> | null = null;
+  const kimiServer = await stub((_hit, req) => {
+    lastKimiBody = JSON.parse(req.body) as Record<string, unknown>;
+    if (kimiMode === "hang") return new Promise(() => {});
+    if (kimiMode === "fail") return new Reply(429, { error: { message: "rate limited" } });
+    if (kimiMode === "truncated") {
+      return { choices: [{ message: { content: "{\"value\": \"cut" }, finish_reason: "length" }] };
+    }
+    return answer("kimi-ok");
+  });
+  const deepseek = await stub(() => answer("deepseek-last"));
+  const names = [
+    "KIMI_BASE_URL", "KIMI_API_KEY", "AIHOT_WECHAT_ALERT_SCRIPT", "AIHOT_TEST_ALERT_OUT", "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY",
+  ];
+  const saved: Record<string, string | undefined> = Object.fromEntries(names.map(name => [name, process.env[name]]));
+  const kimiRequest = (name: string) => ({
+    model: "kimi-3.1-pro", purpose: "summarize_article", subject: `failover:${T}:kimi-${name}`,
+    promptVersion: "failover-test", system: "Return the requested value.", user: `${T}:kimi-${name}`,
+    schema: z.object({ value: z.string() }),
+  });
+
+  await sql`DELETE FROM settings WHERE key = 'model.gemini.deepseek-fallback-notice'`;
+  try {
+    process.env.KIMI_BASE_URL = `${kimiServer.url}/v1`;
+    process.env.KIMI_API_KEY = "sk-kimi-test";
+    process.env.AIHOT_WECHAT_ALERT_SCRIPT = alertScript;
+    process.env.AIHOT_TEST_ALERT_OUT = alertFile;
+    pointModels(deepseek.url, ["deepseek-flash"]);
+
+    const first = await chatJson(kimiRequest("primary"));
+    assert.equal(first.model, "kimi-3.1-pro");
+    assert.equal(first.data.value, "kimi-ok");
+    assert.equal((lastKimiBody as Record<string, unknown> | null)?.model, "k3.1-pro");
+    assert.equal((lastKimiBody as Record<string, unknown> | null)?.temperature, 1);
+    const [kimiBudget] = await sql<{ service: string; per_day: number }[]>`SELECT service, per_day FROM budgets WHERE service = 'kimi'`;
+    assert.equal(kimiBudget?.per_day, 10000);
+
+    kimiMode = "fail";
+    const second = await chatJson(kimiRequest("deepseek-1"));
+    assert.equal(second.model, "deepseek-flash");
+    assert.equal(second.data.value, "deepseek-last");
+    const receipts = await sql<{ service: string; status: string }[]>`
+      SELECT service, status FROM receipts WHERE subject = ${kimiRequest("deepseek-1").subject} ORDER BY id`;
+    assert.deepEqual(receipts.map(r => [r.service, r.status]), [["kimi", "failed"], ["deepseek", "received"]]);
+    await assert.rejects(readFile(alertFile, "utf8"), "first Kimi degradation does not alert");
+
+    assert.equal((await chatJson(kimiRequest("deepseek-2"))).model, "deepseek-flash");
+    assert.equal((await chatJson(kimiRequest("deepseek-3"))).model, "deepseek-flash");
+    const alert = await readFile(alertFile, "utf8");
+    assert.match(alert, /Kimi（k3\.1-pro）近 15 分钟内已累计降级 3 次/);
+    assert.match(alert, /DeepSeek 结果：调用成功/);
+
+    // A Kimi timeout still falls back to DeepSeek, and replaying the request reuses DeepSeek's saved answer.
+    kimiMode = "hang";
+    const timeoutReq = { ...kimiRequest("timeout"), timeoutMs: 300 };
+    const afterTimeout = await chatJson(timeoutReq);
+    assert.equal(afterTimeout.model, "deepseek-flash");
+    assert.equal(afterTimeout.data.value, "deepseek-last");
+    const hitsAfterTimeout = [kimiServer.hits(), deepseek.hits()];
+    const replayed = await chatJson(timeoutReq);
+    assert.equal(replayed.receiptId, afterTimeout.receiptId);
+    assert.equal(replayed.reused, true);
+    assert.deepEqual([kimiServer.hits(), deepseek.hits()], hitsAfterTimeout);
+
+    // Truncated or otherwise unusable Kimi output also falls back to DeepSeek.
+    kimiMode = "truncated";
+    const afterTruncated = await chatJson(kimiRequest("truncated"));
+    assert.equal(afterTruncated.model, "deepseek-flash");
+    assert.equal(afterTruncated.data.value, "deepseek-last");
+  } finally {
+    for (const name of names) {
+      const value = saved[name];
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    await sql`DELETE FROM settings WHERE key = 'model.gemini.deepseek-fallback-notice'`;
+    await Promise.all([kimiServer.close(), deepseek.close()]);
+    await rm(dir, { recursive: true, force: true });
+  }
 });

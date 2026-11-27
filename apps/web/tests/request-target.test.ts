@@ -10,6 +10,10 @@ const upstreamPaths: string[] = [];
 const api = fakeApi((url, _res, req) => {
   upstreamPaths.push(req.url ?? "");
   if (url.pathname === "/api/site/timeline") return { cards: [], nextCursor: null, dayCounts: {}, hot: [], filters: { category: null, channel: null, tag: null } };
+  if (url.pathname === "/api/stock/overview") return {
+    date: "2026-10-04", availableDates: [], availableSlots: [], report: null,
+    topSectors: { "7d": [], "30d": [], "1d": [], endDate: "2026-10-04" },
+  };
 });
 
 before(async () => { web = await startWebServer(api); });
@@ -48,5 +52,5 @@ test("origin-form slashes keep the router's homepage and unknown-route semantics
     }
   }
   assert.equal(web.logs(), "");
-  assert.ok(upstreamPaths.every((path) => path.startsWith("/api/site/")));
+  assert.ok(upstreamPaths.every((path) => path.startsWith("/api/site/") || path.startsWith("/api/stock/")));
 });

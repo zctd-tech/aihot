@@ -1,4 +1,7 @@
 import { sql } from "@aihot/backend/db";
+import { getTrackingDashboardData } from "./position-tracking-service.ts";
+import { listDistilledInsights, type DistilledInsightView } from "./review-insights-service.ts";
+import { STRONG_BUY_SIGNAL_THRESHOLD, STRONG_SELL_SIGNAL_THRESHOLD } from "./trade-plan-service.ts";
 
 /**
  * 公开只读量化研究面板数据（/api/stock/quant）：
@@ -245,7 +248,7 @@ export async function getTradingConsoleData() {
   const executionMode = (process.env.STOCK_EXECUTION_MODE || "paper").toLowerCase();
   const accountKey = "paper:default";
 
-  const [acctRows, positions, plans, riskEvents, orderAttempts, realizedTrades] = await Promise.all([
+  const [acctRows, positions, plans, riskEvents, orderAttempts, realizedTrades, tracking, distilledInsights] = await Promise.all([
     sql<{
       account_key: string;
       execution_mode: string;
@@ -265,14 +268,29 @@ export async function getTradingConsoleData() {
       avg_cost: number;
       last_price: number;
       buy_date: string;
+      buy_time: Date | null;
       plan_id: string | null;
       rank_grace_used: boolean;
     }[]>`
-      SELECT instrument, stock_name, quantity, available_quantity, avg_cost, last_price,
-             to_char(buy_date, 'YYYY-MM-DD') AS buy_date, plan_id, rank_grace_used
-      FROM stock_trading_positions
-      WHERE account_key = ${accountKey} AND quantity > 0
-      ORDER BY buy_date ASC
+      SELECT p.instrument, p.stock_name, p.quantity, p.available_quantity, p.avg_cost, p.last_price,
+             to_char(p.buy_date, 'YYYY-MM-DD') AS buy_date,
+             COALESCE(
+               (
+                 SELECT oa.created_at
+                 FROM stock_order_attempts oa
+                 WHERE oa.execution_mode = 'paper'
+                   AND oa.status = 'FILLED'
+                   AND oa.side = 'BUY'
+                   AND oa.instrument = p.instrument
+                 ORDER BY CASE WHEN oa.business_date = p.buy_date THEN 0 ELSE 1 END, oa.created_at DESC
+                 LIMIT 1
+               ),
+               p.updated_at
+             ) AS buy_time,
+             p.plan_id, p.rank_grace_used
+      FROM stock_trading_positions p
+      WHERE p.account_key = ${accountKey} AND p.quantity > 0
+      ORDER BY p.buy_date ASC
     `,
     sql<{
       plan_id: string;
@@ -353,6 +371,8 @@ export async function getTradingConsoleData() {
       stock_name: string;
       buy_date: string;
       sell_date: string;
+      buy_time: Date | null;
+      sell_time: Date | null;
       quantity: number;
       buy_price: number;
       sell_price: number;
@@ -366,17 +386,27 @@ export async function getTradingConsoleData() {
       net_return: number;
       holding_days: number;
     }[]>`
-      SELECT trade_key, instrument, stock_name,
-             to_char(buy_date, 'YYYY-MM-DD') AS buy_date,
-             to_char(sell_date, 'YYYY-MM-DD') AS sell_date,
-             quantity, buy_price, sell_price, buy_fee, sell_fee,
-             cost_basis, sell_amount, gross_profit, net_profit,
-             gross_return, net_return, holding_days
-      FROM stock_realized_trades
-      WHERE execution_mode = 'paper'
-      ORDER BY sell_date DESC, created_at DESC
+      SELECT rt.trade_key, rt.instrument, rt.stock_name,
+             to_char(rt.buy_date, 'YYYY-MM-DD') AS buy_date,
+             to_char(rt.sell_date, 'YYYY-MM-DD') AS sell_date,
+             bo.created_at AS buy_time,
+             COALESCE(so.created_at, rt.created_at) AS sell_time,
+             rt.quantity, rt.buy_price, rt.sell_price, rt.buy_fee, rt.sell_fee,
+             rt.cost_basis, rt.sell_amount, rt.gross_profit, rt.net_profit,
+             rt.gross_return, rt.net_return, rt.holding_days
+      FROM stock_realized_trades rt
+      LEFT JOIN stock_order_attempts bo ON bo.client_order_id = rt.buy_order_id
+      LEFT JOIN stock_order_attempts so ON so.client_order_id = rt.sell_order_id
+      WHERE rt.execution_mode = 'paper'
+      ORDER BY rt.sell_date DESC, rt.created_at DESC
       LIMIT 30
     `,
+    getTrackingDashboardData().catch(() => ({
+      holding: [],
+      postSell: [],
+      stats: { holdingCount: 0, postSellCount: 0, strongSellAlerts: 0, validatedExits: 0, missedExits: 0 },
+    })),
+    listDistilledInsights({ status: "ACTIVE", limit: 10 }).catch(() => [] as DistilledInsightView[]),
   ]);
 
   const acct = acctRows[0];
@@ -388,6 +418,12 @@ export async function getTradingConsoleData() {
 
   return {
     systemExecutionMode: executionMode,
+    signalThresholds: {
+      buy: STRONG_BUY_SIGNAL_THRESHOLD,
+      sell: STRONG_SELL_SIGNAL_THRESHOLD,
+    },
+    distilledInsights,
+    tracking,
     account: acct
       ? {
           accountKey: acct.account_key,
@@ -431,6 +467,7 @@ export async function getTradingConsoleData() {
       marketValue: Number(((p.last_price || p.avg_cost) * p.quantity).toFixed(2)),
       unrealizedPct: p.avg_cost > 0 ? Number((((p.last_price || p.avg_cost) / p.avg_cost - 1) * 100).toFixed(2)) : 0,
       buyDate: p.buy_date,
+      buyTime: p.buy_time ? p.buy_time.toISOString() : null,
       planId: p.plan_id,
       rankGraceUsed: p.rank_grace_used,
     })),
@@ -484,7 +521,11 @@ export async function getTradingConsoleData() {
       errorMessage: o.error_message,
       createdAt: o.created_at.toISOString(),
     })),
-    realizedTrades,
+    realizedTrades: realizedTrades.map((t) => ({
+      ...t,
+      buy_time: t.buy_time ? t.buy_time.toISOString() : null,
+      sell_time: t.sell_time ? t.sell_time.toISOString() : null,
+    })),
   };
 }
 

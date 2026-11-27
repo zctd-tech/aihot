@@ -53,7 +53,7 @@ export async function stepsOnService(service: string, models?: ReadonlySet<strin
     .filter(([key, c]) => {
       if (c.idle?.()) return false;
       const primary = current[key]!.model;
-      return [primary, fallbackModelFor(key, primary)].some(key => {
+      return [primary, ...(MODELS[primary]?.fallbackChain ?? []), fallbackModelFor(key, primary)].some(key => {
         const model = key && MODELS[key];
         return model && model.service === service && (!models || models.has(model.model));
       });

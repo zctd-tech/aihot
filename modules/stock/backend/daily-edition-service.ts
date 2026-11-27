@@ -3,9 +3,11 @@ import { beijingAt, beijingDate, beijingTime, isValidDate } from "@aihot/contrac
 import { computeDailyQuantBaseline } from "./daily-divergence.ts";
 import { fetchIndices } from "./indices-fetcher.ts";
 import { runStockChatJson } from "./llm.ts";
+import { fetchMacroRadar } from "./macro-fetcher.ts";
 import { fetchMarketSignals } from "./market-signals-fetcher.ts";
 import { buildDailyEditionPrompt, DAILY_EDITION_PROMPT_VERSION, DailyEditionSchema } from "./prompts.ts";
 import { enrichMarketSignalsWithXwlb } from "./resonance-matcher.ts";
+import { fetchRiskRadar } from "./risk-radar-fetcher.ts";
 import { ensureStandardSectors, STANDARD_SECTORS } from "./sectors-seed.ts";
 import { getSectorRanking } from "./sector-service.ts";
 import type {
@@ -52,14 +54,14 @@ function estimateReadingMinutes(content: DailyEditionContent): number {
   return Math.max(2, Math.min(12, Math.ceil(chars / 420)));
 }
 
-/** 生成（或重算）指定日期的完整《股市日报》。 */
+/** 生成（或重算）指定日期的完整《股市复盘 · 日报》。 */
 export async function generateDailyEdition(
   reportDate: string,
   opts: { generatedBy?: "schedule" | "admin"; attemptTag?: string } = {},
 ): Promise<StockDailyEditionDetail> {
   if (!isValidDate(reportDate)) throw new Error(`Invalid reportDate: ${reportDate}`);
   if (generatingDates.has(reportDate)) {
-    throw new DailyEditionConflictError(`${reportDate} 股市日报正在生成中，请勿重复提交`);
+    throw new DailyEditionConflictError(`${reportDate} 股市复盘日报正在生成中，请勿重复提交`);
   }
   generatingDates.add(reportDate);
 
@@ -73,6 +75,8 @@ export async function generateDailyEdition(
     const [
       indices,
       rawSignals,
+      macroRadar,
+      riskRadar,
       slotRows,
       xwlbRows,
       rank1d,
@@ -85,6 +89,8 @@ export async function generateDailyEdition(
     ] = await Promise.all([
       isLiveDate ? fetchIndices().catch(() => []) : Promise.resolve([]),
       isLiveDate ? fetchMarketSignals().catch(() => null) : Promise.resolve(null),
+      isLiveDate ? fetchMacroRadar({ waitForFresh: false }).catch(() => null) : Promise.resolve(null),
+      isLiveDate ? fetchRiskRadar({ waitForFresh: false }).catch(() => null) : Promise.resolve(null),
       sql<{ slot: ReportSlot; market_mood: string; summary: string; stocks_json: StockPick[] }[]>`
         SELECT slot, market_mood, summary, stocks_json
         FROM stock_reports
@@ -218,6 +224,8 @@ export async function generateDailyEdition(
       date: reportDate,
       indices,
       signals: enrichedSignals,
+      macroRadar,
+      riskRadar,
       slotReports: slotRows.map((r) => ({ slot: r.slot, mood: r.market_mood, summary: r.summary })),
       xwlbDay,
       rank1d: rank1d.items,
@@ -403,6 +411,19 @@ export async function generateDailyEdition(
       topConceptFlows: (enrichedSignals?.conceptFlows ?? []).slice(0, 5),
       hotThemes: (enrichedSignals?.hotThemes ?? []).slice(0, 8),
       resonances: (enrichedSignals?.resonances ?? []).slice(0, 6),
+      macro: macroRadar,
+      riskSummary: riskRadar && !riskRadar.degraded
+        ? {
+            monitorCount: riskRadar.monitorPool.length,
+            anomalyCount: riskRadar.anomalyPool.length,
+            crossAlertNames: riskRadar.crossAlerts.slice(0, 5).map((x) => `${x.name}(${x.code})`),
+            lhbTopBuy: riskRadar.dragonTigerTopBuy.slice(0, 5).map((x) => ({
+              code: x.code,
+              name: x.name,
+              netBuyWan: x.netBuyWan,
+            })),
+          }
+        : null,
       quantBaseline: baseline,
       readingMinutes: estimateReadingMinutes(content),
       telegraphCount: telegraphs.length,

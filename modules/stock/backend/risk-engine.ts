@@ -20,6 +20,14 @@ export interface RiskCheckCandidate {
   recentLimitDowns10d?: number;
   downsideQuantile?: number;
   allowedPrefixes?: string[];
+  // Batch 1 a-stock-data 短线异动与排雷字段
+  inMonitorPool?: boolean;
+  hasPriceAnomaly?: boolean;
+  anomalyRule?: string | null;
+  upcomingLockupRatioPct?: number | null;
+  upcomingLockupDays?: number | null;
+  highPledgeRatioPct?: number | null;
+  recentReductionPct?: number | null;
 }
 
 export interface RiskEventInput {
@@ -187,9 +195,112 @@ export function evaluateTradePlanRisk(opts: {
       });
       continue;
     }
+    if (c.action === "BUY" && c.inMonitorPool) {
+      blockedInstruments.push(c.instrument);
+      events.push({
+        businessDate: opts.businessDate,
+        planId: opts.planId,
+        layer: "L2",
+        ruleCode: "MONITOR_POOL_BLACKLIST",
+        severity: c.hasPriceAnomaly ? "CRITICAL" : "HIGH",
+        action: "BLOCK",
+        instrument: c.instrument,
+        message: `${c.stockName}(${c.instrument}) 处于交易所重点监控池${c.hasPriceAnomaly ? "且触发严重异常波动" : ""}，L2 禁止新开仓`,
+      });
+      continue;
+    }
+    if (
+      c.action === "BUY" &&
+      (c.upcomingLockupRatioPct ?? 0) >= 10 &&
+      (c.upcomingLockupDays ?? 99) <= 7
+    ) {
+      blockedInstruments.push(c.instrument);
+      events.push({
+        businessDate: opts.businessDate,
+        planId: opts.planId,
+        layer: "L2",
+        ruleCode: "IMMINENT_LARGE_LOCKUP",
+        severity: "HIGH",
+        action: "BLOCK",
+        instrument: c.instrument,
+        message: `${c.stockName}(${c.instrument}) 未来 ${c.upcomingLockupDays} 天内面临占总股本 ${c.upcomingLockupRatioPct?.toFixed(1)}% 大额限售解禁，L2 拦截买入`,
+      });
+      continue;
+    }
+    if (c.action === "BUY" && (c.highPledgeRatioPct ?? 0) >= 50) {
+      blockedInstruments.push(c.instrument);
+      events.push({
+        businessDate: opts.businessDate,
+        planId: opts.planId,
+        layer: "L2",
+        ruleCode: "HIGH_EQUITY_PLEDGE_VETO",
+        severity: "HIGH",
+        action: "BLOCK",
+        instrument: c.instrument,
+        message: `${c.stockName}(${c.instrument}) 股权质押比例高达 ${c.highPledgeRatioPct?.toFixed(1)}% (≥50%)，触发高质押爆仓风险过滤`,
+      });
+      continue;
+    }
 
     // L3: Single-stock & sector concentration cap
     let w = Math.max(0, c.targetWeightPct);
+    if (c.action === "BUY" && c.hasPriceAnomaly && w > 15) {
+      events.push({
+        businessDate: opts.businessDate,
+        planId: opts.planId,
+        layer: "L2",
+        ruleCode: "PRICE_ANOMALY_CAP",
+        severity: "WARNING",
+        action: "CAP",
+        instrument: c.instrument,
+        message: `${c.stockName}(${c.instrument}) 触发严重异常波动（${c.anomalyRule ?? "交易异动"}），单票仓位压降至 15%`,
+      });
+      w = 15;
+    }
+    if (
+      c.action === "BUY" &&
+      (c.upcomingLockupRatioPct ?? 0) >= 5 &&
+      (c.upcomingLockupDays ?? 99) <= 14 &&
+      w > 15
+    ) {
+      events.push({
+        businessDate: opts.businessDate,
+        planId: opts.planId,
+        layer: "L2",
+        ruleCode: "UPCOMING_LOCKUP_CAP",
+        severity: "WARNING",
+        action: "CAP",
+        instrument: c.instrument,
+        message: `${c.stockName}(${c.instrument}) 14天内有 ${c.upcomingLockupRatioPct?.toFixed(1)}% 限售股解禁，单票仓位压降至 15%`,
+      });
+      w = 15;
+    }
+    if (c.action === "BUY" && (c.recentReductionPct ?? 0) >= 2 && w > 20) {
+      events.push({
+        businessDate: opts.businessDate,
+        planId: opts.planId,
+        layer: "L2",
+        ruleCode: "RECENT_HOLDER_REDUCTION_CAP",
+        severity: "WARNING",
+        action: "CAP",
+        instrument: c.instrument,
+        message: `${c.stockName}(${c.instrument}) 近 14 日重要股东减持 ${c.recentReductionPct?.toFixed(2)}%，单票仓位压降至 20%`,
+      });
+      w = 20;
+    }
+    if (c.action === "BUY" && (c.highPledgeRatioPct ?? 0) >= 40 && w > 20) {
+      events.push({
+        businessDate: opts.businessDate,
+        planId: opts.planId,
+        layer: "L2",
+        ruleCode: "ELEVATED_PLEDGE_CAP",
+        severity: "WARNING",
+        action: "CAP",
+        instrument: c.instrument,
+        message: `${c.stockName}(${c.instrument}) 股权质押比例偏高 (${c.highPledgeRatioPct?.toFixed(1)}%)，单票仓位压降至 20%`,
+      });
+      w = 20;
+    }
     if (w > singleMax) {
       events.push({
         businessDate: opts.businessDate,

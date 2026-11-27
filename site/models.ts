@@ -5,6 +5,14 @@
 import type { ModelPreset } from "@aihot/contracts/site-config";
 export type { ModelPreset } from "@aihot/contracts/site-config";
 
+const PRIMARY_MODEL = "kimi-3.1-pro";
+const DEFAULT_CHAIN_CAPABILITIES = [
+  "prefilter", "score", "understand", "summarize", "wording", "structure", "group", "groupReview",
+  "digest", "report", "translate", "feedback", "stockTelegraph", "stockXwlb", "stockReport", "stockDaily",
+  "stockTradePlan", "stockReview",
+];
+const DEEPSEEK_FALLBACKS = Object.fromEntries(DEFAULT_CHAIN_CAPABILITIES.map(capability => [capability, PRIMARY_MODEL]));
+
 /** 具名的模型示例（每个要配自己的密钥）。用不上可以删掉。 */
 export const PRESETS: Record<string, ModelPreset> = {
   // GLM 5.3 Flash always reasons; the lowest effort keeps short structured tasks fast.
@@ -18,11 +26,20 @@ export const PRESETS: Record<string, ModelPreset> = {
     extra: { thinking: { type: "enabled", clear_thinking: false }, reasoning_effort: "high", top_p: 0.95 }, jsonMode: true, vision: true,
     scoreCall: { temperature: 1, maxTokens: 65_536, timeoutMs: 180_000 },
   },
+  "kimi-3.1-pro": {
+    service: "kimi", model: "k3.1-pro", baseUrlEnv: "KIMI_BASE_URL", apiKeyEnv: "KIMI_API_KEY",
+    extra: { temperature: 1 }, reasoningTokens: 16000, jsonMode: true,
+    fallbackChain: ["deepseek-flash"],
+  },
+  "gemini-4-neon": {
+    service: "gemini-api", model: "gemini-4-neon", baseUrlEnv: "GEMINI_API_CLI_PATH", apiKeyEnv: "GEMINI_API_KEY",
+    reasoningTokens: 8000, jsonMode: true, fallbackChain: ["deepseek-flash"],
+  },
   // DeepSeek Flash reasons by default; structured tasks switch it off. deepseek-flash-think keeps it on,
   // with room in the output for the reasoning.
   "deepseek-flash": {
     service: "deepseek", model: "deepseek-flash", baseUrlEnv: "DEEPSEEK_BASE_URL", apiKeyEnv: "DEEPSEEK_API_KEY",
-    extra: { thinking: { type: "disabled" } }, jsonMode: true,
+    extra: { thinking: { type: "disabled" } }, jsonMode: true, fallbackFor: DEEPSEEK_FALLBACKS,
   },
   "deepseek-flash-think": {
     service: "deepseek", model: "deepseek-flash", baseUrlEnv: "DEEPSEEK_BASE_URL", apiKeyEnv: "DEEPSEEK_API_KEY", reasoningTokens: 4000, jsonMode: true,
@@ -35,9 +52,9 @@ export const PRESETS: Record<string, ModelPreset> = {
     service: "dashscope", model: "qwen3.8-flash", baseUrlEnv: "DASHSCOPE_BASE_URL", apiKeyEnv: "DASHSCOPE_API_KEY",
     extra: { enable_thinking: false }, jsonMode: true,
   },
-  "qwen3.8-max": {
-    service: "dashscope", model: "qwen3.8-max", baseUrlEnv: "DASHSCOPE_BASE_URL", apiKeyEnv: "DASHSCOPE_API_KEY",
-    extra: { enable_thinking: false }, jsonMode: true,
+  "decision-model": {
+    service: "dashscope", model: "decision-model", baseUrlEnv: "DASHSCOPE_BASE_URL", apiKeyEnv: "DASHSCOPE_API_KEY",
+    jsonMode: true,
   },
   "qwen4-max": {
     service: "dashscope", model: "qwen4-max", baseUrlEnv: "DASHSCOPE_BASE_URL", apiKeyEnv: "DASHSCOPE_API_KEY",
@@ -58,6 +75,7 @@ export const PRESETS: Record<string, ModelPreset> = {
  * 例：{ score: "glm-5.3-flash-selection", groupReview: "mimo-v2.6-flash" }
  */
 export const DEFAULTS: Record<string, string> = {
-  // Qwen Jev 只负责「是 / 否」二元投资判断；交易计划撰写、每日复盘与其余全部步骤仍默认交由 DeepSeek（default）
-  stockJevGate: "qwen3.8-max",
+  ...Object.fromEntries(DEFAULT_CHAIN_CAPABILITIES.map(capability => [capability, PRIMARY_MODEL])),
+  // 阿里云百炼决策模型（decision-model，System One noul 是/否判断），不走通用文本大模型。
+  stockJevGate: "decision-model",
 };

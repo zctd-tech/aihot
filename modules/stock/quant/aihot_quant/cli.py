@@ -18,7 +18,7 @@ from aihot_quant.execution import (
     execute_paper_window,
     settle_fifo_realized_trades,
 )
-from aihot_quant.features import build_feature_panel
+from aihot_quant.features import build_feature_panel, strategy_contract_hash
 from aihot_quant.market import ParquetMarketLake, fetch_cninfo_announcements
 from aihot_quant.models import predict_latest_cross_section, train_and_evaluate_model_suite
 from aihot_quant.sentiment import (
@@ -87,6 +87,19 @@ def cmd_sentiment(cfg: QuantConfig, db: QuantDatabase) -> dict[str, Any]:
         raise
 
 
+def needs_retrain_for_contract(cfg: QuantConfig) -> bool:
+    """Return True if the saved ensemble manifest is missing or its contractHash differs from current features."""
+    ens_path = cfg.models_dir / "ENSEMBLE_FUSION" / "ensemble.json"
+    if not ens_path.is_file():
+        return True
+    try:
+        manifest = json.loads(ens_path.read_text(encoding="utf-8"))
+        saved_hash = str(manifest.get("contractHash") or "")
+        return saved_hash != strategy_contract_hash()
+    except Exception:
+        return True
+
+
 def cmd_train_and_rank(cfg: QuantConfig, db: QuantDatabase, force_train: bool = True) -> dict[str, Any]:
     today = _today_shanghai()
     bkey = f"train_rank:{today.isoformat()}"
@@ -104,7 +117,7 @@ def cmd_train_and_rank(cfg: QuantConfig, db: QuantDatabase, force_train: bool = 
 
         version_ids: dict[str, int] = {}
         train_out: dict[str, Any] | None = None
-        if force_train or not (cfg.models_dir / "ENSEMBLE_FUSION" / "ensemble.json").is_file():
+        if force_train or needs_retrain_for_contract(cfg):
             train_out = train_and_evaluate_model_suite(cfg, panel)
             for mid, info in train_out["models"].items():
                 role = "ACTIVE" if mid == "ENSEMBLE_FUSION" or float(info.get("ensembleWeight", 0.0)) > 0 else "SHADOW"

@@ -523,7 +523,19 @@ def predict_latest_cross_section(
     day_df["final_score"] = 0.72 * raw_ens + 0.15 * day_df["up_prob"] + 0.13 * day_df["pct_downside_safe"]
 
     uni_meta = {
-        str(r.instrument): {"name": str(r.name), "sector": str(r.sector), "is_st": bool(r.is_st), "is_stale": bool(r.is_stale)}
+        str(r.instrument): {
+            "name": str(r.name),
+            "sector": str(r.sector),
+            "is_st": bool(r.is_st),
+            "is_stale": bool(r.is_stale),
+            "is_delisted": bool(getattr(r, "is_delisted", False)),
+            "ipo_date": str(getattr(r, "ipo_date", "") or ""),
+            "out_date": str(getattr(r, "out_date", "") or ""),
+            "cyq_profit_ratio": float(getattr(r, "cyq_profit_ratio", 0.5) or 0.5),
+            "cyq_avg_cost": float(getattr(r, "cyq_avg_cost", 0.0) or 0.0),
+            "cyq_concentration_90": float(getattr(r, "cyq_concentration_90", 0.0) or 0.0),
+            "cyq_peak_price": float(getattr(r, "cyq_peak_price", 0.0) or 0.0),
+        }
         for r in universe_df.itertuples(index=False)
     }
 
@@ -531,8 +543,38 @@ def predict_latest_cross_section(
     rows: list[dict[str, Any]] = []
     for idx, r in enumerate(day_df.itertuples(index=False), start=1):
         inst = str(r.instrument)
-        meta = uni_meta.get(inst, {"name": inst, "sector": "", "is_st": False, "is_stale": False})
+        meta = uni_meta.get(
+            inst,
+            {
+                "name": inst,
+                "sector": "",
+                "is_st": False,
+                "is_stale": False,
+                "is_delisted": False,
+                "ipo_date": "",
+                "out_date": "",
+                "cyq_profit_ratio": 0.5,
+                "cyq_avg_cost": 0.0,
+                "cyq_concentration_90": 0.0,
+                "cyq_peak_price": 0.0,
+            },
+        )
         sent_info = (sentiment_snapshot or {}).get(inst, {})
+        def _pick_cyq(col: str, fallback_key: str, default: float) -> float:
+            val = getattr(r, col, None)
+            if val is not None:
+                try:
+                    fv = float(val)
+                    if np.isfinite(fv):
+                        return fv
+                except (TypeError, ValueError):
+                    pass
+            return float(meta.get(fallback_key, default))
+
+        cyq_profit = _pick_cyq("cyq_profit_ratio", "cyq_profit_ratio", 0.5)
+        cyq_cost = _pick_cyq("cyq_avg_cost", "cyq_avg_cost", 0.0)
+        cyq_conc = _pick_cyq("cyq_concentration_90", "cyq_concentration_90", 0.0)
+        cyq_peak = _pick_cyq("cyq_peak_price", "cyq_peak_price", 0.0)
         rows.append(
             {
                 "instrument": inst,
@@ -551,7 +593,17 @@ def predict_latest_cross_section(
                     "recentLimitDowns10d": int(getattr(r, "recent_limit_downs_10d", 0)),
                     "riskOnlyVeto": bool(sent_info.get("risk_only_veto", 0.0) > 0.5),
                     "isSt": bool(meta["is_st"]),
-                    "isStale": bool(meta["is_stale"]),
+                    "isStale": bool(meta["is_stale"] or meta["is_delisted"]),
+                    "isDelisted": bool(meta["is_delisted"]),
+                    "ipoDate": meta["ipo_date"] or None,
+                    "outDate": meta["out_date"] or None,
+                    "peTtm": round(float(getattr(r, "pe_ttm", 0.0) or 0.0), 2),
+                    "pbMrq": round(float(getattr(r, "pb_mrq", 0.0) or 0.0), 2),
+                    "psTtm": round(float(getattr(r, "ps_ttm", 0.0) or 0.0), 2),
+                    "cyqProfitRatio": round(cyq_profit, 4),
+                    "cyqAvgCost": round(cyq_cost, 2),
+                    "cyqConcentration90": round(cyq_conc, 4),
+                    "cyqPeakPrice": round(cyq_peak, 2),
                     "close": round(float(r.close), 2),
                 },
             }

@@ -56,9 +56,13 @@ function parseRollData(raw: unknown): ClsRawItem[] {
 
 /**
  * 拉取最新财联社电报（v1 官方签名接口，单次上限 30 条；旧 nodeapi/updateTelegraphList 已 404 下线）。
- * 15s 增量轮询与断档补拉统一走本接口，入库侧以 id 主键幂等去重。
+ * 15s 增量轮询与断档补拉统一走本接口，入库侧以 id 主键幂等 upsert（支持后置标红等级升级同步）。
  */
-export async function fetchClsList(count = 20, lastTime?: number): Promise<ClsRawItem[]> {
+export async function fetchClsList(
+  count = 20,
+  lastTime?: number,
+  category: "" | "red" = "",
+): Promise<ClsRawItem[]> {
   const rn = String(Math.max(1, Math.min(count, 30)));
   const params: Record<string, string> = {
     app: "CailianpressWeb",
@@ -67,7 +71,7 @@ export async function fetchClsList(count = 20, lastTime?: number): Promise<ClsRa
     refresh_type: "1",
     rn,
     last_time: String(lastTime ?? Math.floor(Date.now() / 1000)),
-    category: "",
+    category,
   };
   params.sign = makeClsSign(params);
   const url = `${V1_URL}?${new URLSearchParams(params).toString()}`;

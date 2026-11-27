@@ -1,16 +1,21 @@
-import { z } from "zod";
 import { config, credential } from "@aihot/backend/config";
-import { runStockChatJson } from "./llm.ts";
+import { sql } from "@aihot/backend/db";
+import { modelFor } from "@aihot/backend/editorial/models";
+import { sha256 } from "@aihot/backend/lib/ids";
+import { MODELS } from "@aihot/backend/providers/llm";
+import {
+  assertAccepted,
+  completeReceipt,
+  paidRequest,
+  ProviderRejectedError,
+} from "@aihot/backend/providers/receipts";
 
 /**
- * 阿里云百炼 Qwen Jev 二元决策门禁（严格只做「是 / 否」判断）：
- * - 职责边界：仅输出每个候选/持仓标的的「是 / 否」二元裁决（是否通过准入、是否触发一票否决）及校准概率；
- *   不写任何分析长文、不生成仓位/价格/复盘心得——其余全部工作交由 DeepSeek 处理。
- * - 双通道执行：
- *   1. 原生百炼 System One Jev（`decision-model-preview`，需配置 `DASHSCOPE_WORKSPACE_ID` / `DASHSCOPE_SYSTEMONE_URL`）：
- *      仅提交 `type: "noul"` 的严格是/否二元问题；
- *   2. 百炼 Qwen 同构兜底通道（`stockJevGate` 能力，默认 `qwen3.8-max` 非思考模式）：
- *      在 `decision-model-preview` 未开通时，输出同构纯布尔 `{ pass, risk_veto, yes_prob }`，绝不输出自由文本。
+ * 阿里云百炼决策模型（decision-model）二元门禁（严格只做「是 / 否」判断）：
+ * - 协议：TypeSafe System One（POST /compatible-mode/v1/systemone）
+ * - 文档：https://docs.bailian.console.aliyun.com/zh/model-studio/decision-model-api
+ * - 职责边界：仅提交 `type: "noul"` 是/否问题，单次前向直接返回 `P(yes)` 概率，不生成任何自由文本；
+ *   绝不降级到 qwen3.8 等通用文本生成模型，仅在未启用或接口不可用时降级到确定性规则兜底。
  */
 
 export interface JevDecisionCandidateInput {
@@ -29,7 +34,7 @@ export interface JevDecisionCandidateInput {
 
 export interface JevBinaryJudgment {
   modelUsed: string;
-  protocol: "systemone_jev_noul" | "qwen_jev_noul_fallback" | "deterministic_fallback";
+  protocol: "systemone_jev_noul" | "deterministic_fallback";
   pass: boolean;
   riskVeto: boolean;
   yesProb: number;
@@ -37,44 +42,88 @@ export interface JevBinaryJudgment {
   verdict: "是" | "否";
 }
 
-const QwenJevBinaryBatchSchema = z.object({
-  judgments: z.array(
-    z.object({
-      instrument: z.string().min(6),
-      pass: z.boolean(),
-      risk_veto: z.boolean().default(false),
-      yes_prob: z.number().min(0).max(1).default(0.5),
-    }),
-  ).default([]),
-});
+function normalizeSystemOneEndpoint(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (trimmed.endsWith("/systemone")) return trimmed;
+  return `${trimmed}/systemone`;
+}
 
-function resolveSystemOneUrl(): string | null {
-  const direct = process.env.DASHSCOPE_SYSTEMONE_URL?.trim();
-  if (direct) return direct;
-  const ws = process.env.DASHSCOPE_WORKSPACE_ID?.trim();
-  if (ws) return `https://${ws}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone`;
+export function resolveSystemOneUrl(): string | null {
+  const direct = credential("models", "DASHSCOPE_SYSTEMONE_URL");
+  if (direct) return normalizeSystemOneEndpoint(direct);
+  const ws = credential("models", "DASHSCOPE_WORKSPACE_ID");
+  if (ws) {
+    const region = process.env.DASHSCOPE_REGION?.trim() || "cn-beijing";
+    return `https://${ws.trim()}.${region}.maas.aliyuncs.com/compatible-mode/v1/systemone`;
+  }
+  const base = credential("models", "DASHSCOPE_BASE_URL");
+  if (base) return normalizeSystemOneEndpoint(base);
   return null;
 }
 
-function parseNoulBool(obj: Record<string, unknown>): { answer: boolean; yesProb: number } {
-  const raw = obj.answer;
-  const answer = raw === true || String(raw).toLowerCase() === "yes" || String(raw) === "是";
-  const probs = (obj.probabilities ?? {}) as Record<string, number>;
-  const yesProb = Number(probs.yes ?? probs.YES ?? probs.true ?? (answer ? 0.75 : 0.25));
-  return {
-    answer,
-    yesProb: Math.max(0, Math.min(1, Number.isFinite(yesProb) ? yesProb : answer ? 0.75 : 0.25)),
-  };
+async function resolveDecisionModelName(): Promise<string> {
+  const explicit = process.env.DASHSCOPE_JEV_MODEL?.trim();
+  if (explicit) return explicit;
+  const chosenKey = await modelFor("stockJevGate");
+  const spec = MODELS[chosenKey];
+  if (spec?.model) return spec.model;
+  return "decision-model";
 }
 
-async function tryNativeSystemOneJevBinary(
-  candidate: JevDecisionCandidateInput,
-): Promise<JevBinaryJudgment | null> {
-  const endpoint = resolveSystemOneUrl();
-  const apiKey = credential("models", "DASHSCOPE_API_KEY");
-  if (!endpoint || !apiKey) return null;
+function clampProb(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
 
-  const state = JSON.stringify({
+/**
+ * 解析百炼 System One `type: "noul"` 响应对象。
+ * 官方返回格式：`{ "type": "noul", "noul": 0.99 }`，其中 `noul` 为 P(yes)（0=否，1=是）。
+ */
+export function parseNoulBool(obj: unknown): { answer: boolean; yesProb: number } | null {
+  if (!obj || typeof obj !== "object") return null;
+  const rec = obj as Record<string, unknown>;
+
+  if (typeof rec.noul === "number" && Number.isFinite(rec.noul)) {
+    const yesProb = clampProb(rec.noul);
+    return { answer: yesProb >= 0.5, yesProb };
+  }
+  if (typeof rec.noul === "string" && rec.noul.trim() !== "") {
+    const parsed = Number(rec.noul);
+    if (Number.isFinite(parsed)) {
+      const yesProb = clampProb(parsed);
+      return { answer: yesProb >= 0.5, yesProb };
+    }
+  }
+
+  // 兼容旧版或自定义代理返回 probabilities / answer 的情况
+  if (rec.probabilities && typeof rec.probabilities === "object") {
+    const probs = rec.probabilities as Record<string, unknown>;
+    const rawProb = probs.yes ?? probs.YES ?? probs.true;
+    if (typeof rawProb === "number" && Number.isFinite(rawProb)) {
+      const yesProb = clampProb(rawProb);
+      return { answer: yesProb >= 0.5, yesProb };
+    }
+  }
+  if (rec.answer !== undefined) {
+    const raw = rec.answer;
+    const answer = raw === true || String(raw).toLowerCase() === "yes" || String(raw) === "是";
+    return { answer, yesProb: answer ? 0.75 : 0.25 };
+  }
+
+  return null;
+}
+
+async function callDashScopeDecisionModel(opts: {
+  businessDate: string;
+  candidate: JevDecisionCandidateInput;
+  reviewRules: string[];
+  modelName: string;
+  endpoint: string;
+  apiKey: string;
+  attemptTag?: string;
+}): Promise<JevBinaryJudgment | null> {
+  const { candidate, reviewRules, modelName, endpoint, apiKey } = opts;
+
+  const state = {
     instrument: candidate.instrument,
     name: candidate.stockName,
     sector: candidate.sectorName,
@@ -86,44 +135,117 @@ async function tryNativeSystemOneJevBinary(
     marketRiskTemp: candidate.riskTemp,
     currentlyHeld: candidate.isHeld,
     riskFlags: candidate.riskFlags,
-  });
+    ...(reviewRules.length > 0 ? { reviewInsights: reviewRules } : {}),
+  };
+
+  const questions = {
+    pass: {
+      type: "noul",
+      instructions: candidate.isHeld
+        ? "在当前量化排名、下行分位、市场风险温度及已沉淀复盘心得约束下，该持仓标的是否继续保留？"
+        : "在当前量化排名、下行分位、市场风险温度及已沉淀复盘心得约束下，该候选标的是否通过买入准入判断？",
+      criteria: candidate.isHeld
+        ? {
+            true: "趋势与排名仍具优势、无高危风险标记且不违背复盘心得约束，应继续持有",
+            false: "排名显著走弱、市场温度偏低、存在高危风险或触犯复盘心得约束，应卖出/退出",
+          }
+        : {
+            true: "量化排名与盈亏比靠前、无高危风险标记、符合当前市场风险温度及复盘心得约束，允许买入",
+            false: "排名/盈亏比不足、市场风险温度过低、存在高危风险或违背复盘心得约束，拒绝买入",
+          },
+    },
+    risk_veto: {
+      type: "noul",
+      instructions: "该标的是否存在应一票否决的高危风险（如 riskFlags 非空、ST/退市/频繁跌停或严重违背复盘风控铁律）？",
+      criteria: {
+        true: "存在高危风险或风控红线，必须一票否决禁止买入/强制撤出",
+        false: "不存在一票否决级别的高危风险",
+      },
+    },
+  };
+
+  const requestBody = {
+    model: modelName,
+    state,
+    questions,
+  };
+  const bodyJson = JSON.stringify(requestBody);
 
   try {
-    const modelName = process.env.DASHSCOPE_JEV_MODEL?.trim() || "decision-model-preview";
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
+    const receipt = await paidRequest(
+      {
+        service: "dashscope",
         model: modelName,
-        state,
-        questions: {
-          pass: {
-            type: "noul",
-            instructions: candidate.isHeld
-              ? "在当前量化排名与风险温度下，该持仓标的是否继续保留（是=保留，否=卖出）"
-              : "在当前量化排名、下行分位与市场温度下，该候选标的是否通过买入准入判断（是=通过，否=不买）",
-          },
-          risk_veto: {
-            type: "noul",
-            instructions: "该标的是否存在应一票否决的高危风险（是=否决，否=无一票否决风险）",
-          },
+        purpose: "stock_jev_binary_gate",
+        subject: `jev_binary:${opts.businessDate}:${candidate.instrument}`,
+        attemptTag: opts.attemptTag,
+        identity: {
+          protocol: "systemone_jev_noul",
+          model: modelName,
+          promptVersion: "stock-jev-systemone-v3",
+          bodyHash: sha256(bodyJson),
         },
-      }),
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as Record<string, unknown>;
-    const answers = (json.answers ?? json.results ?? json) as Record<string, Record<string, unknown>>;
-    const passParsed = parseNoulBool(answers.pass ?? {});
-    const vetoParsed = parseNoulBool(answers.risk_veto ?? {});
+        requestSummary: {
+          endpoint,
+          instrument: candidate.instrument,
+          isHeld: candidate.isHeld,
+          reviewRulesCount: reviewRules.length,
+        },
+      },
+      async () => {
+        const started = performance.now();
+        let res: Response;
+        try {
+          res = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${apiKey}`,
+            },
+            body: bodyJson,
+            signal: AbortSignal.timeout(15_000),
+          });
+        } catch (error) {
+          throw new ProviderRejectedError(`connect failed: ${String(error)}`, null, true);
+        }
+
+        if (!res.ok) {
+          const errBody = await res.text();
+          assertAccepted("dashscope", res.status, errBody);
+        }
+
+        const json = (await res.json()) as Record<string, unknown>;
+        const usage = json.usage && typeof json.usage === "object"
+          ? (json.usage as Record<string, unknown>)
+          : null;
+        return {
+          response: { ...json, _latencyMs: Math.round(performance.now() - started) },
+          requestId: typeof json.request_id === "string" ? json.request_id : res.headers.get("x-request-id"),
+          usage,
+          cost: null,
+        };
+      },
+    );
+
+    await completeReceipt(sql, receipt.receiptId);
+
+    const json = (receipt.response ?? {}) as Record<string, unknown>;
+    const answers = (json.answers ?? json.results ?? json) as Record<string, unknown>;
+    const passParsed = parseNoulBool(answers.pass);
+    const vetoParsed = parseNoulBool(answers.risk_veto);
+    if (!passParsed || !vetoParsed) {
+      console.warn(
+        `[stock/jev] decision-model returned incomplete noul answers for ${candidate.instrument}, falling back to deterministic rules`,
+      );
+      return null;
+    }
+
     const finalPass = passParsed.answer && !vetoParsed.answer;
     const yesProb = Number(passParsed.yesProb.toFixed(3));
+    const echoedModel = typeof json.model === "string" && json.model.trim() ? json.model.trim() : modelName;
 
     return {
-      modelUsed: modelName,
+      modelUsed: echoedModel,
       protocol: "systemone_jev_noul",
       pass: passParsed.answer,
       riskVeto: vetoParsed.answer,
@@ -131,14 +253,18 @@ async function tryNativeSystemOneJevBinary(
       noProb: Number((1 - yesProb).toFixed(3)),
       verdict: finalPass ? "是" : "否",
     };
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[stock/jev] decision-model (${modelName} @ ${endpoint}) failed for ${candidate.instrument}, falling back to deterministic rules:`,
+      err instanceof Error ? err.message : String(err),
+    );
     return null;
   }
 }
 
 /**
- * 批量执行 Qwen Jev 严格「是 / 否」二元判断：
- * 绝不生成分析文本、仓位或复盘，仅输出布尔判断与是/否概率，供后续 DeepSeek 规划层消费。
+ * 批量执行百炼决策模型（decision-model）严格「是 / 否」二元判断：
+ * 绝不生成分析文本、仓位或复盘，仅输出布尔判断与是/否概率，供后续规划层消费。
  */
 export async function evaluateCandidatesWithQwenJev(opts: {
   businessDate: string;
@@ -149,67 +275,35 @@ export async function evaluateCandidatesWithQwenJev(opts: {
   const out: Record<string, JevBinaryJudgment> = {};
   if (opts.candidates.length === 0) return out;
 
-  // 1. 优先尝试原生百炼 System One Jev（纯 noul 是/否原语）
+  const reviewRules = Array.isArray(opts.marketContext.reviewInsights)
+    ? (opts.marketContext.reviewInsights as unknown[]).map((x) => String(x)).filter(Boolean).slice(0, 6)
+    : [];
+
+  // 1. 调用阿里云百炼 System One 决策模型（decision-model，纯 noul 是/否原语）
+  const endpoint = resolveSystemOneUrl();
+  const apiKey = credential("models", "DASHSCOPE_API_KEY");
   const remaining: JevDecisionCandidateInput[] = [];
-  for (const c of opts.candidates) {
-    const nativeRes = await tryNativeSystemOneJevBinary(c);
-    if (nativeRes) out[c.instrument] = nativeRes;
-    else remaining.push(c);
-  }
-  if (remaining.length === 0) return out;
 
-  // 2. 降级调用 Qwen 专属二元门禁能力（stockJevGate），严格仅返回是/否布尔值与概率
-  if (config.modelCallsEnabled) {
-    try {
-      const res = await runStockChatJson({
-        capability: "stockJevGate",
-        purpose: "stock_jev_binary_gate",
-        subject: `jev_binary:${opts.businessDate}`,
-        promptVersion: "stock-jev-binary-v2",
-        system:
-          "你是 Qwen Jev 是/否二元裁决器。你只做严格的布尔「是/否」判断（pass、risk_veto、yes_prob），严禁输出任何分析文字、理由、仓位或价格建议，只返回合法 JSON。",
-        user: `请对下列每只标的仅做「是/否」判断（未持仓判断：是否通过买入准入；已持仓判断：是否继续保留），只输出 JSON：
-{
-  "judgments": [
-    { "instrument": "SH600050", "pass": true, "risk_veto": false, "yes_prob": 0.68 }
-  ]
-}
-判断原则：
-- riskFlags 非空（ST/RISK_ONLY/LIMIT_DOWN_FREQ）必须 risk_veto=true 且 pass=false；
-- 市场风险温度偏低或盈亏比/排名不足时应果断给 pass=false。
-
-【市场上下文】
-${JSON.stringify(opts.marketContext)}
-
-【标的列表】
-${JSON.stringify(remaining)}`,
-        schema: QwenJevBinaryBatchSchema,
-        maxTokens: 1200,
-        temperature: 0.0,
+  if (config.modelCallsEnabled && endpoint && apiKey) {
+    const modelName = await resolveDecisionModelName();
+    for (const c of opts.candidates) {
+      const nativeRes = await callDashScopeDecisionModel({
+        businessDate: opts.businessDate,
+        candidate: c,
+        reviewRules,
+        modelName,
+        endpoint,
+        apiKey,
         attemptTag: opts.attemptTag,
       });
-
-      const modelLabel = `${res.model} (jev-yes/no)`;
-      for (const j of res.data.judgments) {
-        const inst = j.instrument.trim().toUpperCase();
-        const finalPass = j.pass && !j.risk_veto;
-        const yesProb = Number(Math.max(0, Math.min(1, j.yes_prob)).toFixed(3));
-        out[inst] = {
-          modelUsed: modelLabel,
-          protocol: "qwen_jev_noul_fallback",
-          pass: j.pass,
-          riskVeto: j.risk_veto,
-          yesProb,
-          noProb: Number((1 - yesProb).toFixed(3)),
-          verdict: finalPass ? "是" : "否",
-        };
-      }
-    } catch (err) {
-      console.warn("[stock/jev] Qwen Jev yes/no gate fell back to deterministic rules:", err instanceof Error ? err.message : String(err));
+      if (nativeRes) out[c.instrument] = nativeRes;
+      else remaining.push(c);
     }
+  } else {
+    remaining.push(...opts.candidates);
   }
 
-  // 3. 确定性兜底，确保每只候选都有完整的是/否裁决记录
+  // 2. 确定性兜底，确保每只候选都有完整的是/否裁决记录
   for (const c of remaining) {
     if (out[c.instrument]) continue;
     const hasRisk = c.riskFlags.length > 0;

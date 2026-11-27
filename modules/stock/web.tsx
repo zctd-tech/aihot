@@ -7,11 +7,11 @@ export const stockWebModule = defineWebModule({
     sectionKey: "stock",
     section: "A 股情报",
     items: [
-      { to: "/stock", label: "投资洞察", icon: IconTrendUp, end: true },
-      { to: "/stock/daily", label: "股市日报", icon: IconDoc },
+      { to: "/", label: "投资洞察", icon: IconTrendUp, end: true, covers: ["/stock"] },
+      { to: "/stock/daily", label: "每日复盘", icon: IconDoc, covers: ["/stock/weekly", "/stock/monthly"] },
       { to: "/stock/quant", label: "量化回测", icon: IconChart },
       { to: "/stock/trading", label: "开放验证", icon: IconList },
-      { to: "/stock/journal", label: "复盘学习", icon: IconDoc },
+      { to: "/stock/journal", label: "投资心得", icon: IconDoc },
       { to: "/stock/telegraph", label: "实时电报", icon: IconRss },
       { to: "/stock/sectors", label: "投资板块", icon: IconChart },
       { to: "/stock/xwlb", label: "新闻联播", icon: IconMonitor },
@@ -20,10 +20,24 @@ export const stockWebModule = defineWebModule({
   tabs: [
     {
       key: "stock",
-      to: "/stock",
+      to: "/",
       label: "A股",
       icon: IconTrendUp,
-      covers: ["/stock/daily", "/stock/quant", "/stock/trading", "/stock/journal", "/stock/telegraph", "/stock/sectors", "/stock/xwlb"],
+      covers: ["/stock", "/stock/quant", "/stock/trading", "/stock/journal", "/stock/telegraph", "/stock/sectors"],
+    },
+    {
+      key: "stock-review",
+      to: "/stock/daily",
+      label: "复盘",
+      icon: IconDoc,
+      covers: ["/stock/daily", "/stock/weekly", "/stock/monthly"],
+    },
+    {
+      key: "stock-xwlb",
+      to: "/stock/xwlb",
+      label: "新闻联播",
+      icon: IconMonitor,
+      covers: ["/stock/xwlb"],
     },
   ],
 });

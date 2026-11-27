@@ -4,7 +4,10 @@ import { MODULES } from "@aihot/site/modules";
 
 /** A module's route module, from the app directory. */
 const file = (module: string, path: string) => `../../../modules/${module}/${path}`;
-const page = (module: string, p: ModulePage) => route(p.gray ? `preview/${p.path}` : p.admin ? `admin/${p.path}` : p.path, file(module, p.file), p.id ? { id: p.id } : {});
+const page = (module: string, p: ModulePage) =>
+  p.path === ""
+    ? index(file(module, p.file), p.id ? { id: p.id } : {})
+    : route(p.gray ? `preview/${p.path}` : p.admin ? `admin/${p.path}` : p.path, file(module, p.file), p.id ? { id: p.id } : {});
 
 /** The site's modules' pages, after the engine's; admin pages go into the back office's shell. */
 const modulePages: RouteConfigEntry[] = MODULES.flatMap((m) =>
@@ -14,7 +17,7 @@ const modulePages: RouteConfigEntry[] = MODULES.flatMap((m) =>
 const adminPages: RouteConfigEntry[] = MODULES.flatMap((m) => (m.pages ?? []).flatMap((p) => ("layout" in p || !p.admin ? [] : [page(m.name, p)])));
 
 export default [
-  index("routes/home.tsx"),
+  route("featured", "routes/home.tsx"),
   route("all", "routes/all.tsx"),
   route("all/search-busy", "routes/search-busy.tsx", { id: "all-search-busy" }),
   route("search-busy", "routes/search-busy.tsx", { id: "search-busy" }),

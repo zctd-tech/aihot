@@ -146,9 +146,16 @@ def test_end_to_end_lightgbm_xgboost_lstm_and_t1_backtest(tmp_path: Path):
         "L2_seq_RankingLSTM",
         "ENSEMBLE_FUSION",
     }
+    # Inject real CYQ values on panel (simulating derived_daily) while uni_df lacks cyq_* columns
+    panel["cyq_profit_ratio"] = 0.8123
+    panel["cyq_avg_cost"] = 18.45
+    panel["cyq_concentration_90"] = 0.095
+    panel["cyq_peak_price"] = 18.20
     pred = predict_latest_cross_section(cfg, panel, uni_df)
     assert len(pred["rows"]) == 14
     assert pred["rows"][0]["rank"] == 1
+    assert pred["rows"][0]["meta"]["cyqProfitRatio"] == 0.8123
+    assert pred["rows"][0]["meta"]["cyqAvgCost"] == 18.45
 
     test_preds = pd.read_parquet(trained["testPredictionsPath"])
     bt = run_t1_portfolio_backtest(cfg, daily_df, test_preds)
@@ -176,3 +183,73 @@ def test_fixed_time_urgency_and_fee_accounting():
     cfg = QuantConfig.from_env()
     assert calc_trade_fee(10_000.0, "BUY", cfg) >= 5.0
     assert calc_trade_fee(10_000.0, "SELL", cfg) > calc_trade_fee(10_000.0, "BUY", cfg)
+
+
+def test_baostock_historical_valuation_merge_and_causal_cyq_invariants():
+    from aihot_quant.market import attach_cyq_features, enrich_derived_daily
+
+    dates = pd.date_range("2026-08-01", periods=40, freq="B")
+    raw = pd.DataFrame(
+        {
+            "trade_date": dates,
+            "instrument": "SH600519",
+            "open": np.linspace(100.0, 120.0, len(dates)),
+            "high": np.linspace(102.0, 123.0, len(dates)),
+            "low": np.linspace(98.0, 118.0, len(dates)),
+            "close": np.linspace(101.0, 121.0, len(dates)),
+            "volume": np.full(len(dates), 1_000_000.0),
+            "amount": np.linspace(101.0, 121.0, len(dates)) * 1_000_000.0,
+        }
+    )
+    # Time-varying historical valuation (point-in-time, NOT a constant snapshot)
+    val_hist = pd.DataFrame(
+        {
+            "trade_date": dates,
+            "peTTM": np.linspace(18.0, 26.0, len(dates)),
+            "pbMRQ": np.linspace(5.0, 7.5, len(dates)),
+            "psTTM": np.linspace(8.0, 11.0, len(dates)),
+            "turn": np.full(len(dates), 2.5),
+            "tradestatus": np.ones(len(dates), dtype=int),
+            "isST": [False] * 35 + [True] * 5,
+        }
+    )
+    enriched = enrich_derived_daily(raw, quote=None, val_hist=val_hist)
+    # Verify point-in-time valuation is NOT flat constant (no look-ahead bias)
+    assert enriched["signed_log_pe"].nunique() > 10
+    assert enriched["signed_log_ps"].nunique() > 10
+    assert bool(enriched["is_st"].iloc[0]) is False
+    assert bool(enriched["is_st"].iloc[-1]) is True
+
+    # Verify CYQ invariants: profit_ratio in [0, 1], concentration >= 0, rising trend -> high profit_ratio
+    assert (enriched["cyq_profit_ratio"] >= 0.0).all() and (enriched["cyq_profit_ratio"] <= 1.0).all()
+    assert (enriched["cyq_concentration_90"] >= 0.0).all()
+    assert float(enriched["cyq_profit_ratio"].iloc[-1]) > 0.75
+
+    # Verify standalone attach_cyq_features skips suspended days cleanly
+    raw_with_susp = enriched.copy()
+    raw_with_susp.loc[raw_with_susp.index[-1], "tradestatus"] = 0
+    re_cyq = attach_cyq_features(raw_with_susp)
+    assert np.isfinite(re_cyq["cyq_profit_ratio"]).all()
+
+
+def test_needs_retrain_for_contract_detects_hash_mismatch(tmp_path: Path):
+    import json
+    from aihot_quant.cli import needs_retrain_for_contract
+    from aihot_quant.features import strategy_contract_hash
+
+    cfg = QuantConfig.from_env()
+    cfg = QuantConfig(**{**cfg.__dict__, "data_root": tmp_path})
+    ens_dir = cfg.models_dir / "ENSEMBLE_FUSION"
+    ens_dir.mkdir(parents=True, exist_ok=True)
+    ens_path = ens_dir / "ensemble.json"
+
+    # Missing file -> needs retrain
+    assert needs_retrain_for_contract(cfg) is True
+
+    # Outdated contractHash -> needs retrain
+    ens_path.write_text(json.dumps({"contractHash": "old_hash_0000"}), encoding="utf-8")
+    assert needs_retrain_for_contract(cfg) is True
+
+    # Matching contractHash -> no retrain needed
+    ens_path.write_text(json.dumps({"contractHash": strategy_contract_hash()}), encoding="utf-8")
+    assert needs_retrain_for_contract(cfg) is False

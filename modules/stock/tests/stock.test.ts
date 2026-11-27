@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { after, before, test } from "node:test";
+import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { installModules } from "@aihot/backend/modules";
 import { buildApp } from "../../../apps/api/src/app.ts";
@@ -11,11 +13,24 @@ import { aggregateHotThemes, parseSinaBoardFlowJson } from "../backend/market-si
 import { createSectorMatcher, enrichMarketSignalsWithXwlb, matchExternalLabelToSectors } from "../backend/resonance-matcher.ts";
 import { ensureStandardSectors, resetSectorSeedCache, STANDARD_SECTORS } from "../backend/sectors-seed.ts";
 import { getSectorDetail, getSectorRanking } from "../backend/sector-service.ts";
-import { saveTelegraphs, listTelegraphs } from "../backend/telegraph-service.ts";
+import { mergeClsBatch, saveTelegraphs, listTelegraphs } from "../backend/telegraph-service.ts";
 import { parseTencentQuoteText, toTencentPrefixedCode } from "../backend/tencent-quote-fetcher.ts";
 import { computeMacroExposureCap, evaluateTradePlanRisk } from "../backend/risk-engine.ts";
-import { generateDailyInvestmentReview, queryDecisionLogs } from "../backend/investment-journal-service.ts";
+import {
+  buildRiskByCodeIndex,
+  parseHolderTradeRows,
+  parsePriceAnomalyPayload,
+  parseStockMonitorRows,
+  parseUpcomingLockupRows,
+} from "../backend/risk-radar-fetcher.ts";
+import { parseChinaBondHtml, parseMacroCalendarItems, parseSinaA50Text } from "../backend/macro-fetcher.ts";
+import { computeChipDistribution, parseThsEpsHtml } from "../backend/fundamentals-fetcher.ts";
+import { computeWaveFishScore, parseSseFeedHtml, parseSseTimeText } from "../backend/sentiment-wave-fetcher.ts";
+import { generateDailyInvestmentReview, listDistilledInsights, queryDecisionLogs } from "../backend/investment-journal-service.ts";
+import { getTrackingDashboardData, runLongTermTrackingUpdate } from "../backend/position-tracking-service.ts";
+import { dueStockMonthly, dueStockWeekly } from "../backend/period-edition-service.ts";
 import { generateEvidenceFrozenTradePlan, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
+import { evaluateCandidatesWithQwenJev, parseNoulBool, resolveSystemOneUrl } from "../backend/qwen-decision-client.ts";
 import { splitManualXwlbText } from "../backend/xwlb-fetcher.ts";
 import { shouldTriggerXwlbAnalysis } from "../backend/xwlb-service.ts";
 
@@ -264,6 +279,18 @@ test("anonymous visitors can read public stock APIs but are blocked with 401 on 
     const dailyV1Res = await app.inject({ method: "GET", url: "/api/v1/stock/daily/latest" });
     assert.equal(dailyV1Res.statusCode, 200);
 
+    const weeklyPubRes = await app.inject({ method: "GET", url: "/api/stock/weekly" });
+    assert.equal(weeklyPubRes.statusCode, 200);
+
+    const monthlyPubRes = await app.inject({ method: "GET", url: "/api/stock/monthly" });
+    assert.equal(monthlyPubRes.statusCode, 200);
+
+    const weeklyV1Res = await app.inject({ method: "GET", url: "/api/v1/stock/weekly/latest" });
+    assert.equal(weeklyV1Res.statusCode, 200);
+
+    const monthlyV1Res = await app.inject({ method: "GET", url: "/api/v1/stock/monthly/latest" });
+    assert.equal(monthlyV1Res.statusCode, 200);
+
     const sessionRes = await app.inject({ method: "GET", url: "/api/stock/admin/session" });
     assert.equal(sessionRes.statusCode, 200);
     assert.equal(sessionRes.json().isAdmin, false);
@@ -273,6 +300,8 @@ test("anonymous visitors can read public stock APIs but are blocked with 401 on 
       { method: "POST" as const, url: "/api/stock/admin/telegraphs/900001/analyze" },
       { method: "POST" as const, url: "/api/stock/admin/reports/regenerate", payload: { slot: "evening" } },
       { method: "POST" as const, url: "/api/stock/admin/daily/regenerate", payload: { date: "2026-11-25" } },
+      { method: "POST" as const, url: "/api/stock/admin/weekly/regenerate", payload: { key: "2026-W48" } },
+      { method: "POST" as const, url: "/api/stock/admin/monthly/regenerate", payload: { key: "2026-11" } },
       { method: "POST" as const, url: "/api/stock/admin/xwlb", payload: { date: "2026-11-24", content: "测试新闻联播正文内容超过二十个字" } },
       { method: "GET" as const, url: "/api/stock/admin/sectors" },
     ]) {
@@ -438,6 +467,17 @@ test("quant and trading API endpoints enforce public read-only vs admin auth and
     ON CONFLICT (model_version_id, prediction_date, instrument) DO UPDATE SET score = EXCLUDED.score
   `;
 
+  // Seed recent report mention so both top-ranked stocks reach strong-signal threshold deterministically offline
+  await sql`
+    INSERT INTO stock_reports (report_date, slot, summary, market_mood, stocks_json, constraints_json, generated_by)
+    VALUES (
+      '2026-11-25'::date, 'evening', '测试强信号研报', '偏多',
+      '[{"code":"600519","name":"贵州茅台","sector":"白酒"},{"code":"000333","name":"美的集团","sector":"白色家电"}]'::jsonb,
+      '{}'::jsonb, 'schedule'
+    )
+    ON CONFLICT (report_date, slot) DO UPDATE SET stocks_json = EXCLUDED.stocks_json
+  `;
+
   const plan = await generateEvidenceFrozenTradePlan({ businessDate: "2026-11-25", generatedBy: "open-arena" });
   assert.equal(plan.status, "AUTO_APPROVED");
   assert.ok(plan.evidence_hash.length === 16);
@@ -490,11 +530,13 @@ test("quant and trading API endpoints enforce public read-only vs admin auth and
   const dBody = dRes.json() as { items: Array<{ instrument: string }> };
   assert.ok(dBody.items.some((i) => i.instrument === "SH600519"));
 
-  // Open paper verification endpoints work without login in paper mode
+  // Manual plan/review/execute triggers are admin-only to prevent token abuse; unauthenticated requests MUST return 401
   const openReviewRes = await app.inject({ method: "POST", url: "/api/stock/open/review", payload: { date: "2026-11-25" } });
-  assert.equal(openReviewRes.statusCode, 200);
+  assert.equal(openReviewRes.statusCode, 401);
   const openPlanRes = await app.inject({ method: "POST", url: "/api/stock/open/plan", payload: { date: "2026-11-25" } });
-  assert.equal(openPlanRes.statusCode, 200);
+  assert.equal(openPlanRes.statusCode, 401);
+  const openExecRes = await app.inject({ method: "POST", url: "/api/stock/open/execute", payload: { side: "BUY" } });
+  assert.equal(openExecRes.statusCode, 401);
 
   // Unauthenticated admin write endpoints MUST still return 401
   const unauthQuant = await app.inject({ method: "POST", url: "/api/stock/admin/quant/run", payload: { mode: "sentiment" } });
@@ -502,4 +544,541 @@ test("quant and trading API endpoints enforce public read-only vs admin auth and
   const unauthPlan = await app.inject({ method: "POST", url: "/api/stock/admin/plans/generate", payload: {} });
   assert.equal(unauthPlan.statusCode, 401);
   await app.close();
+});
+
+test("stock review due-period schedule logic matches Saturday 09:00 weekly and 1st 09:30 monthly cadences", () => {
+  // Friday 2026-11-27 15:00 Beijing -> last completed week is 2026-W47
+  assert.equal(dueStockWeekly(new Date("2026-11-27T15:00:00+08:00")), "2026-W47");
+  // Saturday 2026-11-28 08:59 Beijing -> still 2026-W47
+  assert.equal(dueStockWeekly(new Date("2026-11-28T08:59:00+08:00")), "2026-W47");
+  // Saturday 2026-11-28 09:00 Beijing -> current week 2026-W48 becomes due
+  assert.equal(dueStockWeekly(new Date("2026-11-28T09:00:00+08:00")), "2026-W48");
+  // Sunday 2026-11-29 12:00 Beijing -> 2026-W48
+  assert.equal(dueStockWeekly(new Date("2026-11-29T12:00:00+08:00")), "2026-W48");
+
+  // 1st of month before 09:30 -> two months ago; at/after 09:30 -> previous month
+  assert.equal(dueStockMonthly(new Date("2026-12-01T09:00:00+08:00")), "2026-10");
+  assert.equal(dueStockMonthly(new Date("2026-12-01T09:30:00+08:00")), "2026-11");
+  assert.equal(dueStockMonthly(new Date("2026-12-05T10:00:00+08:00")), "2026-11");
+});
+
+test("Batch 1-3 parsers (monitor/anomaly/risk firewall/A50/ChinaBond/THS EPS/CYQ) work accurately", () => {
+  // 1. Monitor pool handles SH/SZ/BJ ("B"), active date window, and rejects non-A-share ETFs/B-shares
+  const monitor = parseStockMonitorRows(
+    [
+      { STKCODE: "920575", STKNAME: "*ST康乐", MARKET: "B", VALIDATESTARTDATE: "2026-11-20", VALIDATEENDDATE: "2026-12-04" },
+      { STKCODE: "513100", STKNAME: "纳指ETF", MARKET: "1", VALIDATESTARTDATE: "2026-11-20", VALIDATEENDDATE: "2026-12-04" },
+      { STKCODE: "200512", STKNAME: "闽灿坤B", MARKET: "0", VALIDATESTARTDATE: "2026-11-20", VALIDATEENDDATE: "2026-12-04" },
+      { STKCODE: "600001", STKNAME: "过期监控", MARKET: "1", VALIDATESTARTDATE: "2026-10-01", VALIDATEENDDATE: "2026-10-15" },
+    ],
+    "2026-11-27",
+  );
+  assert.equal(monitor.length, 1);
+  assert.equal(monitor[0]!.market, "BJ");
+
+  // 1b. Upcoming lockups uses TOTAL_RATIO (not FREE_RATIO) & LIFT_MARKET_CAP (万元→亿元), filtering non-A-shares
+  const lockups = parseUpcomingLockupRows([
+    { SECURITY_CODE: "688795", SECURITY_NAME_ABBR: "摩尔线程", FREE_DATE: "2026-12-05", FREE_SHARES_TYPE: "首发原股东", FREE_SHARES: 12000, ABLE_FREE_SHARES: 12000, TOTAL_RATIO: 0.5846, FREE_RATIO: 3.32, LIFT_MARKET_CAP: 53450.26 },
+    { SECURITY_CODE: "513100", SECURITY_NAME_ABBR: "纳指ETF", FREE_DATE: "2026-12-05", TOTAL_RATIO: 0.25, LIFT_MARKET_CAP: 10000 },
+  ]);
+  assert.equal(lockups.length, 1);
+  assert.equal(lockups[0]!.ratioPct, 58.46);
+  assert.equal(lockups[0]!.marketCapYi, 5.35);
+
+  // 1c. Holder trades uses CHANGE_RATE (not AFTER_CHANGE_RATE), filters passive ETFs, and deduplicates
+  const holderTrades = parseHolderTradeRows([
+    { SECURITY_CODE: "688037", SECURITY_NAME_ABBR: "芯源微", HOLDER_NAME: "某实控人", DIRECTION: "减持", CHANGE_NUM_SYMBOL: -150, CHANGE_RATE: 2.6557, AFTER_CHANGE_RATE: 6.559, NOTICE_DATE: "2026-11-25" },
+    { SECURITY_CODE: "688037", SECURITY_NAME_ABBR: "芯源微", HOLDER_NAME: "某实控人", DIRECTION: "减持", CHANGE_NUM_SYMBOL: -100, CHANGE_RATE: 1.1, AFTER_CHANGE_RATE: 7.5, NOTICE_DATE: "2026-11-25" },
+    { SECURITY_CODE: "688019", SECURITY_NAME_ABBR: "安集科技", HOLDER_NAME: "华夏上证科创板半导体材料设备主题交易型开放式指数证券投资基金", DIRECTION: "减持", CHANGE_NUM_SYMBOL: -50, CHANGE_RATE: 0.4, AFTER_CHANGE_RATE: 4.906, NOTICE_DATE: "2026-11-25" },
+    { SECURITY_CODE: "200512", SECURITY_NAME_ABBR: "闽灿坤B", HOLDER_NAME: "某股东", DIRECTION: "减持", CHANGE_NUM_SYMBOL: -50, CHANGE_RATE: 3.0, NOTICE_DATE: "2026-11-25" },
+  ]);
+  assert.equal(holderTrades.reductions.length, 1);
+  assert.equal(holderTrades.reductions[0]!.code, "688037");
+  assert.equal(holderTrades.reductions[0]!.changePctTotal, 2.656);
+
+  // 1d. Macro calendar keeps China-only events with importance >= 3
+  const chinaCal = parseMacroCalendarItems([
+    { id: "1", public_date: 1795740000, country: "中国", title: "11月官方制造业PMI", importance: 3, actual: "50.3", forecast: "50.1", previous: "50.0", unit: "%" },
+    { id: "2", public_date: 1795740100, country: "美国", title: "初请失业金人数", importance: 4, actual: "210", forecast: "215", previous: "212", unit: "万人" },
+    { id: "3", public_date: 1795740200, country: "中国", title: "低重要度事件", importance: 2 },
+  ]);
+  assert.equal(chinaCal.length, 1);
+  assert.equal(chinaCal[0]!.country, "中国");
+  assert.equal(chinaCal[0]!.title, "11月官方制造业PMI");
+
+  // 2. Price anomaly handles STAR stricter rules (s=6, e=4 -> 40) and BJ routing
+  const anomaly = parsePriceAnomalyPayload({
+    result: 0,
+    date: "20261126",
+    data: [
+      { c: "688001", n: "华兴源创", m: 1, s: 6, e: 4, a: 12.5, x: 155.2, d: 10, o: 1 },
+      { c: "920575", n: "*ST康乐", m: 0, s: 8, e: 8, a: 29.9, x: 95.1, d: 10, o: 1 },
+    ],
+  });
+  assert.equal(anomaly.date, "2026-11-26");
+  assert.equal(anomaly.items[0]!.ruleCode, 40);
+  assert.equal(anomaly.items[1]!.market, "BJ");
+  assert.throws(() => parsePriceAnomalyPayload({ result: 1001, msg: "unknow team" }));
+
+  // 3. Risk badge aggregation & L2 Risk Firewall rules (monitor block, lockup block, pledge block, anomaly cap)
+  const riskIdx = buildRiskByCodeIndex({
+    today: "2026-11-27",
+    monitorPool: monitor,
+    anomalyPool: anomaly.items,
+    dragonTiger: [{ code: "600519", name: "贵州茅台", date: "2026-11-26", reason: "大额净买", close: 1500, changePct: 3.2, netBuyWan: 25000, buyWan: 35000, sellWan: 10000, turnoverPct: 1.5 }],
+    upcomingLockups: [{ code: "600111", name: "大额解禁股", freeDate: "2026-12-01", shareType: "首发原股东", sharesWan: 5000, ableSharesWan: 5000, ratioPct: 18.5, marketCapYi: 45 }],
+    recentReductions: [{ code: "600222", name: "减持股", holder: "某股东", direction: "减持", changeSharesWan: -800, changePctTotal: 2.5, noticeDate: "2026-11-25" }],
+    highPledges: [{ code: "600333", name: "高质押股", date: "2026-11-20", industry: "综合", pledgeRatioPct: 58.2, pledgedMktcapYi: 12 }],
+  });
+  assert.equal(riskIdx["920575"]!.level, "CRITICAL");
+  assert.equal(riskIdx["600111"]!.level, "HIGH");
+  assert.equal(riskIdx["600333"]!.level, "HIGH");
+  assert.equal(riskIdx["600519"]!.lhbNetBuyWan, 25000);
+
+  const audit = evaluateTradePlanRisk({
+    businessDate: "2026-11-27",
+    macro: { riskAppetiteScore: 65, breakRate: 15, dtCount: 3, killSwitchActive: false },
+    candidates: [
+      { instrument: "SH600010", stockName: "监控股", sectorName: "钢铁", action: "BUY", targetWeightPct: 25, inMonitorPool: true },
+      { instrument: "SH600111", stockName: "大额解禁股", sectorName: "小金属", action: "BUY", targetWeightPct: 25, upcomingLockupRatioPct: 18.5, upcomingLockupDays: 4 },
+      { instrument: "SH600333", stockName: "高质押股", sectorName: "综合", action: "BUY", targetWeightPct: 25, highPledgeRatioPct: 58.2 },
+      { instrument: "SH600222", stockName: "异动减持股", sectorName: "医药", action: "BUY", targetWeightPct: 30, hasPriceAnomaly: true, recentReductionPct: 2.5 },
+    ],
+  });
+  assert.ok(audit.blockedInstruments.includes("SH600010"));
+  assert.ok(audit.blockedInstruments.includes("SH600111"));
+  assert.ok(audit.blockedInstruments.includes("SH600333"));
+  assert.equal(audit.cappedWeights["SH600222"], 15);
+
+  // 4. Macro parsers: Sina A50 & ChinaBond HTML
+  const a50 = parseSinaA50Text('var hq_str_hf_CHA50CFD="12600.00,,12598,12601,12650,12480,08:30:00,12500.00,12510,0,0,0,2026-11-27,富时中国A50指数";');
+  assert.equal(a50?.last, 12600);
+  assert.equal(a50?.changePct, 0.8);
+
+  const bond = parseChinaBondHtml(`
+    <table></table><table></table>
+    <table>
+      <tr><th>曲线名称</th><th>日期</th><th>3月</th><th>6月</th><th>1年</th><th>3年</th><th>5年</th><th>7年</th><th>10年</th><th>30年</th></tr>
+      <tr><td>中债国债收益率曲线</td><td>2026-11-25</td><td>1.3</td><td>1.35</td><td>1.40</td><td>1.55</td><td>1.70</td><td>1.85</td><td>2.05</td><td>2.25</td></tr>
+      <tr><td>中债国债收益率曲线</td><td>2026-11-26</td><td>1.3</td><td>1.35</td><td>1.42</td><td>1.56</td><td>1.72</td><td>1.87</td><td>2.08</td><td>2.28</td></tr>
+    </table>
+  `);
+  assert.equal(bond?.date, "2026-11-26");
+  assert.equal(bond?.y10, 2.08);
+  assert.equal(bond?.y10ChangeBp, 3);
+
+  // 5. Fundamentals parsers: THS EPS & TS CYQ invariants
+  const eps = parseThsEpsHtml(`
+    <table>
+      <tr><th>年度</th><th>预测机构数</th><th>最小值</th><th>均值</th><th>最大值</th></tr>
+      <tr><td>2026</td><td>44</td><td>64.62</td><td>66.85</td><td>70.79</td></tr>
+      <tr><td>2027</td><td>44</td><td>67.23</td><td>70.82</td><td>77.06</td></tr>
+    </table>
+  `);
+  assert.equal(eps.length, 2);
+  assert.equal(eps[0]!.meanEps, 66.85);
+  assert.equal(eps[1]!.orgCount, 44);
+
+  const cyq = computeChipDistribution(
+    Array.from({ length: 30 }, (_, i) => ({
+      date: `2026-10-${String(i + 1).padStart(2, "0")}`,
+      high: 10.5 + i * 0.1,
+      low: 9.8 + i * 0.1,
+      close: 10.2 + i * 0.1,
+      turnoverPct: 2.5,
+    })),
+  );
+  assert.ok(cyq !== null);
+  assert.ok(cyq!.profitRatioPct >= 0 && cyq!.profitRatioPct <= 100);
+  assert.ok(cyq!.cost90Low <= cyq!.cost90High);
+  assert.ok(cyq!.concentration90Pct >= 0);
+});
+
+test("Sentiment Wave ('风浪越大，鱼越贵') scoring and SSE e-interaction parser work accurately", () => {
+  const bigFish = computeWaveFishScore({
+    thsRank: 2,
+    thsRankChg: 25,
+    thsTag: "5天4板",
+    emRank: 3,
+    emRankChg: 18,
+    turnoverPct: 16.5,
+    amplitudePct: 11.2,
+    changePct: 9.98,
+    lhbNetBuyWan: 18000,
+    telegraphHits24h: 2,
+    hasInteractionReply: true,
+    quantRank: 5,
+  });
+  assert.ok(bigFish.waveScore >= 85, `expected >= 85, got ${bigFish.waveScore}`);
+  assert.equal(bigFish.fishTier, "深海大鱼");
+
+  const smallFish = computeWaveFishScore({
+    thsRank: 45,
+    thsRankChg: 0,
+    thsTag: null,
+    emRank: null,
+    emRankChg: null,
+    turnoverPct: 1.2,
+    amplitudePct: 1.8,
+    changePct: 0.5,
+    lhbNetBuyWan: null,
+    telegraphHits24h: 0,
+    hasInteractionReply: false,
+    quantRank: null,
+  });
+  assert.ok(smallFish.waveScore < 40);
+  assert.equal(smallFish.fishTier, "暗流潜鱼");
+
+  // Call-auction 09:15-09:30 zero-quote normalization keeps dual-list leaders in 深海大鱼
+  const callAuctionLeader = computeWaveFishScore({
+    thsRank: 3,
+    thsRankChg: 15,
+    thsTag: "人气龙头",
+    emRank: 1,
+    emRankChg: 8,
+    turnoverPct: 0,
+    amplitudePct: 0,
+    changePct: 0,
+    lhbNetBuyWan: 9000,
+    telegraphHits24h: 1,
+    hasInteractionReply: false,
+    quantRank: null,
+  });
+  assert.ok(callAuctionLeader.waveScore >= 76, `expected >= 76 during call auction, got ${callAuctionLeader.waveScore}`);
+  assert.equal(callAuctionLeader.fishTier, "深海大鱼");
+
+  // SSE relative & absolute time parsing (fixed Beijing now = 2026-11-27 09:00 UTC+8)
+  const fixedNow = Date.parse("2026-11-27T09:00:00+08:00");
+  assert.equal(parseSseTimeText("2026年11月25日 17:47", fixedNow), "2026-11-25 17:47");
+  assert.equal(parseSseTimeText("昨天 18:22", fixedNow), "2026-11-26 18:22");
+  assert.equal(parseSseTimeText("30分钟前", fixedNow), "2026-11-27 08:30");
+
+  const parsedFeed = parseSseFeedHtml(`
+    <div class="m_feed_item" id="item-998877">
+      <div class="m_feed_detail m_qa_detail">
+        <div class="m_feed_txt"><a href="#">:中科曙光(603019)</a>算力订单进展如何？</div>
+        <div class="m_feed_from"><span>昨天 14:10</span></div>
+      </div>
+      <div class="m_feed_detail m_qa">
+        <div class="m_feed_txt">您好，目前液冷与算力集群业务稳步推进。</div>
+        <div class="m_feed_from"><span>昨天 18:22</span></div>
+      </div>
+    </div>
+  `, fixedNow);
+  assert.equal(parsedFeed.length, 1);
+  assert.equal(parsedFeed[0]!.code, "603019");
+  assert.equal(parsedFeed[0]!.name, "中科曙光");
+  assert.equal(parsedFeed[0]!.time, "2026-11-26 18:22");
+});
+
+test("long-term tracking update writes detailed multi-section retrospective and quantHistory context", async () => {
+  const [mv] = await sql<{ id: string }[]>`
+    INSERT INTO stock_model_versions (model_id, artifact_hash, algorithm, feature_set, role_mode, ensemble_weight, contract_hash)
+    VALUES ('ENSEMBLE_FUSION', 'test_hash_tracking_v2', 'ContinuousRankEnsemble', 'LGB+XGB+LSTM', 'ACTIVE', 1.0, 'c_v2')
+    ON CONFLICT (artifact_hash) DO UPDATE SET updated_at = now()
+    RETURNING id
+  `;
+  const mvid = Number(mv!.id);
+  await sql`
+    INSERT INTO stock_prediction_ranks (
+      model_version_id, model_id, prediction_date, execution_date, instrument,
+      stock_name, rank, score, expected_return, up_prob, downside_quantile, sentiment_score, sector_name, meta_json
+    )
+    VALUES
+      (${mvid}, 'ENSEMBLE_FUSION', '2026-11-25', '2026-11-26', 'SH600050', '中国联通', 2, 0.88, 0.011, 0.56, -0.022, 0.12, '通信服务', '{}'::jsonb),
+      (${mvid}, 'ENSEMBLE_FUSION', '2026-11-26', '2026-11-27', 'SH600050', '中国联通', 1, 0.90, 0.013, 0.58, -0.021, 0.18, '通信服务', '{}'::jsonb)
+    ON CONFLICT (model_version_id, prediction_date, instrument) DO UPDATE SET rank = EXCLUDED.rank, score = EXCLUDED.score
+  `;
+
+  await sql`
+    INSERT INTO stock_trading_accounts (account_key, execution_mode, initial_cash, available_cash)
+    VALUES ('paper:default', 'paper', 100000, 80000)
+    ON CONFLICT (account_key) DO NOTHING
+  `;
+  await sql`
+    INSERT INTO stock_trading_positions (account_key, instrument, stock_name, quantity, available_quantity, avg_cost, last_price, buy_date)
+    VALUES ('paper:default', 'SH600050', '中国联通', 2000, 2000, 4.47, 4.56, '2026-11-26'::date)
+    ON CONFLICT (account_key, instrument) DO UPDATE SET quantity = EXCLUDED.quantity, avg_cost = EXCLUDED.avg_cost, last_price = EXCLUDED.last_price
+  `;
+
+  await runLongTermTrackingUpdate({ trackDate: "2026-11-27", attemptTag: "test:tracking" });
+  const dash = await getTrackingDashboardData();
+  const unicom = dash.holding.find((w) => w.instrument === "SH600050");
+  assert.ok(unicom, "expected SH600050 in holding tracking dashboard");
+  assert.ok(unicom.notes.length >= 1, "expected at least 1 tracking note");
+
+  const latest = unicom.notes[0]!;
+  assert.match(latest.analysisMd, /### 一、原买入逻辑逐条验真/);
+  assert.match(latest.analysisMd, /### 二、板块资金与热点共振/);
+  assert.match(latest.analysisMd, /### 三、政策催化、电报与风控排雷/);
+  assert.match(latest.analysisMd, /### 四、大盘风向与攻防预案/);
+  const qh = (latest.insightContext as { quantHistory?: Array<{ rank: number }> }).quantHistory;
+  assert.ok(Array.isArray(qh) && qh.length >= 2, "expected quantHistory persisted inside insightContext");
+  assert.equal(qh[0]!.rank, 1);
+});
+
+test("daily investment review distills & reinforces insights across days and feeds them into open verification", async () => {
+  await sql`DELETE FROM stock_review_insights`;
+  await sql`DELETE FROM stock_investment_reviews WHERE review_date IN ('2026-11-26', '2026-11-27')`;
+
+  // Lazy backfill automatically distills existing historical reviews (2026-11-25) when library is empty
+  const backfilled = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
+  assert.ok(backfilled.length >= 2, `expected >= 2 backfilled insights from 2026-11-25, got ${backfilled.length}`);
+  assert.ok(backfilled.every((i) => i.reinforceCount === 1));
+  assert.ok(backfilled.every((i) => i.sourceDates.includes("2026-11-25")));
+
+  // Day 1 review (2026-11-26) reinforces existing insights across days
+  await generateDailyInvestmentReview({ reviewDate: "2026-11-26" });
+  const day1 = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
+  const l1AfterDay1 = day1.find((i) => i.title.includes("L1 仓位阀门"));
+  assert.ok(l1AfterDay1, "expected persisted L1 insight");
+  assert.equal(l1AfterDay1.reinforceCount, 2);
+
+  // Same-day regeneration must be idempotent on reinforceCount
+  await generateDailyInvestmentReview({ reviewDate: "2026-11-26" });
+  const day1Repeat = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
+  const l1Repeat = day1Repeat.find((i) => i.insightKey === l1AfterDay1.insightKey);
+  assert.equal(l1Repeat?.reinforceCount, 2);
+
+  // Day 2 review (2026-11-27) reinforces matching insights again and increments reinforceCount + confidence
+  await generateDailyInvestmentReview({ reviewDate: "2026-11-27" });
+  const day2 = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
+  const reinforced = day2.find((i) => i.insightKey === l1AfterDay1.insightKey);
+  assert.ok(reinforced, "expected reinforced L1 insight");
+  assert.equal(reinforced.reinforceCount, 3);
+  assert.deepEqual(reinforced.sourceDates, ["2026-11-25", "2026-11-26", "2026-11-27"]);
+  assert.ok(reinforced.confidence > l1AfterDay1.confidence, "expected confidence to grow with new review date");
+
+  // Open verification trade plan must consume persisted review insights and update appliedCount
+  const plan = await generateEvidenceFrozenTradePlan({ businessDate: "2026-11-27", generatedBy: "open-arena" });
+  const audit = plan.risk_audit_json as {
+    appliedReviewInsights?: Array<{ insightKey: string; title: string }>;
+    reviewInsightNote?: string;
+  };
+  assert.ok(Array.isArray(audit.appliedReviewInsights) && audit.appliedReviewInsights.length >= 1, "expected open verification plan to apply distilled review insights");
+  assert.ok((audit.reviewInsightNote ?? "").length > 0, "expected reviewInsightNote on open verification plan");
+
+  const afterPlan = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
+  const applied = afterPlan.filter((i) => i.appliedCount >= 1 && i.lastAppliedDate === "2026-11-27");
+  assert.ok(applied.length >= 1, "expected appliedCount and lastAppliedDate recorded after open verification");
+
+  // Long-term tracking also captures distilledInsights in insightContext
+  await runLongTermTrackingUpdate({ trackDate: "2026-11-27", attemptTag: "test:tracking-insights" });
+  const dash = await getTrackingDashboardData();
+  const held = dash.holding.find((w) => w.instrument === "SH600050");
+  const trackInsights = (held?.notes[0]?.insightContext as { distilledInsights?: unknown[] } | undefined)?.distilledInsights;
+  assert.ok(Array.isArray(trackInsights) && trackInsights.length >= 1, "expected distilledInsights inside tracking insightContext");
+
+  // Public journal, insights & trading APIs expose distilledInsights
+  const app = await buildApp();
+  try {
+    const [jRes, iRes, tRes, v1Res] = await Promise.all([
+      app.inject({ method: "GET", url: "/api/stock/journal?date=2026-11-27" }),
+      app.inject({ method: "GET", url: "/api/stock/insights" }),
+      app.inject({ method: "GET", url: "/api/stock/trading" }),
+      app.inject({ method: "GET", url: "/api/v1/stock/journal/latest" }),
+    ]);
+    assert.equal(jRes.statusCode, 200);
+    assert.ok(Array.isArray(jRes.json().distilledInsights) && jRes.json().distilledInsights.length >= 2);
+    assert.equal(iRes.statusCode, 200);
+    assert.ok(Array.isArray(iRes.json().items) && iRes.json().items.length >= 2);
+    assert.equal(tRes.statusCode, 200);
+    assert.ok(Array.isArray(tRes.json().distilledInsights) && tRes.json().distilledInsights.length >= 2);
+    assert.equal(v1Res.statusCode, 200);
+    assert.ok(Array.isArray(v1Res.json().data?.distilledInsights) && v1Res.json().data.distilledInsights.length >= 2);
+  } finally {
+    await app.close();
+  }
+});
+
+test("JEV gate calls Bailian System One decision-model noul endpoint and parses P(yes)", async () => {
+  assert.deepEqual(parseNoulBool({ type: "noul", noul: 0.87 }), { answer: true, yesProb: 0.87 });
+  assert.deepEqual(parseNoulBool({ type: "noul", noul: 0.12 }), { answer: false, yesProb: 0.12 });
+  assert.equal(parseNoulBool({}), null);
+
+  const requests: Array<{ path: string; auth: string | undefined; body: Record<string, unknown> }> = [];
+  const stub = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+      requests.push({ path: req.url ?? "", auth: req.headers.authorization, body: parsed });
+      const state = parsed.state as { instrument?: string };
+      const isRisky = state.instrument === "SZ000001";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          model: "decision-model",
+          request_id: "req-decision-test-001",
+          answers: {
+            pass: { type: "noul", noul: isRisky ? 0.22 : 0.86 },
+            risk_veto: { type: "noul", noul: isRisky ? 0.91 : 0.08 },
+          },
+          usage: { input_tokens: 120 },
+          latency_ms: 42.5,
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", () => resolve()));
+  const addr = stub.address();
+  assert.ok(addr && typeof addr === "object");
+  const prevUrl = process.env.DASHSCOPE_SYSTEMONE_URL;
+  const prevKey = process.env.DASHSCOPE_API_KEY;
+  const prevModel = process.env.STOCK_JEV_GATE_MODEL;
+  const prevJevModel = process.env.DASHSCOPE_JEV_MODEL;
+  const prevEnabled = config.modelCallsEnabled;
+
+  try {
+    process.env.DASHSCOPE_SYSTEMONE_URL = `http://127.0.0.1:${addr.port}/compatible-mode/v1/systemone`;
+    process.env.DASHSCOPE_API_KEY = "test-dashscope-key";
+    delete process.env.STOCK_JEV_GATE_MODEL;
+    delete process.env.DASHSCOPE_JEV_MODEL;
+    (config as { modelCallsEnabled: boolean }).modelCallsEnabled = true;
+
+    assert.equal(resolveSystemOneUrl(), `http://127.0.0.1:${addr.port}/compatible-mode/v1/systemone`);
+
+    const result = await evaluateCandidatesWithQwenJev({
+      businessDate: "2026-11-27",
+      marketContext: { regime: "NEUTRAL", reviewInsights: ["不追高连板股"] },
+      attemptTag: `test:decision-model:${Date.now()}`,
+      candidates: [
+        {
+          instrument: "SH600519",
+          stockName: "贵州茅台",
+          sectorName: "白酒",
+          quantRank: 1,
+          quantScore: 0.92,
+          expectedReturn: 0.018,
+          downsideQ10: -0.02,
+          sentimentScore: 0.4,
+          riskTemp: 62,
+          isHeld: false,
+          riskFlags: [],
+        },
+        {
+          instrument: "SZ000001",
+          stockName: "平安银行",
+          sectorName: "银行",
+          quantRank: 8,
+          quantScore: 0.45,
+          expectedReturn: -0.005,
+          downsideQ10: -0.06,
+          sentimentScore: -0.2,
+          riskTemp: 62,
+          isHeld: true,
+          riskFlags: ["LIMIT_DOWN_FREQ"],
+        },
+      ],
+    });
+
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0]!.path, "/compatible-mode/v1/systemone");
+    assert.equal(requests[0]!.auth, "Bearer test-dashscope-key");
+    assert.equal(requests[0]!.body.model, "decision-model");
+    const questions = requests[0]!.body.questions as Record<string, { type: string }>;
+    assert.equal(questions.pass?.type, "noul");
+    assert.equal(questions.risk_veto?.type, "noul");
+
+    assert.deepEqual(result.SH600519, {
+      modelUsed: "decision-model",
+      protocol: "systemone_jev_noul",
+      pass: true,
+      riskVeto: false,
+      yesProb: 0.86,
+      noProb: 0.14,
+      verdict: "是",
+    });
+    assert.deepEqual(result.SZ000001, {
+      modelUsed: "decision-model",
+      protocol: "systemone_jev_noul",
+      pass: false,
+      riskVeto: true,
+      yesProb: 0.22,
+      noProb: 0.78,
+      verdict: "否",
+    });
+  } finally {
+    (config as { modelCallsEnabled: boolean }).modelCallsEnabled = prevEnabled;
+    if (prevUrl === undefined) delete process.env.DASHSCOPE_SYSTEMONE_URL;
+    else process.env.DASHSCOPE_SYSTEMONE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.DASHSCOPE_API_KEY;
+    else process.env.DASHSCOPE_API_KEY = prevKey;
+    if (prevModel === undefined) delete process.env.STOCK_JEV_GATE_MODEL;
+    else process.env.STOCK_JEV_GATE_MODEL = prevModel;
+    if (prevJevModel === undefined) delete process.env.DASHSCOPE_JEV_MODEL;
+    else process.env.DASHSCOPE_JEV_MODEL = prevJevModel;
+    await new Promise<void>((resolve) => stub.close(() => resolve()));
+  }
+});
+
+test("CLS telegraph upsert syncs post-publish level upgrades (C -> B -> A) and preserves finished AI analysis", async () => {
+  const merged = mergeClsBatch([
+    [{ id: 900101, ctime: 1795500000, level: "C", title: null, content: "短正文" }],
+    [{ id: 900101, ctime: 1795500000, level: "A", title: "重磅标题", content: "【重磅标题】完整升级正文" }],
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0]!.level, "A");
+  assert.equal(merged[0]!.title, "重磅标题");
+  assert.equal(merged[0]!.content, "【重磅标题】完整升级正文");
+
+  await sql`DELETE FROM stock_telegraphs WHERE id = 900102`;
+  const prevModelCalls = config.modelCallsEnabled;
+  (config as { modelCallsEnabled: boolean }).modelCallsEnabled = false;
+  try {
+    // 1. 首次入库 C 级
+    const r1 = await saveTelegraphs(
+      [{ id: 900102, ctime: 1795500100, level: "C", title: null, content: "初始 C 级正文" }],
+      { autoQueueAB: true },
+    );
+    assert.equal(r1.inserted, 1);
+    assert.equal(r1.updated, 0);
+
+    // 2. 相同内容重复拉取 -> 零写入
+    const r2 = await saveTelegraphs(
+      [{ id: 900102, ctime: 1795500100, level: "C", title: null, content: "初始 C 级正文" }],
+      { autoQueueAB: true },
+    );
+    assert.equal(r2.inserted, 0);
+    assert.equal(r2.updated, 0);
+
+    // 3. 财联社编辑后置升级为 B 级并补充标题 -> level 升级为 B 且 ai_status 自动置为 pending
+    const r3 = await saveTelegraphs(
+      [{ id: 900102, ctime: 1795500100, level: "B", title: "升级为 B 级", content: "【升级为 B 级】初始 C 级正文" }],
+      { autoQueueAB: true },
+    );
+    assert.equal(r3.inserted, 0);
+    assert.equal(r3.updated, 1);
+    const [afterB] = await sql<{ level: string; title: string | null; ai_status: string }[]>`
+      SELECT level, title, ai_status FROM stock_telegraphs WHERE id = 900102
+    `;
+    assert.equal(afterB?.level, "B");
+    assert.equal(afterB?.title, "升级为 B 级");
+    assert.equal(afterB?.ai_status, "pending");
+
+    // 4. 模拟已完成 AI 预解读后再次升级为 A 级 -> 同步 level=A，保留 ai_status='done' 与 ai_summary
+    await sql`
+      UPDATE stock_telegraphs
+      SET ai_status = 'done', ai_summary = '已有 AI 摘要'
+      WHERE id = 900102
+    `;
+    const r4 = await saveTelegraphs(
+      [{ id: 900102, ctime: 1795500100, level: "A", title: null, content: "【升级为 B 级】初始 C 级正文" }],
+      { autoQueueAB: true },
+    );
+    assert.equal(r4.inserted, 0);
+    assert.equal(r4.updated, 1);
+    assert.equal(r4.queued, 0);
+    const [afterA] = await sql<{ level: string; title: string | null; ai_status: string; ai_summary: string | null }[]>`
+      SELECT level, title, ai_status, ai_summary FROM stock_telegraphs WHERE id = 900102
+    `;
+    assert.equal(afterA?.level, "A");
+    assert.equal(afterA?.title, "升级为 B 级");
+    assert.equal(afterA?.ai_status, "done");
+    assert.equal(afterA?.ai_summary, "已有 AI 摘要");
+  } finally {
+    (config as { modelCallsEnabled: boolean }).modelCallsEnabled = prevModelCalls;
+    await sql`DELETE FROM stock_telegraphs WHERE id = 900102`;
+  }
 });

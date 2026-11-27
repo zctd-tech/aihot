@@ -2,7 +2,7 @@ import type { ReactNode, SelectHTMLAttributes } from "react";
 import { IconCheck, IconChevronDown } from "@aihot/web/components/icons";
 
 const PILL_BASE =
-  "h-9 lg:h-8 rounded-full border text-ui-caption-lg font-medium transition-colors duration-150";
+  "h-9 lg:h-8 rounded-full border font-medium transition-colors duration-150";
 const PILL_IDLE =
   "border-line-strong bg-surface text-ink-2 hover:border-ink-4 hover:text-ink";
 const PILL_ACTIVE =
@@ -21,7 +21,7 @@ export function FilterSelect({
   return (
     <span className={`relative inline-flex shrink-0 items-center ${className}`}>
       <select
-        className={`${PILL_BASE} ${active ? PILL_ACTIVE : PILL_IDLE} w-full cursor-pointer appearance-none py-0 pl-3.5 pr-8 outline-none focus:border-accent`}
+        className={`${PILL_BASE} ${active ? PILL_ACTIVE : PILL_IDLE} w-full cursor-pointer appearance-none py-0 pl-3.5 pr-8 text-ui-body-lg outline-none focus:border-accent lg:text-ui-label`}
         {...rest}
       >
         {children}
@@ -51,7 +51,7 @@ export function FilterToggle({
       type="button"
       aria-pressed={on}
       onClick={onToggle}
-      className={`${PILL_BASE} ${on ? PILL_ACTIVE : PILL_IDLE} inline-flex shrink-0 select-none items-center gap-1.5 whitespace-nowrap pl-2.5 pr-3.5 active:scale-[0.98]`}
+      className={`${PILL_BASE} ${on ? PILL_ACTIVE : PILL_IDLE} inline-flex shrink-0 select-none items-center gap-1.5 whitespace-nowrap pl-2.5 pr-3.5 text-ui-label active:scale-[0.98]`}
     >
       <span
         aria-hidden="true"

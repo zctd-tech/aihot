@@ -15,6 +15,7 @@ import {
   type TelegraphView,
 } from "./api";
 import { IndicesBar } from "./components/IndicesBar";
+import { MarkdownContent } from "./components/MarkdownContent";
 import { useStockAdmin } from "./layout";
 
 export const handle: Screen = { tab: "stock", name: "实时电报" };
@@ -172,8 +173,8 @@ export default function StockTelegraphPage() {
 
       <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-ui-heading-lg font-semibold leading-tight text-ink">财联社实时电报</h1>
-          <p className="mt-0.5 text-ui-caption-lg text-ink-3">15 秒增量推送 · A/B 级重要电报后台自动预生成 AI 解读</p>
+          <h1 className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">财联社实时电报</h1>
+          <p className="mt-1 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">15 秒增量推送 · A/B 级重要电报后台自动预生成 AI 解读</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -193,7 +194,7 @@ export default function StockTelegraphPage() {
                 key={val}
                 type="button"
                 onClick={() => setLevel(val)}
-                className={`rounded-mark px-2.5 py-1 text-ui-caption font-medium ${
+                className={`rounded-mark px-2.5 py-1 text-ui-label font-medium ${
                   level === val ? "bg-surface text-ink shadow-[var(--shadow-thumb)]" : "text-ink-3 hover:text-ink"
                 }`}
               >
@@ -216,10 +217,10 @@ export default function StockTelegraphPage() {
               const lvlText = item.level === "A" ? "A 级重要" : item.level === "B" ? "B 级关注" : "C 级普通";
               const isOpen = Boolean(expanded[item.id]);
               return (
-                <article key={item.id} className="px-4 py-3.5 transition-colors hover:bg-surface-2">
-                  <div className="mb-1.5 flex flex-wrap items-center gap-2">
+                <article key={item.id} className="px-4.5 py-4 transition-colors hover:bg-surface-2">
+                  <div className="mb-2 flex flex-wrap items-center gap-2">
                     <Badge tone={lvlTone}>{lvlText}</Badge>
-                    <span className="font-mono text-ui-caption text-ink-4">{beijingStamp(item.ctime * 1000)}</span>
+                    <span className="font-mono text-ui-caption-lg text-ink-4">{beijingStamp(item.ctime * 1000)}</span>
                     {item.aiStatus === "pending" && <Badge tone="neutral">预解读排队中</Badge>}
                     {item.aiStatus === "running" && <Badge tone="accent">AI 解读中</Badge>}
                     {admin.isAdmin && (
@@ -227,19 +228,19 @@ export default function StockTelegraphPage() {
                         type="button"
                         disabled={item.aiStatus === "running"}
                         onClick={() => { void openStreamAnalyze(item); }}
-                        className="ml-auto rounded-control bg-hot-soft px-2.5 py-0.5 text-ui-caption-sm font-semibold text-hot transition-colors hover:bg-hot hover:text-accent-contrast disabled:opacity-50"
+                        className="ml-auto rounded-control bg-hot-soft px-2.5 py-1 text-ui-caption font-semibold text-hot transition-colors hover:bg-hot hover:text-accent-contrast disabled:opacity-50"
                       >
                         {item.aiAnalysis ? "重新流式解读" : "AI 深度解读"}
                       </button>
                     )}
                   </div>
 
-                  {item.title && <h2 className="mb-1 text-ui-body-sm-plus font-semibold text-ink">{item.title}</h2>}
-                  <p className="text-ui-label leading-relaxed text-ink-2">{item.content}</p>
+                  {item.title && <h2 className="mb-1.5 text-ui-subheading-sm font-[650] leading-[1.5] text-ink">{item.title}</h2>}
+                  <p className="text-ui-body-sm-plus leading-[1.7] text-ink-2 lg:text-ui-body lg:leading-[1.75]">{item.content}</p>
 
                   {item.aiSummary && (
-                    <div className="mt-2.5 rounded-control border border-line-soft bg-well px-3 py-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-ui-caption-lg text-ink-2">
+                    <div className="mt-3 rounded-control border border-line-soft bg-well px-3.5 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-ui-body-sm leading-[1.65] text-ink-2">
                         <span>
                           <strong className="font-semibold text-ink">AI 解读：</strong>
                           {item.aiSummary}
@@ -248,15 +249,15 @@ export default function StockTelegraphPage() {
                           <button
                             type="button"
                             onClick={() => setExpanded((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
-                            className="shrink-0 text-ui-caption font-semibold text-accent hover:text-accent-ink"
+                            className="shrink-0 text-ui-label font-semibold text-accent hover:text-accent-ink"
                           >
                             {isOpen ? "收起详情" : "展开完整解读"}
                           </button>
                         )}
                       </div>
                       {isOpen && item.aiAnalysis && (
-                        <div className="mt-2.5 whitespace-pre-wrap border-t border-line-soft pt-2.5 text-ui-caption-lg leading-relaxed text-ink-2">
-                          {item.aiAnalysis}
+                        <div className="mt-2.5 border-t border-line-soft pt-2.5">
+                          <MarkdownContent text={item.aiAnalysis} density="compact" />
                         </div>
                       )}
                     </div>
@@ -268,12 +269,12 @@ export default function StockTelegraphPage() {
         )}
 
         {items.length >= 20 && (
-          <div className="border-t border-line-soft p-3 text-center">
+          <div className="border-t border-line-soft p-3.5 text-center">
             <button
               type="button"
               disabled={loadingMore}
               onClick={() => { void loadMore(); }}
-              className="rounded-control border border-line bg-surface px-4 py-1.5 text-ui-caption font-medium text-ink-2 hover:bg-bg-sunk disabled:opacity-50"
+              className="rounded-full border border-line-strong bg-surface px-5 py-2 text-ui-label font-medium text-ink-2 hover:border-ink-4 hover:text-ink disabled:opacity-50"
             >
               {loadingMore ? "加载中…" : "加载更早电报"}
             </button>
@@ -286,24 +287,30 @@ export default function StockTelegraphPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/45 p-4">
           <div className="max-h-[82dvh] w-full max-w-2xl overflow-y-auto rounded-panel border border-line bg-surface shadow-[var(--shadow-pop)]">
             <div className="flex items-center justify-between border-b border-line-soft px-4 py-3">
-              <h2 className="text-ui-body-sm-plus font-semibold text-ink">
+              <h2 className="text-ui-body-lg font-semibold text-ink">
                 单条电报 AI 深度解读
-                {streamStatus === "running" && <span className="ml-2 text-ui-caption font-normal text-accent">生成中…</span>}
+                {streamStatus === "running" && <span className="ml-2 text-ui-label font-normal text-accent">生成中…</span>}
               </h2>
-              <button type="button" onClick={closeModal} className="rounded-control border border-line px-2.5 py-1 text-ui-caption text-ink-3 hover:text-ink">
+              <button type="button" onClick={closeModal} className="rounded-control border border-line px-2.5 py-1 text-ui-label text-ink-3 hover:text-ink">
                 关闭
               </button>
             </div>
             <div className="space-y-3 p-4">
-              <div className="rounded-control bg-well p-3 text-ui-caption-lg text-ink-3">
+              <div className="rounded-control bg-well p-3.5 text-ui-body-sm leading-[1.65] text-ink-3">
                 {modalItem.title ? `【${modalItem.title}】` : ""}
                 {modalItem.content}
               </div>
               {streamErr && (
-                <div className="rounded-control border border-hot bg-hot-soft px-3 py-2 text-ui-caption-lg text-hot">{streamErr}</div>
+                <div className="rounded-control border border-hot bg-hot-soft px-3 py-2 text-ui-label text-hot">{streamErr}</div>
               )}
-              <div className="min-h-28 whitespace-pre-wrap text-ui-label leading-relaxed text-ink-2">
-                {streamText || (streamStatus === "running" ? "正在连接模型流式输出…" : "")}
+              <div className="min-h-28">
+                {streamText ? (
+                  <MarkdownContent text={streamText} density="comfortable" />
+                ) : (
+                  <p className="text-ui-body leading-[1.75] text-ink-3">
+                    {streamStatus === "running" ? "正在连接模型流式输出…" : ""}
+                  </p>
+                )}
               </div>
             </div>
           </div>

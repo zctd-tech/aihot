@@ -3,7 +3,12 @@ import { z } from "zod";
 import { sessionPrincipal, type AdminPrincipal } from "@aihot/backend/admin/auth";
 import { PUBLIC_API_CORS } from "@aihot/contracts/http-policy";
 import { beijingDate } from "@aihot/contracts/time";
+import { marketFromCode } from "../backend/code-validator.ts";
 import { fetchIndices } from "../backend/indices-fetcher.ts";
+import { fetchStockFundamental, fetchStockFundamentalsBatch } from "../backend/fundamentals-fetcher.ts";
+import { fetchMacroRadar } from "../backend/macro-fetcher.ts";
+import { fetchRiskRadar } from "../backend/risk-radar-fetcher.ts";
+import { fetchSentimentWave } from "../backend/sentiment-wave-fetcher.ts";
 import {
   DailyEditionConflictError,
   generateDailyEdition,
@@ -11,10 +16,19 @@ import {
   getLatestDailyEditionPublic,
 } from "../backend/daily-edition-service.ts";
 import {
+  currentStockPeriodKey,
+  generatePeriodEdition,
+  getLatestPeriodEditionPublic,
+  getPeriodEditionPage,
+  PeriodEditionConflictError,
+} from "../backend/period-edition-service.ts";
+import {
   generateDailyInvestmentReview,
   getInvestmentJournalPage,
+  listDistilledInsights,
   queryDecisionLogs,
 } from "../backend/investment-journal-service.ts";
+import { getTrackingDashboardData } from "../backend/position-tracking-service.ts";
 import { getOverviewData, generateSlotReport, ReportConflictError } from "../backend/report-service.ts";
 import { QuantBridgeBusyError, runQuantCli } from "../backend/quant-bridge.ts";
 import { getQuantDashboardData, getTradingConsoleData, toggleAccountKillSwitch } from "../backend/quant-console-service.ts";
@@ -54,6 +68,14 @@ const RegenerateSchema = z.object({
 
 const RegenerateDailySchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
+const RegenerateWeeklySchema = z.object({
+  key: z.string().regex(/^\d{4}-W\d{2}$/).optional(),
+});
+
+const RegenerateMonthlySchema = z.object({
+  key: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
 });
 
 const ManualXwlbSchema = z.object({
@@ -124,6 +146,59 @@ export function registerStockRoutes(app: FastifyInstance): void {
       slot: parseSlot(q.slot),
     });
     return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/stock/macro", async (_req, reply) => {
+    const data = await fetchMacroRadar();
+    return reply.header("Cache-Control", "public, max-age=30").send(data);
+  });
+
+  app.get("/api/stock/risk-radar", async (_req, reply) => {
+    const data = await fetchRiskRadar();
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/stock/sentiment-wave", async (_req, reply) => {
+    const data = await fetchSentimentWave();
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/stock/fundamentals", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const raw = (q.codes ?? "").trim();
+    if (!raw) return reply.header("Cache-Control", "public, max-age=300").send({ fundamentals: {} });
+    const codes = raw.split(",").map((c) => c.trim()).filter(Boolean).slice(0, 12);
+    const quotes = await fetchTencentQuotes(codes).catch(() => ({}));
+    const hints: Record<string, { price?: number; turnoverPct?: number }> = {};
+    for (const [c, qt] of Object.entries(quotes)) {
+      hints[c] = { price: qt.price, turnoverPct: qt.turnoverPct };
+    }
+    const fundamentals = await fetchStockFundamentalsBatch(codes, hints);
+    return reply.header("Cache-Control", "public, max-age=300").send({ fundamentals });
+  });
+
+  app.get("/api/stock/fundamentals/:code", async (req, reply) => {
+    const { code } = req.params as { code: string };
+    const checked = marketFromCode(code);
+    if (!checked) {
+      return reply.code(400).send({ error: "invalid_code", message: "请输入有效的 6 位 A 股代码" });
+    }
+    const digits = checked.code;
+    const [quotes, radar] = await Promise.all([
+      fetchTencentQuotes([digits]).catch(() => ({} as Record<string, import("../backend/types.ts").StockQuote>)),
+      fetchRiskRadar().catch(() => null),
+    ]);
+    const qt = quotes[digits];
+    const data = await fetchStockFundamental(digits, {
+      price: qt?.price,
+      turnoverPct: qt?.turnoverPct,
+      includeCyq: true,
+    });
+    return reply.header("Cache-Control", "public, max-age=300").send({
+      fundamental: data,
+      quote: qt ?? null,
+      riskBadge: radar?.riskByCode?.[digits] ?? null,
+    });
   });
 
   app.get("/api/stock/overview", async (req, reply) => {
@@ -236,20 +311,60 @@ export function registerStockRoutes(app: FastifyInstance): void {
   app.get("/api/stock/daily", async (req, reply) => {
     const q = req.query as Record<string, string | undefined>;
     const data = await getDailyEditionPage(q.date);
-    if (!data) return reply.code(404).send({ error: "not_found", message: "暂无该日期的股市日报" });
+    if (!data) return reply.code(404).send({ error: "not_found", message: "暂无该日期的股市复盘日报" });
     return reply.header("Cache-Control", "public, max-age=60").send(data);
   });
 
   app.get("/api/stock/daily/:date", async (req, reply) => {
     const { date } = req.params as { date: string };
     const data = await getDailyEditionPage(date);
-    if (!data || !data.edition) return reply.code(404).send({ error: "not_found", message: "暂无该日期的股市日报" });
+    if (!data || !data.edition) return reply.code(404).send({ error: "not_found", message: "暂无该日期的股市复盘日报" });
     return reply.header("Cache-Control", "public, max-age=60").send(data);
   });
 
   app.get("/api/v1/stock/daily/latest", async (_req, reply) => {
     for (const [k, v] of Object.entries(PUBLIC_API_CORS)) reply.header(k, v);
     const data = await getLatestDailyEditionPublic();
+    return reply.header("Cache-Control", "no-store").send({ data });
+  });
+
+  app.get("/api/stock/weekly", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const data = await getPeriodEditionPage("weekly", q.key);
+    if (!data) return reply.code(404).send({ error: "not_found", message: "暂无该期的股市复盘周报" });
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/stock/weekly/:key", async (req, reply) => {
+    const { key } = req.params as { key: string };
+    const data = await getPeriodEditionPage("weekly", key);
+    if (!data || !data.edition) return reply.code(404).send({ error: "not_found", message: "暂无该期的股市复盘周报" });
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/v1/stock/weekly/latest", async (_req, reply) => {
+    for (const [k, v] of Object.entries(PUBLIC_API_CORS)) reply.header(k, v);
+    const data = await getLatestPeriodEditionPublic("weekly");
+    return reply.header("Cache-Control", "no-store").send({ data });
+  });
+
+  app.get("/api/stock/monthly", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const data = await getPeriodEditionPage("monthly", q.key);
+    if (!data) return reply.code(404).send({ error: "not_found", message: "暂无该期的股市复盘月报" });
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/stock/monthly/:key", async (req, reply) => {
+    const { key } = req.params as { key: string };
+    const data = await getPeriodEditionPage("monthly", key);
+    if (!data || !data.edition) return reply.code(404).send({ error: "not_found", message: "暂无该期的股市复盘月报" });
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
+
+  app.get("/api/v1/stock/monthly/latest", async (_req, reply) => {
+    for (const [k, v] of Object.entries(PUBLIC_API_CORS)) reply.header(k, v);
+    const data = await getLatestPeriodEditionPublic("monthly");
     return reply.header("Cache-Control", "no-store").send({ data });
   });
 
@@ -275,6 +390,17 @@ export function registerStockRoutes(app: FastifyInstance): void {
   app.get("/api/stock/trading", async (_req, reply) => {
     const data = await getTradingConsoleData();
     return reply.header("Cache-Control", "no-cache").send(data);
+  });
+
+  app.get("/api/stock/tracking", async (_req, reply) => {
+    const data = await getTrackingDashboardData();
+    return reply.header("Cache-Control", "no-cache").send(data);
+  });
+
+  app.get("/api/v1/stock/tracking/latest", async (_req, reply) => {
+    for (const [k, v] of Object.entries(PUBLIC_API_CORS)) reply.header(k, v);
+    const data = await getTrackingDashboardData();
+    return reply.header("Cache-Control", "no-store").send({ data });
   });
 
   app.get("/api/stock/journal", async (req, reply) => {
@@ -313,12 +439,23 @@ export function registerStockRoutes(app: FastifyInstance): void {
     return reply.header("Cache-Control", "no-cache").send({ items });
   });
 
+  app.get("/api/stock/insights", async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const limit = q.limit ? Number(q.limit) : 24;
+    const items = await listDistilledInsights({
+      status: q.status === "ALL" ? "ALL" : "ACTIVE",
+      limit: Number.isFinite(limit) ? limit : 24,
+    });
+    return reply.header("Cache-Control", "no-cache").send({ items });
+  });
+
   app.get("/api/v1/stock/journal/latest", async (_req, reply) => {
     for (const [k, v] of Object.entries(PUBLIC_API_CORS)) reply.header(k, v);
     const data = await getInvestmentJournalPage({});
     return reply.header("Cache-Control", "no-store").send({
       data: {
         review: data.review,
+        distilledInsights: data.distilledInsights,
         decisionStats: data.decisionStats,
         recentDecisions: data.decisions.slice(0, 15),
       },
@@ -359,13 +496,15 @@ export function registerStockRoutes(app: FastifyInstance): void {
   };
 
   app.post("/api/stock/open/plan", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
     if (!enforceOpenPaperGuard("open:plan", 15_000, reply)) return;
     const body = (req.body ?? {}) as { date?: string };
     try {
       const plan = await generateEvidenceFrozenTradePlan({
         businessDate: body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : undefined,
-        generatedBy: "open-arena",
-        attemptTag: `open:${Date.now()}`,
+        generatedBy: "admin",
+        attemptTag: `admin:${Date.now()}`,
       });
       return { ok: true, plan };
     } catch (error) {
@@ -374,6 +513,8 @@ export function registerStockRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/stock/open/execute", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
     if (!enforceOpenPaperGuard("open:execute", 10_000, reply)) return;
     const body = (req.body ?? {}) as { planId?: string; side?: string };
     const side = body.side === "SELL" ? "SELL" : "BUY";
@@ -385,7 +526,7 @@ export function registerStockRoutes(app: FastifyInstance): void {
           (p) => p.executionMode === "paper" && (p.status === "AUTO_APPROVED" || p.status === "APPROVED"),
         );
         if (!runnable) {
-          return reply.code(409).send({ error: "no_runnable_plan", message: "暂无可执行的模拟交易计划，请先生成今日计划" });
+          return reply.code(409).send({ error: "no_runnable_plan", message: "暂无可执行的模拟交易计划" });
         }
         planId = runnable.planId;
       }
@@ -400,12 +541,14 @@ export function registerStockRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/stock/open/review", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
     if (!enforceOpenPaperGuard("open:review", 15_000, reply)) return;
     const body = (req.body ?? {}) as { date?: string };
     try {
       const review = await generateDailyInvestmentReview({
         reviewDate: body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : undefined,
-        attemptTag: `open:${Date.now()}`,
+        attemptTag: `admin:${Date.now()}`,
       });
       return { ok: true, review };
     } catch (error) {
@@ -530,7 +673,51 @@ export function registerStockRoutes(app: FastifyInstance): void {
       if (error instanceof DailyEditionConflictError) {
         return reply.code(409).send({ error: "conflict", message: error.message });
       }
-      return reply.code(500).send({ error: "generation_failed", message: error instanceof Error ? error.message : "股市日报生成失败" });
+      return reply.code(500).send({ error: "generation_failed", message: error instanceof Error ? error.message : "股市复盘日报生成失败" });
+    }
+  });
+
+  app.post("/api/stock/admin/weekly/regenerate", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const parsed = RegenerateWeeklySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "invalid_request", message: "周报期号格式应为 YYYY-Www" });
+    }
+    const targetKey = parsed.data.key ?? currentStockPeriodKey("weekly");
+    try {
+      const edition = await generatePeriodEdition("weekly", targetKey, {
+        generatedBy: "admin",
+        attemptTag: `admin:${Date.now()}`,
+      });
+      return { edition };
+    } catch (error) {
+      if (error instanceof PeriodEditionConflictError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(500).send({ error: "generation_failed", message: error instanceof Error ? error.message : "股市复盘周报生成失败" });
+    }
+  });
+
+  app.post("/api/stock/admin/monthly/regenerate", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
+    const parsed = RegenerateMonthlySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "invalid_request", message: "月报期号格式应为 YYYY-MM" });
+    }
+    const targetKey = parsed.data.key ?? currentStockPeriodKey("monthly");
+    try {
+      const edition = await generatePeriodEdition("monthly", targetKey, {
+        generatedBy: "admin",
+        attemptTag: `admin:${Date.now()}`,
+      });
+      return { edition };
+    } catch (error) {
+      if (error instanceof PeriodEditionConflictError) {
+        return reply.code(409).send({ error: "conflict", message: error.message });
+      }
+      return reply.code(500).send({ error: "generation_failed", message: error instanceof Error ? error.message : "股市复盘月报生成失败" });
     }
   });
 

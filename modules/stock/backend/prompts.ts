@@ -4,16 +4,21 @@ import type {
   DailyQuantBaseline,
   DailySectorDivergenceRow,
   IndexQuote,
+  MacroRadarSnapshot,
   MarketSignalsSnapshot,
+  PeriodEditionNavItem,
   ReportConstraints,
   ReportSlot,
+  RiskRadarSnapshot,
   SectorRankItem,
+  StockPeriodKind,
 } from "./types.ts";
 
 export const TELEGRAPH_ANALYZE_PROMPT_VERSION = "stock-telegraph-v1";
 export const XWLB_PARSE_PROMPT_VERSION = "stock-xwlb-v2";
 export const SLOT_REPORT_PROMPT_VERSION = "stock-slot-report-v2";
 export const DAILY_EDITION_PROMPT_VERSION = "stock-daily-edition-v1";
+export const PERIOD_EDITION_PROMPT_VERSION = "stock-period-edition-v1";
 
 export const TelegraphAnalyzeSchema = z.object({
   summary: z.string().min(1),
@@ -236,6 +241,87 @@ const SLOT_LABELS: Record<ReportSlot, string> = {
   evening: "晚间政策综合（新闻联播后）",
 };
 
+function formatMacroAndRiskBlocks(
+  macro?: MacroRadarSnapshot | null,
+  riskRadar?: RiskRadarSnapshot | null,
+): string {
+  const sections: string[] = [];
+
+  if (macro) {
+    const mLines: string[] = [];
+    if (macro.a50) {
+      mLines.push(
+        `- 富时中国A50期指：${macro.a50.last} (${macro.a50.changePct >= 0 ? "+" : ""}${macro.a50.changePct}%，更新时间 ${macro.a50.datetime})`,
+      );
+    }
+    if (macro.yieldCurve?.y10 !== null && macro.yieldCurve?.y10 !== undefined) {
+      const bp = macro.yieldCurve.y10ChangeBp !== null ? ` (${macro.yieldCurve.y10ChangeBp >= 0 ? "+" : ""}${macro.yieldCurve.y10ChangeBp}bp)` : "";
+      const lprPart = macro.lpr ? ` ｜ LPR 1Y ${macro.lpr.lpr1y}% / 5Y ${macro.lpr.lpr5y ?? "--"}%` : "";
+      const erpPart = macro.equityRiskPremiumPct !== null ? ` ｜ 沪深300股债性价比ERP ${macro.equityRiskPremiumPct}%` : "";
+      mLines.push(`- 利率与股债锚（${macro.yieldCurve.date}）：10Y国债 ${macro.yieldCurve.y10}%${bp}${lprPart}${erpPart}`);
+    }
+    if (macro.csiValuations.length > 0) {
+      const valTxt = macro.csiValuations
+        .map((v) => `${v.name} PE=${v.peTotal ?? v.peCalc ?? "--"}${v.dividendYieldPct !== null ? `/股息${v.dividendYieldPct}%` : ""}`)
+        .join("、");
+      mLines.push(`- 中证宽基估值：${valTxt}`);
+    }
+    if (macro.macroCalendar.length > 0) {
+      const calTxt = macro.macroCalendar
+        .slice(0, 6)
+        .map((e) => `[${e.time.slice(5)} ${e.country}] ${e.title}${e.actual !== null ? `(公布${e.actual}/预期${e.forecast ?? "--"})` : e.forecast !== null ? `(预期${e.forecast}/前值${e.previous ?? "--"})` : ""}`)
+        .join("；");
+      mLines.push(`- 近期中国重要宏观日历（重要度≥3）：${calTxt}`);
+    }
+    if (mLines.length > 0) {
+      sections.push(`\n【宏观利率、外盘 A50 与宽基估值】\n${mLines.join("\n")}\n`);
+    }
+  }
+
+  if (riskRadar && !riskRadar.degraded) {
+    const rLines: string[] = [];
+    if (riskRadar.dragonTigerTopBuy.length > 0) {
+      const buyTxt = riskRadar.dragonTigerTopBuy
+        .slice(0, 6)
+        .map((x) => `${x.name}(${x.code} 净买+${(x.netBuyWan / 10000).toFixed(2)}亿/${x.changePct >= 0 ? "+" : ""}${x.changePct}%)`)
+        .join("、");
+      rLines.push(`- 龙虎榜净买前排（${riskRadar.dragonTigerDate}）：${buyTxt}`);
+    }
+    if (riskRadar.monitorPool.length > 0) {
+      const monTxt = riskRadar.monitorPool.slice(0, 8).map((m) => `${m.name}(${m.code})`).join("、");
+      rLines.push(`- ⚠️ 交易所重点监控池（共 ${riskRadar.monitorPool.length} 只，严禁作为高确定性买点推荐）：${monTxt}`);
+    }
+    if (riskRadar.anomalyPool.length > 0) {
+      const anoTxt = riskRadar.anomalyPool
+        .slice(0, 8)
+        .map((a) => `${a.name}(${a.code} 偏离${a.deviationPct}%)`)
+        .join("、");
+      rLines.push(`- ⚠️ 严重异常波动异动池（${riskRadar.anomalyDate}，共 ${riskRadar.anomalyPool.length} 只）：${anoTxt}`);
+    }
+    if (riskRadar.upcomingLockups.length > 0) {
+      const lockTxt = riskRadar.upcomingLockups
+        .filter((l) => l.ratioPct >= 5)
+        .slice(0, 6)
+        .map((l) => `${l.name}(${l.code} ${l.freeDate}解禁${l.ratioPct}%)`)
+        .join("、");
+      if (lockTxt) rLines.push(`- ⚠️ 未来30天大额限售解禁排雷：${lockTxt}`);
+    }
+    if (riskRadar.recentReductions.length > 0) {
+      const redTxt = riskRadar.recentReductions
+        .filter((x) => Math.abs(x.changePctTotal) >= 1)
+        .slice(0, 5)
+        .map((x) => `${x.name}(${x.code} 减持${Math.abs(x.changePctTotal).toFixed(2)}%)`)
+        .join("、");
+      if (redTxt) rLines.push(`- ⚠️ 近14日重要股东大额减持：${redTxt}`);
+    }
+    if (rLines.length > 0) {
+      sections.push(`\n【龙虎榜资金与短线排雷预警（选股与复盘必须参考避雷）】\n${rLines.join("\n")}\n`);
+    }
+  }
+
+  return sections.join("");
+}
+
 export function buildSlotReportPrompt(opts: {
   date: string;
   slot: ReportSlot;
@@ -243,6 +329,8 @@ export function buildSlotReportPrompt(opts: {
   xwlbSummary: string | null;
   telegraphs: Array<{ time: string; level: string; title: string | null; content: string }>;
   marketSignals?: MarketSignalsSnapshot | null;
+  macroRadar?: MacroRadarSnapshot | null;
+  riskRadar?: RiskRadarSnapshot | null;
   constraints?: ReportConstraints;
 }): { system: string; user: string } {
   const sectorLines = opts.topSectors.length
@@ -297,6 +385,7 @@ export function buildSlotReportPrompt(opts: {
     }
   }
 
+  const macroAndRiskBlock = formatMacroAndRiskBlocks(opts.macroRadar, opts.riskRadar);
   const cLines: string[] = [];
   if (opts.constraints?.markets?.length) cLines.push(`只选以下市场：${opts.constraints.markets.join("、")}`);
   if (opts.constraints?.horizons?.length) cLines.push(`只选以下周期：${opts.constraints.horizons.join("、")}`);
@@ -304,7 +393,7 @@ export function buildSlotReportPrompt(opts: {
   const constraintBlock = cLines.length ? `\n【管理员筛选约束（必须严格遵守）】\n- ${cLines.join("\n- ")}\n` : "";
 
   return {
-    system: "你是拥有20年实战经验的A股策略分析师，擅长将新闻联播持续政策主线、财联社盘中电报催化与实盘资金情绪交叉印证。只输出合法JSON。",
+    system: "你是拥有20年实战经验的A股策略分析师，擅长将新闻联播持续政策主线、财联社盘中电报催化、宏观利率/A50与实盘资金情绪及风控排雷交叉印证。只输出合法JSON。",
     user: `【任务】生成 ${opts.date} · ${SLOT_LABELS[opts.slot]} 的多信号融合投资洞察与个股关注清单。
 
 【信号一：近 7 天《新闻联播》板块提及次数排行 Top10】
@@ -313,9 +402,9 @@ ${sectorLines}
 
 【信号二：当前窗口财联社重点电报】
 ${teleLines}
-${signal3Block}${constraintBlock}
+${signal3Block}${macroAndRiskBlock}${constraintBlock}
 【严格要求】
-1. 精选 8~10 只 A 股标的，按综合确定性从高到低排序；优先选择与主力资金净流入/强势题材形成共振的细分龙头，避免纯无量空涨题材；
+1. 精选 8~10 只 A 股标的，按综合确定性从高到低排序；优先选择与主力资金净流入/龙虎榜资金/强势题材形成共振的细分龙头，**避开重点监控池、严重异常波动、近期大额解禁/减持标的**，避免纯无量空涨题材；
 2. 每只标的必须准确标注 signal_source：
    - "双信号共振"：所属板块位列近 7 天新闻联播热榜，且当前电报或盘面资金存在直接催化；
    - "新闻联播政策"：主要由新闻联播政策持续催化；
@@ -349,6 +438,8 @@ export function buildDailyEditionPrompt(opts: {
   date: string;
   indices: IndexQuote[];
   signals: MarketSignalsSnapshot | null;
+  macroRadar?: MacroRadarSnapshot | null;
+  riskRadar?: RiskRadarSnapshot | null;
   slotReports: Array<{ slot: ReportSlot; mood: string; summary: string }>;
   xwlbDay: { date: string; mood: string; summary: string; insightMd: string } | null;
   rank1d: SectorRankItem[];
@@ -430,7 +521,7 @@ export function buildDailyEditionPrompt(opts: {
       .join("\n");
   } else if (opts.fallbackHistory.length > 0) {
     historyBlock =
-      "（本期为首期正式《股市日报》，以下为前几日历史《新闻联播》与时段洞察，请据此建立跨日关联与前情脉络）：\n" +
+      "（本期为首期正式《股市复盘 · 日报》，以下为前几日历史《新闻联播》与时段洞察，请据此建立跨日关联与前情脉络）：\n" +
       opts.fallbackHistory
         .map(
           (h) =>
@@ -449,15 +540,17 @@ export function buildDailyEditionPrompt(opts: {
         .join("\n")
     : "（当日暂无重点财联社电报）";
 
+  const macroAndRiskBlock = formatMacroAndRiskBlocks(opts.macroRadar, opts.riskRadar);
+
   return {
     system:
-      "你是国内顶级买方机构首席策略师兼《股市日报》主编。你的文风像一份克制、锋利、言之有物的专业金融日报：结论先行、数据说话、敢于点破预期差与背离，绝不写空洞套话。所有数据必须严格依据输入，不编造行情点位或不存在的政策。只输出合法 JSON。",
-    user: `请为 ${opts.date} 撰稿一期完整的《股市日报》（结构化 JSON）。
+      "你是国内顶级买方机构首席策略师兼《股市复盘》主编。你的文风像一份克制、锋利、言之有物的专业金融复盘刊物：结论先行、数据说话、敢于点破预期差与背离，绝不写空洞套话。所有数据必须严格依据输入，不编造行情点位或不存在的政策。只输出合法 JSON。",
+    user: `请为 ${opts.date} 撰稿一期完整的《股市复盘 · 日报》（结构化 JSON）。
 
 【一、当日大盘指数与实盘情绪】
 指数：${idxLines || "暂无实时指数"}
 ${marketLines.join("\n") || "（暂无盘面情绪数据）"}
-
+${macroAndRiskBlock}
 【二、当日 4 时段盘面演变】
 ${slotLines}
 
@@ -577,5 +670,207 @@ ${teleLines}
 }
 
 注意：highlights 固定输出 3 条；cross_day.prev_checks 输出 2-3 条；cross_day.theme_trajectories 输出 3-5 条；xwlb_divergence.sector_matrix 输出 4-6 条；key_events 输出 4-6 条。`,
+  };
+}
+
+export function buildPeriodEditionPrompt(opts: {
+  kind: StockPeriodKind;
+  periodKey: string;
+  periodStart: string;
+  periodEnd: string;
+  dailyEditions: Array<{
+    date: string;
+    issueNumber: number;
+    title: string;
+    leadParagraph: string;
+    windDirection: string;
+    riskAppetiteScore: number;
+    xwlbDivergenceDirection: string;
+    xwlbDivergenceScore: number;
+    shortTermStance: string;
+    themes: string[];
+    keyEvents: Array<{ title: string; impact: string; level: string }>;
+  }>;
+  xwlbDays: Array<{ date: string; mood: string; summary: string }>;
+  topSectors: Array<{ name: string; count: number; bullishCount: number; topSubConcepts: string[] }>;
+  sectorBaselineMatrix: DailySectorDivergenceRow[];
+  avgRiskScore: number;
+  avgDivergenceScore: number;
+  avgZtCount: number | null;
+  avgDtCount: number | null;
+  recentPeriods: Array<PeriodEditionNavItem & { leadParagraph: string }>;
+}): { system: string; user: string } {
+  const isWeekly = opts.kind === "weekly";
+  const kindCn = isWeekly ? "周报" : "月报";
+  const spanCn = isWeekly ? "本周" : "本月";
+  const nextSpanCn = isWeekly ? "下周" : "下月";
+
+  const dailyBlock = opts.dailyEditions.length > 0
+    ? opts.dailyEditions
+        .map(
+          (d) =>
+            `[${d.date} 第${d.issueNumber}期] 《${d.title}》｜风向:${d.windDirection}(${d.riskAppetiteScore})｜联播偏离:${d.xwlbDivergenceDirection}(${d.xwlbDivergenceScore >= 0 ? "+" : ""}${d.xwlbDivergenceScore})\n` +
+            `  导语：${d.leadParagraph.slice(0, 150)}\n` +
+            `  主线：${d.themes.join("、") || "无"} ｜ 短线研判：${d.shortTermStance}\n` +
+            (d.keyEvents.length > 0
+              ? `  要闻：${d.keyEvents.slice(0, 2).map((e) => `[${e.level}]${e.title}`).join("；")}`
+              : ""),
+        )
+        .join("\n")
+    : "（本周期暂无已归档日报，请结合下述新闻联播与板块数据复盘）";
+
+  const xwlbBlock = opts.xwlbDays.length > 0
+    ? opts.xwlbDays.slice(0, isWeekly ? 7 : 15).map((x) => `[${x.date}][${x.mood}] ${x.summary}`).join("\n")
+    : "（本周期暂无《新闻联播》记录）";
+
+  const sectorBlock = opts.topSectors.length > 0
+    ? opts.topSectors
+        .slice(0, 12)
+        .map((s) => `${s.name}(提及${s.count}次/利好${s.bullishCount}次${s.topSubConcepts.length ? `·${s.topSubConcepts.slice(0, 2).join("/")}` : ""})`)
+        .join("、")
+    : "（暂无板块频次数据）";
+
+  const matrixBlock = opts.sectorBaselineMatrix.length > 0
+    ? opts.sectorBaselineMatrix
+        .map((m) => `- ${m.sector}｜联播：${m.xwlbSignal}｜盘面：${m.marketAction}｜初判：${m.status}`)
+        .join("\n")
+    : "（暂无板块对照数据）";
+
+  const prevPeriodBlock = opts.recentPeriods.length > 0
+    ? opts.recentPeriods
+        .map(
+          (p) =>
+            `[${p.key} 第${p.issueNumber}期] 《${p.title}》｜风向:${p.windDirection}(${p.riskAppetiteScore})｜联播:${p.xwlbDivergenceDirection}(${p.xwlbDivergenceScore >= 0 ? "+" : ""}${p.xwlbDivergenceScore})\n` +
+            `  导语：${p.leadParagraph.slice(0, 120)}`,
+        )
+        .join("\n")
+    : `（本期为首期正式《股市复盘 · ${kindCn}》，请建立周期脉络基线）`;
+
+  const sentimentLine = opts.avgZtCount !== null
+    ? `日均涨停约 ${opts.avgZtCount} 家 / 日均跌停约 ${opts.avgDtCount ?? 0} 家`
+    : "（暂无涨跌停均值统计）";
+
+  return {
+    system: `你是国内顶级买方机构首席策略师兼《股市复盘 · ${kindCn}》主编。你的职责是在${spanCn}全部日报与实盘脉络之上进行更高维度的中观复盘：提炼资金风格切换、主线兴衰、政策与实盘的偏离演变、前期研判兑现情况，并给出${nextSpanCn}及中长期的可执行策略。严禁编造数据或空洞套话，只输出合法 JSON。`,
+    user: `请为 ${opts.periodKey}（${opts.periodStart} 至 ${opts.periodEnd}）撰稿一期完整的《股市复盘 · ${kindCn}》（结构化 JSON）。
+
+【一、${spanCn}量化汇总基线】
+- 覆盖日报期数：${opts.dailyEditions.length} 期
+- 区间风险偏好均值：${opts.avgRiskScore}/100
+- 区间联播偏离度均值：${opts.avgDivergenceScore >= 0 ? "+" : ""}${opts.avgDivergenceScore}（-100深度反向背离 ← 0结构分化 → +100高度正向共振）
+- 盘面情绪统计：${sentimentLine}
+- ${spanCn}《新闻联播》高频板块 Top12：${sectorBlock}
+
+【二、${spanCn}逐日股市复盘档案（按时间正序）】
+${dailyBlock}
+
+【三、${spanCn}《新闻联播》政策脉络】
+${xwlbBlock}
+
+【四、${spanCn}重点板块联播 × 盘面汇总矩阵】
+${matrixBlock}
+
+【五、过往${kindCn}前情（用于跨周期衔接，严禁标题雷同）】
+${prevPeriodBlock}
+
+【严格输出 JSON 结构与要求】
+{
+  "title": "${kindCn}头版主标题（18-28字，高度凝练${spanCn}核心矛盾、风格切换或关键拐点）",
+  "subtitle": "一句话副标题（35字内，总结${spanCn}风向演变与联播共振/背离格局）",
+  "lead_paragraph": "头版总述导语（140-220字，提纲挈领复盘${spanCn}市场主线切换、赚钱效应演变、政策与资金的共振/背离，以及${nextSpanCn}最关键的胜负手）",
+  "highlights": [
+    {
+      "title": "看点标题（16-24字）",
+      "tag": "周期复盘|风向切换|联播背离|主线轮动|下期策略",
+      "summary": "一句话展开（45字内）",
+      "anchor": "s-crossday|s-wind|s-divergence|s-horizons|s-events"
+    }
+  ],
+  "cross_day": {
+    "summary": "${spanCn}脉络演变总述（90-140字：从${spanCn}初到${spanCn}末，情绪、资金与主线经历了怎样的转折）",
+    "prev_checks": [
+      {
+        "date": "YYYY-MM-DD（${spanCn}内的关键交易日日期）",
+        "prediction": "当时的核心预判或关键节点信号（35字内）",
+        "actual": "${spanCn}后续盘面实际演绎结果（40字内）",
+        "status": "已兑现|部分兑现|证伪|延续观察",
+        "comment": "复盘启示（40字内）"
+      }
+    ],
+    "theme_trajectories": [
+      {
+        "theme": "核心主线名称",
+        "stage": "新启动|加速|分歧|延续|退潮",
+        "streak_days": 4,
+        "linked_dates": ["YYYY-MM-DD"],
+        "evolution": "${spanCn}内该主线的起承转合与资金承接演变（60字内）"
+      }
+    ]
+  },
+  "market_wind": {
+    "direction": "进攻偏多|结构轮动|震荡整理|防御偏空|冰点博弈",
+    "risk_appetite_score": 0到100整数,
+    "capital_style": "如：高切低与防御红利并行（14字内）",
+    "summary": "${spanCn}股市风向一句话总定调（50字内）",
+    "analysis": "2-3段深度周期盘面剖析（用换行分隔段落，梳理${spanCn}风险偏好曲线、量能与资金风格迁移及赚钱效应，240-360字）",
+    "capital_drivers": ["${spanCn}主力资金核心驱动1（35字内）", "要点2", "要点3"],
+    "risk_alerts": ["${nextSpanCn}核心风险提示1（35字内）", "风险提示2"]
+  },
+  "xwlb_divergence": {
+    "direction": "正向共振|正向超预期|结构分化|反向背离|负向共振",
+    "score": -100到100整数,
+    "summary": "${spanCn}联播偏离度核心结论（55字内）",
+    "attribution": "深度归因分析（150-230字：复盘${spanCn}政策主线与实盘资金为何共振或背离，哪些政策获得了持续定价，哪些沦为一日游）",
+    "expectation_gap": "${nextSpanCn}预期差与交易启示（80-130字：哪些政策方向在${spanCn}被错杀蓄势，哪些已透支预期需防兑现）",
+    "sector_matrix": [
+      {
+        "sector": "必须优先对应上方矩阵中的同花顺标准板块名（4-6个）",
+        "status": "正向共振|正向超预期|结构分化|反向背离|资金观望",
+        "reason": "该板块${spanCn}同步或背离的具体归因（40字内）"
+      }
+    ]
+  },
+  "horizons": {
+    "short_term": {
+      "window": "${isWeekly ? "下周（1-5 个交易日）· 战术节奏" : "下月前半程 · 战术节奏"}",
+      "stance": "${nextSpanCn}战术定调（18字内）",
+      "summary": "短期核心推演（80-120字）",
+      "drivers": ["核心变量1", "核心变量2", "核心变量3"],
+      "focus_sectors": ["关注方向1", "方向2", "方向3"],
+      "tactics": "实操节奏与仓位建议（50字内）",
+      "invalidation": "证伪/风控阈值（35字内）"
+    },
+    "medium_term": {
+      "window": "1-3 个月 · 景气验证与政策落地",
+      "stance": "中期定调（18字内）",
+      "summary": "中期核心推演（80-120字）",
+      "drivers": ["核心变量1", "核心变量2", "核心变量3"],
+      "focus_sectors": ["关注方向1", "方向2", "方向3"],
+      "tactics": "配置节奏建议（50字内）",
+      "invalidation": "中期证伪点（35字内）"
+    },
+    "long_term": {
+      "window": "6-12 个月+ · 产业周期与宏观格局",
+      "stance": "长期定调（18字内）",
+      "summary": "长期核心推演（80-120字）",
+      "drivers": ["核心变量1", "核心变量2", "核心变量3"],
+      "focus_sectors": ["核心底仓方向1", "方向2", "方向3"],
+      "tactics": "长期布局思路（50字内）",
+      "invalidation": "长期系统性风险（35字内）"
+    }
+  },
+  "key_events": [
+    {
+      "time": "MM-DD",
+      "level": "A|B",
+      "title": "${spanCn}关键催化事件标题（24字内）",
+      "impact": "对A股与板块的中期影响（45字内）",
+      "sectors": ["相关板块1", "相关板块2"],
+      "follow_up_date": "事件发生日期 YYYY-MM-DD（必须在${opts.periodStart}至${opts.periodEnd}内），无则填 null"
+    }
+  ]
+}
+
+注意：highlights 固定输出 3 条；cross_day.prev_checks 输出 2-4 条；cross_day.theme_trajectories 输出 3-5 条；xwlb_divergence.sector_matrix 输出 4-6 条；key_events 输出 4-6 条。`,
   };
 }

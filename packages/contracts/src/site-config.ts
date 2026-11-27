@@ -12,6 +12,8 @@ export interface ModelPreset {
   vision?: boolean;
   /** Capability → primary model for which this preset is an evaluated backup. */
   fallbackFor?: Record<string, string>;
+  /** Ordered backups for this primary, each with its own receipt. */
+  fallbackChain?: string[];
   /** The score step's call parameters with this model, instead of the step's own (editorial/analyze.ts). */
   scoreCall?: { temperature: number; maxTokens: number; timeoutMs: number };
 }

@@ -34,14 +34,14 @@ export function MarketSignalsPanel({
   return (
     <section className="mb-4 rounded-card border border-line bg-surface shadow-[var(--shadow-card)]">
       {/* 顶部情绪温度条 */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-4 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-ui-body-sm-plus font-semibold text-ink">盘面情绪与资金信号</h2>
+          <h2 className="text-ui-body-lg font-semibold text-ink">盘面情绪与资金信号</h2>
           <Badge tone="neutral">{signals.date}</Badge>
-          <span className="text-ui-caption-sm text-ink-4">已联动近 7 天《新闻联播》板块与重点关注标的</span>
+          <span className="text-ui-caption text-ink-4">已联动近 7 天《新闻联播》板块与重点关注标的</span>
           {signals.degraded && <Badge tone="amber">部分源限流降级</Badge>}
         </div>
-        <div className="flex flex-wrap items-center gap-3 font-mono text-ui-caption">
+        <div className="flex flex-wrap items-center gap-3 font-mono text-ui-label">
           <span>
             <span className="text-ink-4">涨停 </span>
             <strong className="text-hot">{sentiment.ztCount}</strong>
@@ -74,7 +74,7 @@ export function MarketSignalsPanel({
 
       {/* 连板梯队 */}
       {sentiment.ladder.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-line-soft bg-bg-sunk px-4 py-2 text-ui-caption-sm">
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-line-soft bg-bg-sunk px-4 py-2 text-ui-caption">
           <span className="font-medium text-ink-3">连板梯队</span>
           {sentiment.ladder.slice(0, 6).map((item) => (
             <Badge key={item.days} tone={item.days >= 3 ? "hot" : item.days === 2 ? "amber" : "neutral"}>
@@ -89,23 +89,23 @@ export function MarketSignalsPanel({
 
       {/* 核心联动区：《新闻联播》政策 × 今日资金/涨停共振主线 */}
       {resonances.length > 0 && (
-        <div className="border-b border-line-soft bg-accent-softer px-4 py-3">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="border-b border-line-soft bg-accent-softer px-4 py-3.5">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <span className="text-ui-caption font-semibold text-ink">《新闻联播》政策 × 今日盘面共振主线</span>
+              <span className="text-ui-body-sm font-semibold text-ink">《新闻联播》政策 × 今日盘面共振主线</span>
               <Badge tone="hot">{resonances.length} 个共振板块</Badge>
             </div>
-            <span className="text-ui-caption-sm text-ink-3">
+            <span className="text-ui-caption text-ink-3">
               点击卡片可筛选下方重点关注标的 · 点击「证据」直达新闻联播原文
             </span>
           </div>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 wide:grid-cols-4">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 wide:grid-cols-4">
             {resonances.slice(0, 8).map((r) => {
               const selected = activeSector === r.name;
               return (
                 <div
                   key={r.slug}
-                  className={`flex flex-col justify-between rounded-tile border px-3 py-2 transition-colors ${
+                  className={`flex flex-col justify-between rounded-tile border px-3.5 py-2.5 transition-colors ${
                     selected
                       ? "border-accent bg-accent-soft"
                       : "border-line bg-surface hover:border-line-strong"
@@ -116,13 +116,13 @@ export function MarketSignalsPanel({
                       <button
                         type="button"
                         onClick={() => onSelectSector?.(selected ? "" : r.name)}
-                        className="truncate text-left text-ui-body-sm font-semibold text-ink hover:text-accent"
+                        className="truncate text-left text-ui-body font-semibold text-ink hover:text-accent"
                       >
                         {r.name}
                       </button>
                       <Badge tone={resonanceTone(r.level)}>{r.level}</Badge>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-ui-caption-sm text-ink-3">
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-ui-caption-lg text-ink-3">
                       <span>联播7d·{r.xwlb7dCount}次</span>
                       {r.mainNetYi !== null && (
                         <span className={r.mainNetYi >= 0 ? "font-semibold text-hot" : "text-ok"}>
@@ -140,7 +140,7 @@ export function MarketSignalsPanel({
                     </div>
                   </div>
 
-                  <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-line-soft pt-1.5 text-ui-caption-sm">
+                  <div className="mt-2 flex items-center justify-between gap-2 border-t border-line-soft pt-1.5 text-ui-caption">
                     {r.focusStocks.length > 0 ? (
                       <button
                         type="button"
@@ -171,16 +171,16 @@ export function MarketSignalsPanel({
       {/* 两列：主力资金净流入 Top + 同花顺当日热点题材与连板龙头 */}
       <div className="grid grid-cols-1 divide-y divide-line-soft side:grid-cols-2 side:divide-x side:divide-y-0">
         {/* 左：东财板块主力净流入（自动关联新闻联播） */}
-        <div className="p-3.5">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="text-ui-caption font-semibold text-ink-2">主力净流入 Top</span>
+        <div className="p-4">
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <span className="text-ui-body-sm font-semibold text-ink-2">主力净流入 Top</span>
             <div className="inline-flex rounded-control border border-line bg-bg-sunk p-0.5">
               {([["industry", "行业"], ["concept", "概念"]] as const).map(([key, label]) => (
                 <button
                   key={key}
                   type="button"
                   onClick={() => setFlowTab(key)}
-                  className={`rounded-mark px-2 py-0.5 text-ui-caption-sm font-medium ${
+                  className={`rounded-mark px-2.5 py-0.5 text-ui-caption-lg font-medium ${
                     flowTab === key ? "bg-surface text-ink shadow-[var(--shadow-thumb)]" : "text-ink-3 hover:text-ink"
                   }`}
                 >
@@ -190,7 +190,7 @@ export function MarketSignalsPanel({
             </div>
           </div>
           {flows.length === 0 ? (
-            <p className="py-3 text-ui-caption text-ink-4">暂无当日板块资金流数据</p>
+            <p className="py-3 text-ui-label text-ink-4">暂无当日板块资金流数据</p>
           ) : (
             <div className="space-y-1.5">
               {flows.map((b) => {
@@ -200,7 +200,7 @@ export function MarketSignalsPanel({
                 return (
                   <div
                     key={`${flowTab}-${b.code}`}
-                    className="flex items-center justify-between gap-2 rounded-control bg-well px-2.5 py-1.5 text-ui-caption"
+                    className="flex items-center justify-between gap-2 rounded-control bg-well px-3 py-2 text-ui-label"
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
                       {b.xwlbSlug ? (
@@ -218,14 +218,14 @@ export function MarketSignalsPanel({
                           <Badge tone="accent">联播7d·{b.xwlb7dCount}次</Badge>
                         </IntentLink>
                       )}
-                      {b.leader && <span className="truncate text-ui-caption-sm text-ink-4">领涨：{b.leader}</span>}
+                      {b.leader && <span className="truncate text-ui-caption text-ink-4">领涨：{b.leader}</span>}
                     </div>
                     <div className="flex shrink-0 items-center gap-2.5 font-mono">
                       <span className={netPositive ? "font-semibold text-hot" : "font-semibold text-ok"}>
                         {netPositive ? "+" : ""}
                         {b.mainNetYi.toFixed(2)}亿
                       </span>
-                      <span className={`w-14 text-right ${up ? "text-hot" : down ? "text-ok" : "text-ink-4"}`}>
+                      <span className={`w-16 text-right ${up ? "text-hot" : down ? "text-ok" : "text-ink-4"}`}>
                         {up ? "+" : ""}
                         {b.changePct.toFixed(2)}%
                       </span>
@@ -238,10 +238,10 @@ export function MarketSignalsPanel({
         </div>
 
         {/* 右：同花顺题材归因 + 连板龙头（自动标注联播主线与重点关注） */}
-        <div className="p-3.5">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="text-ui-caption font-semibold text-ink-2">同花顺强势题材归因</span>
-            <span className="text-ui-caption-sm text-ink-4">带「联播」标签可点看政策证据</span>
+        <div className="p-4">
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <span className="text-ui-body-sm font-semibold text-ink-2">同花顺强势题材归因</span>
+            <span className="text-ui-caption text-ink-4">带「联播」标签可点看政策证据</span>
           </div>
           {hotThemes.length > 0 && (
             <div className="mb-3 flex flex-wrap gap-1.5">
@@ -260,15 +260,15 @@ export function MarketSignalsPanel({
           )}
           {leaders.length > 0 && (
             <div className="space-y-1.5">
-              <div className="text-ui-caption-sm font-medium text-ink-3">高标与封单龙头</div>
+              <div className="text-ui-caption font-medium text-ink-3">高标与封单龙头</div>
               {leaders.slice(0, 4).map((l) => (
                 <div
                   key={l.code}
-                  className="flex items-center justify-between gap-2 rounded-control bg-well px-2.5 py-1.5 text-ui-caption"
+                  className="flex items-center justify-between gap-2 rounded-control bg-well px-3 py-2 text-ui-label"
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <span className="font-semibold text-ink">{l.name}</span>
-                    <span className="font-mono text-ui-caption-sm text-ink-4">{l.code}</span>
+                    <span className="font-mono text-ui-caption text-ink-4">{l.code}</span>
                     <Badge tone={l.limitDays >= 3 ? "hot" : "amber"}>{l.limitDays}板</Badge>
                     {l.inFocusReport && <Badge tone="hot">重点关注</Badge>}
                     {(l.xwlb7dCount ?? 0) > 0 && l.xwlbSlug && (
@@ -276,9 +276,9 @@ export function MarketSignalsPanel({
                         <Badge tone="accent">联播·{l.xwlbSectorName}({l.xwlb7dCount})</Badge>
                       </IntentLink>
                     )}
-                    {l.reason && <span className="truncate text-ui-caption-sm text-ink-3">{l.reason}</span>}
+                    {l.reason && <span className="truncate text-ui-caption text-ink-3">{l.reason}</span>}
                   </div>
-                  <div className="shrink-0 font-mono text-ui-caption-sm text-ink-3">
+                  <div className="shrink-0 font-mono text-ui-caption text-ink-3">
                     {l.sealFundYi > 0 ? `封${l.sealFundYi.toFixed(1)}亿` : l.firstSeal}
                   </div>
                 </div>

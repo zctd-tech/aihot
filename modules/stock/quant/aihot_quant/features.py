@@ -33,8 +33,10 @@ FEATURE_COLUMNS: tuple[str, ...] = (
     "std_5d", "std_10d", "std_20d", "pos_20d", "pos_60d", "amp_1d", "amp_5d",
     # Volume & VWAP microstructure
     "vol_ratio_5d", "vol_ratio_20d", "vwap_close_gap", "amt_log", "pv_corr_10d",
-    # Valuation & market structure
-    "turnover_rate", "signed_log_pe", "signed_log_pb", "log_mcap",
+    # Valuation & market structure (point-in-time baostock PE/PB/PS/turn)
+    "turnover_rate", "signed_log_pe", "signed_log_pb", "signed_log_ps", "log_mcap",
+    # Chip distribution CYQ (a-stock-data §4.6)
+    "cyq_profit_ratio", "cyq_cost_gap", "cyq_concentration_90",
     # Intraday 5-minute path features
     "intraday_pm_strength", "late_vol_ratio", "intraday_range",
     # Point-in-time sentiment (temporal-news-v2)
@@ -151,13 +153,31 @@ def build_feature_panel(
                 lambda inst, c=col: float(sentiment_snapshot.get(inst, {}).get(c, 0.0))
             )
 
+    # Ensure historical valuation & CYQ columns exist even on synthetic / legacy DataFrames
+    if "signed_log_ps" not in df.columns:
+        df["signed_log_ps"] = 0.0
+    if not {"cyq_profit_ratio", "cyq_cost_gap", "cyq_concentration_90"}.issubset(df.columns):
+        from aihot_quant.market import attach_cyq_features
+
+        df = pd.concat(
+            [attach_cyq_features(sub) for _, sub in df.groupby("instrument", sort=False)],
+            ignore_index=True,
+        )
+        g = df.groupby("instrument", sort=False)
+
     # Strict T+1 VWAP label: predict on D -> buy VWAP on D+1 -> sell VWAP on D+2
     buy_vwap = g["vwap"].shift(-1)
     sell_vwap = g["vwap"].shift(-2)
     buy_locked = g["is_limit_up_locked"].shift(-1).astype("boolean").fillna(False).to_numpy(dtype=bool)
     sell_locked = g["is_limit_down_locked"].shift(-2).astype("boolean").fillna(False).to_numpy(dtype=bool)
+    if "tradestatus" in df.columns:
+        buy_susp = (g["tradestatus"].shift(-1).fillna(1).to_numpy(dtype=float) == 0)
+        sell_susp = (g["tradestatus"].shift(-2).fillna(1).to_numpy(dtype=float) == 0)
+    else:
+        buy_susp = np.zeros(len(df), dtype=bool)
+        sell_susp = np.zeros(len(df), dtype=bool)
     raw_ret = sell_vwap / (buy_vwap + eps) - 1.0
-    raw_ret = raw_ret.where((buy_vwap > 0) & (sell_vwap > 0) & (~buy_locked) & (~sell_locked))
+    raw_ret = raw_ret.where((buy_vwap > 0) & (sell_vwap > 0) & (~buy_locked) & (~sell_locked) & (~buy_susp) & (~sell_susp))
     df["label_raw_ret"] = raw_ret
     # Cross-sectional market excess return
     mkt_mean = df.groupby("trade_date")["label_raw_ret"].transform("mean")

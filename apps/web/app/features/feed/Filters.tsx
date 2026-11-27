@@ -56,7 +56,7 @@ export function CategoryTabs({ base, category, channel = "all", layoutId, classN
  * The phone bar of 精选 and 全部: the brand, the 精选 | 全部 switch (a filter in use carries over), and
  * buttons for the filter sheet and search.
  */
-export function FeedBar({ base, category, channel }: { base: "/" | "/all"; category: CategoryKey | null; channel: ChannelKey }) {
+export function FeedBar({ base, category, channel }: { base: "/featured" | "/all"; category: CategoryKey | null; channel: ChannelKey }) {
   const [params] = useSearchParams();
   const [sheet, setSheet] = useState(false);
   const scope = (to: string) => {
@@ -69,7 +69,7 @@ export function FeedBar({ base, category, channel }: { base: "/" | "/all"; categ
       <PhoneBar
         leading={
           <Link to="/" aria-label={`${SITE.name} 首页`} className="flex h-11 items-center pl-2.5 pr-2 text-ink">
-            <Wordmark size={17} />
+            <Wordmark size={18} />
           </Link>
         }
         center={
@@ -77,9 +77,9 @@ export function FeedBar({ base, category, channel }: { base: "/" | "/all"; categ
             size="sm"
             layoutId="feed-scope"
             label="看精选或全部"
-            active={base === "/" ? "featured" : "all"}
+            active={base === "/featured" ? "featured" : "all"}
             items={[
-              { key: "featured", label: "精选", ...scope("/"), resetScroll: true, prefetchOnPress: true },
+              { key: "featured", label: "精选", ...scope("/featured"), resetScroll: true, prefetchOnPress: true },
               { key: "all", label: "全部", ...scope("/all"), resetScroll: true, prefetchOnPress: true },
             ]}
           />
