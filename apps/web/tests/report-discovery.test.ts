@@ -7,7 +7,14 @@ import { MCP_TOOL_NAMES } from '@aihot/contracts/mcp';
 import { fakeApi, startWebServer, type WebServer } from './web-server.ts';
 
 let web: WebServer;
-const api = fakeApi((url) => (url.pathname === '/api/health' ? { ok: true } : undefined));
+const stockRequests: string[] = [];
+const api = fakeApi((url) => {
+  if (url.pathname === '/api/health') return { ok: true };
+  if (url.pathname.startsWith('/api/stock/')) {
+    stockRequests.push(url.pathname);
+    return { today: '2026-11-30', currentPeriodKey: '2026-11', edition: null, index: [], trend: [] };
+  }
+});
 before(async () => { web = await startWebServer(api); });
 after(() => web.stop());
 
@@ -23,3 +30,22 @@ for (const [tab, names] of [
     for (const name of names) assert.ok(panel.includes(name), `${tab} panel omits ${name}`);
   });
 }
+
+test('stock review navigation loads the requested period, including archived editions', async () => {
+  for (const path of ['/stock/daily', '/stock/weekly', '/stock/monthly', '/stock/weekly/2026-W48', '/stock/monthly/2026-11']) {
+    const response = await fetch(`${web.origin}${path}.data`);
+    assert.equal(response.status, 200, web.logs());
+    await response.text();
+    assert.equal(stockRequests.at(-1), `/api${path}`);
+  }
+});
+
+test('stock review documents name the selected period even when no edition has been published', async () => {
+  for (const [kind, label] of [['daily', '日报'], ['weekly', '周报'], ['monthly', '月报']]) {
+    const response = await fetch(`${web.origin}/stock/${kind}`);
+    assert.equal(response.status, 200, web.logs());
+    const html = cheerio.load(await response.text());
+    assert.ok(html('title').text().includes(`股市复盘 · ${label}`));
+    assert.ok(html('body').text().includes(`暂未出刊《股市复盘 · ${label}》`));
+  }
+});

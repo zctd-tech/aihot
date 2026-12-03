@@ -15,7 +15,7 @@ import {
 
 export { listDistilledInsights, type DistilledInsightView } from "./review-insights-service.ts";
 
-export const INVESTMENT_REVIEW_PROMPT_VERSION = "stock-investment-review-v2";
+export const INVESTMENT_REVIEW_PROMPT_VERSION = "stock-investment-review-v3";
 
 export interface DecisionLogInput {
   decisionKey: string;
@@ -46,10 +46,37 @@ export interface InvestmentLesson {
   ruleUpdate: string;
 }
 
-const DailyReviewSchema = z.object({
+const DailyReviewBodySchema = z.object({
   headline: z.string().min(6),
   daily_review_md: z.string().min(20),
   insights_md: z.string().min(20),
+  decision_reflections: z.array(
+    z.object({
+      decision_key: z.string(),
+      reflection: z.string(),
+    }),
+  ).default([]),
+});
+
+/** 归一化模型输出的置信度：支持小数、>0.95、百分制（如 98 / "95%"）并自动 clamp 到 [0.4, 0.95]。 */
+export function normalizeInsightConfidence(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  let num: number;
+  if (typeof value === "number") {
+    num = value;
+  } else if (typeof value === "string") {
+    const cleaned = value.trim().replace(/%$/, "").trim();
+    if (!cleaned) return undefined;
+    num = Number(cleaned);
+  } else {
+    return undefined;
+  }
+  if (!Number.isFinite(num)) return undefined;
+  if (num > 1) num = num / 100;
+  return Number(Math.max(0.4, Math.min(0.95, num)).toFixed(4));
+}
+
+export const DailyReviewInsightsSchema = z.object({
   lessons: z.array(
     z.object({
       tag: z.string().min(1),
@@ -66,16 +93,14 @@ const DailyReviewSchema = z.object({
       summary: z.string().min(6),
       action_rule: z.string().min(4),
       applies_to: z.enum(["BUY", "SELL", "HOLD", "RISK", "ALL"]).default("ALL"),
-      confidence: z.number().min(0.4).max(0.95).optional(),
+      confidence: z
+        .union([z.number(), z.string()])
+        .nullable()
+        .optional()
+        .transform((v) => normalizeInsightConfidence(v)),
     }),
   ).default([]),
   next_day_focus: z.array(z.string()).default([]),
-  decision_reflections: z.array(
-    z.object({
-      decision_key: z.string(),
-      reflection: z.string(),
-    }),
-  ).default([]),
 });
 
 /** 幂等写入或更新单条投资决策档案，确保每一笔买/卖/持有/风控拦截都可追溯学习。 */
@@ -150,7 +175,8 @@ export async function syncDecisionOutcomesFromLedger(): Promise<number> {
 }
 
 /**
- * 每日投资数据总结、复盘与投资心得生成（调用 Qwen `stockReview` 能力，完整记账）。
+ * 每日投资数据总结、复盘与投资心得生成（`stockReview` 能力，完整记账）。
+ * 拆成两次模型调用：第一次出复盘正文，第二次基于正文沉淀教训与心得规则，避免单次长 JSON 超输出预算被截断。
  */
 export async function generateDailyInvestmentReview(opts: {
   reviewDate?: string;
@@ -246,6 +272,7 @@ export async function generateDailyInvestmentReview(opts: {
   let headline = `${reviewDate} 投资复盘：总权益 ¥${dataSummary.totalEquity.toFixed(2)}，记录 ${dayDecisions.length} 项决策`;
   let dailyReviewMd = "";
   let insightsMd = "";
+  let decisionReflections: Array<{ decision_key: string; reflection: string }> = [];
   let lessons: InvestmentLesson[] = [];
   let distilledInputs: DistilledInsightInput[] = [];
   let nextDayFocus: string[] = [];
@@ -256,34 +283,14 @@ export async function generateDailyInvestmentReview(opts: {
         capability: "stockReview",
         purpose: "stock_daily_investment_review",
         subject: `investment_review:${reviewDate}`,
-        promptVersion: INVESTMENT_REVIEW_PROMPT_VERSION,
+        promptVersion: `${INVESTMENT_REVIEW_PROMPT_VERSION}-body`,
         system:
-          "你是资深 A 股量化交易员与投资复盘教练。请客观、犀利、不粉饰错误地复盘当日投资数据、长期跟踪标的（含持有中与卖后追踪验证）与全部决策，并将真正可复用、可落地到下一阶段开放验证（买点准入、卖点离场、持仓跟踪与仓位风控）的复盘心得沉淀进长期心得库，严格输出 JSON。",
-        user: `请基于以下【当日投资数据、量化排名、持仓与卖后长期跟踪档案、全部投资决策档案、风控拦截、历史心得与已沉淀复盘心得库】，撰写今日投资复盘与投资心得，并更新可长期沉淀给「开放验证」直接执行的复盘心得库，严格输出 JSON：
+          "你是资深 A 股量化交易员与投资复盘教练。请客观、犀利、不粉饰错误地复盘当日投资数据、长期跟踪标的（含持有中与卖后追踪验证）与全部决策，严格输出 JSON。",
+        user: `请基于以下【当日投资数据、量化排名、持仓与卖后长期跟踪档案、全部投资决策档案与风控拦截】，撰写今日投资复盘正文，严格输出 JSON：
 {
   "headline": "35字内核心复盘标题（点出市场温度、操作纪律与盈亏/风控焦点）",
   "daily_review_md": "结构化 Markdown 每日复盘（含：一、今日投资数据与仓位体检；二、持有中与已卖出标的长期跟踪复盘（结合板块、新闻联播与买卖后走势验证）；三、逐笔决策质量剖析与因子一致性检验）",
   "insights_md": "深度投资心得（200-450字，结合今日真实盘面、卖后验证与纪律执行，写给投资者复盘学习的干货认知）",
-  "lessons": [
-    {
-      "tag": "仓位管理 | 情绪周期 | 风控纪律 | 量化因子 | 择时执行 | 长期跟踪",
-      "title": "简短心得标题",
-      "detail": "具体观察与原因剖析",
-      "rule_update": "可沉淀为下一交易日规则或检查项的具体动作"
-    }
-  ],
-  "distilled_insights": [
-    {
-      "insight_key": "可选：若本次复盘再次印证或修正了【已沉淀复盘心得库】里的某条心得，请原样填入其 insight_key 以完成强化沉淀；全新心得留空",
-      "category": "买点纪律 | 卖点纪律 | 仓位管理 | 风控纪律 | 情绪周期 | 量化因子 | 长期跟踪",
-      "title": "18字内精炼可复用心得标题",
-      "summary": "60字内提炼的底层经验与适用场景",
-      "action_rule": "60字内给「开放验证」AI 交易计划与准入裁决直接执行的硬规则或检查项",
-      "applies_to": "BUY | SELL | HOLD | RISK | ALL",
-      "confidence": 0.78
-    }
-  ],
-  "next_day_focus": ["明日重点观察项1", "明日重点观察项2", "明日重点观察项3"],
   "decision_reflections": [
     { "decision_key": "对应决策的 decision_key", "reflection": "针对该笔决策的简短复盘点评（40字内）" }
   ]
@@ -336,7 +343,69 @@ ${JSON.stringify(
 ${JSON.stringify(dayDecisions.slice(0, 15), null, 2)}
 
 【股市日报大势参考】
-${JSON.stringify(dailyEd ?? {}, null, 2)}
+${JSON.stringify(dailyEd ?? {}, null, 2)}`,
+        schema: DailyReviewBodySchema,
+        maxTokens: 8192,
+        temperature: 0.25,
+        attemptTag: opts.attemptTag,
+      });
+
+      modelUsed = res.model;
+      headline = res.data.headline.trim();
+      dailyReviewMd = res.data.daily_review_md.trim();
+      insightsMd = res.data.insights_md.trim();
+      decisionReflections = res.data.decision_reflections;
+
+      for (const ref of decisionReflections) {
+        if (!ref.decision_key || !ref.reflection) continue;
+        await sql`
+          UPDATE stock_decision_logs
+          SET post_reflection = ${ref.reflection}, updated_at = now()
+          WHERE decision_key = ${ref.decision_key}
+        `;
+      }
+    } catch (err) {
+      console.warn("[stock/journal] daily review body call fell back to deterministic summary:", err instanceof Error ? err.message : String(err));
+    }
+
+    if (dailyReviewMd) {
+      try {
+        const res = await runStockChatJson({
+          capability: "stockReview",
+          purpose: "stock_daily_investment_review",
+          subject: `investment_review_insights:${reviewDate}`,
+          promptVersion: `${INVESTMENT_REVIEW_PROMPT_VERSION}-insights`,
+          system:
+            "你是资深 A 股量化交易员与投资复盘教练。你刚刚已经完成了今日投资复盘的前半段正文，现在请直接承接你上一步的生成结果继续续写后半段（提炼可复用教训、沉淀长期复盘心得库、列出明日重点观察项），保持观点、数据与结论与前半段严格一致，不要重复输出前半段字段，严格输出 JSON。",
+          user: `以下是你上一步刚刚生成的【今日复盘前半段结果】，请直接在此基础上续写后半段 JSON（lessons、distilled_insights、next_day_focus），将真正可落地到下一阶段开放验证（买点准入、卖点离场、持仓跟踪与仓位风控）的复盘心得沉淀进长期心得库，严格输出 JSON：
+{
+  "lessons": [
+    {
+      "tag": "仓位管理 | 情绪周期 | 风控纪律 | 量化因子 | 择时执行 | 长期跟踪",
+      "title": "简短心得标题",
+      "detail": "具体观察与原因剖析",
+      "rule_update": "可沉淀为下一交易日规则或检查项的具体动作"
+    }
+  ],
+  "distilled_insights": [
+    {
+      "insight_key": "可选：若本次复盘再次印证或修正了【已沉淀复盘心得库】里的某条心得，请原样填入其 insight_key 以完成强化沉淀；全新心得留空",
+      "category": "买点纪律 | 卖点纪律 | 仓位管理 | 风控纪律 | 情绪周期 | 量化因子 | 长期跟踪",
+      "title": "18字内精炼可复用心得标题",
+      "summary": "60字内提炼的底层经验与适用场景",
+      "action_rule": "60字内给「开放验证」AI 交易计划与准入裁决直接执行的硬规则或检查项",
+      "applies_to": "BUY | SELL | HOLD | RISK | ALL",
+      "confidence": 0.78
+    }
+  ],
+  "next_day_focus": ["明日重点观察项1", "明日重点观察项2", "明日重点观察项3"]
+}
+
+【上一步已生成的今日复盘前半段（请承接此内容续写）】
+${JSON.stringify({ headline, daily_review_md: dailyReviewMd, insights_md: insightsMd, decision_reflections: decisionReflections }, null, 2)}
+
+【当日投资数据汇总】
+${JSON.stringify(dataSummary, null, 2)}
 
 【已沉淀的长期复盘心得库（请在此基础上强化、迭代或补充新心得，避免重复造词）】
 ${JSON.stringify(
@@ -357,43 +426,32 @@ ${JSON.stringify(
 
 【最近历史复盘（用于连续进化，避免重复废话）】
 ${JSON.stringify(prevReviews, null, 2)}`,
-        schema: DailyReviewSchema,
-        maxTokens: 8192,
-        temperature: 0.25,
-        attemptTag: opts.attemptTag,
-      });
+          schema: DailyReviewInsightsSchema,
+          maxTokens: 6144,
+          temperature: 0.25,
+          attemptTag: opts.attemptTag,
+        });
 
-      modelUsed = res.model;
-      headline = res.data.headline.trim();
-      dailyReviewMd = res.data.daily_review_md.trim();
-      insightsMd = res.data.insights_md.trim();
-      lessons = res.data.lessons.slice(0, 5).map((l) => ({
-        tag: l.tag,
-        title: l.title,
-        detail: l.detail,
-        ruleUpdate: l.rule_update,
-      }));
-      distilledInputs = res.data.distilled_insights.slice(0, 5).map((d) => ({
-        insightKey: d.insight_key,
-        category: d.category,
-        title: d.title,
-        summary: d.summary,
-        actionRule: d.action_rule,
-        appliesTo: d.applies_to,
-        confidence: d.confidence,
-      }));
-      nextDayFocus = res.data.next_day_focus.slice(0, 5);
-
-      for (const ref of res.data.decision_reflections) {
-        if (!ref.decision_key || !ref.reflection) continue;
-        await sql`
-          UPDATE stock_decision_logs
-          SET post_reflection = ${ref.reflection}, updated_at = now()
-          WHERE decision_key = ${ref.decision_key}
-        `;
+        if (res.model !== modelUsed) modelUsed = `${modelUsed} + ${res.model}`;
+        lessons = res.data.lessons.slice(0, 5).map((l) => ({
+          tag: l.tag,
+          title: l.title,
+          detail: l.detail,
+          ruleUpdate: l.rule_update,
+        }));
+        distilledInputs = res.data.distilled_insights.slice(0, 5).map((d) => ({
+          insightKey: d.insight_key,
+          category: d.category,
+          title: d.title,
+          summary: d.summary,
+          actionRule: d.action_rule,
+          appliesTo: d.applies_to,
+          confidence: d.confidence,
+        }));
+        nextDayFocus = res.data.next_day_focus.slice(0, 5);
+      } catch (err) {
+        console.warn("[stock/journal] daily review insights call fell back to deterministic lessons:", err instanceof Error ? err.message : String(err));
       }
-    } catch (err) {
-      console.warn("[stock/journal] Qwen daily review fell back to deterministic summary:", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -407,6 +465,9 @@ ${JSON.stringify(prevReviews, null, 2)}`,
       `- 本周期共记录 **${dayDecisions.length}** 条结构化投资决策（其中风控拦截 ${dataSummary.riskBlocksCount} 条），全部证据快照已永久留档供回溯学习。`,
     ].join("\n");
     insightsMd = `在风险温度 ${dataSummary.riskAppetiteScore}/100 的市场环境下，坚持「量化横截面排序 + Qwen Jev 概率决策 + 四层确定性风控」的解耦原则，比盲目追逐情绪波动更重要。低温度区主动控仓保护本金，待风险温度回升至 50 以上且政策×资金共振增强时再逐步放大敞口。`;
+  }
+
+  if (lessons.length === 0) {
     lessons = [
       {
         tag: "仓位管理",
@@ -421,6 +482,9 @@ ${JSON.stringify(prevReviews, null, 2)}`,
         ruleUpdate: "坚持每笔闭环卖出后对照原 Evidence 快照核查因子是否如期兑现。",
       },
     ];
+  }
+
+  if (nextDayFocus.length === 0) {
     nextDayFocus = [
       "观察大盘风险偏好温度是否脱离冰点区间并伴随涨停晋级率回升",
       "跟踪量化 Top5 候选在次日早盘/午后盘口的真实承接强度",

@@ -136,7 +136,7 @@ const ENGINE_TABS: Tab[] = [
   { key: "me", to: "/more", label: "我的", icon: IconUser },
 ];
 
-/** The phone H5 tab bar: strictly A股, 复盘, 新闻联播, 精选, 独开. */
+/** The phone H5 tab bar: strictly A股, 复盘, 新闻联播, AI, 独开. */
 export function tabs(): Tab[] {
   const moduleTabs = webModules().flatMap((m) => m.tabs ?? []);
   const stockTab = moduleTabs.find((t) => t.key === "stock");
@@ -144,6 +144,7 @@ export function tabs(): Tab[] {
   const xwlbTab = moduleTabs.find((t) => t.key === "stock-xwlb");
   const featuredTab: Tab = {
     ...ENGINE_TABS[0]!,
+    label: "AI",
     covers: ["/all", "/hot", "/daily", "/weekly", "/monthly", "/topics", "/starred"],
   };
   const indieTab = moduleTabs.find((t) => t.key === "indie");

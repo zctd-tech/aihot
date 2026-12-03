@@ -22,6 +22,7 @@ export async function notifyGeminiDeepSeekFallback(opts: {
   purpose: string;
   subject: string;
   primaryService?: string;
+  primaryModel?: string;
   success: boolean;
   errors: string[];
 }): Promise<void> {
@@ -53,8 +54,9 @@ export async function notifyGeminiDeepSeekFallback(opts: {
   if (!decision.shouldSend) return;
 
   const isKimi = opts.primaryService === "kimi";
+  const kimiModelLabel = opts.primaryModel?.trim() || "k3";
   const headline = isKimi
-    ? `Kimi（k3.1-pro）近 15 分钟内已累计降级 ${decision.count} 次，当前已切换至 DeepSeek（deepseek-flash）。`
+    ? `Kimi（${kimiModelLabel}）近 15 分钟内已累计降级 ${decision.count} 次，当前已切换至 DeepSeek（deepseek-flash）。`
     : `Gemini 4 Neon 近 15 分钟内已累计降级 ${decision.count} 次，当前已切换至 DeepSeek（deepseek-flash）。`;
   const errorLabel = isKimi ? "Kimi" : "Gemini";
   const lines = [

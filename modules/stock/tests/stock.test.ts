@@ -26,13 +26,20 @@ import {
 import { parseChinaBondHtml, parseMacroCalendarItems, parseSinaA50Text } from "../backend/macro-fetcher.ts";
 import { computeChipDistribution, parseThsEpsHtml } from "../backend/fundamentals-fetcher.ts";
 import { computeWaveFishScore, parseSseFeedHtml, parseSseTimeText } from "../backend/sentiment-wave-fetcher.ts";
-import { generateDailyInvestmentReview, listDistilledInsights, queryDecisionLogs } from "../backend/investment-journal-service.ts";
+import {
+  DailyReviewInsightsSchema,
+  generateDailyInvestmentReview,
+  listDistilledInsights,
+  normalizeInsightConfidence,
+  queryDecisionLogs,
+} from "../backend/investment-journal-service.ts";
 import { getTrackingDashboardData, runLongTermTrackingUpdate } from "../backend/position-tracking-service.ts";
 import { dueStockMonthly, dueStockWeekly } from "../backend/period-edition-service.ts";
 import { generateEvidenceFrozenTradePlan, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
 import { evaluateCandidatesWithQwenJev, parseNoulBool, resolveSystemOneUrl } from "../backend/qwen-decision-client.ts";
 import { splitManualXwlbText } from "../backend/xwlb-fetcher.ts";
 import { shouldTriggerXwlbAnalysis } from "../backend/xwlb-service.ts";
+import { parseMarkdownBlocks, parseTableSeparator, splitTableRow, visibleCellLength } from "../web/components/markdown-parser.ts";
 
 before(async () => {
   installModules([stockServerModule]);
@@ -1081,4 +1088,109 @@ test("CLS telegraph upsert syncs post-publish level upgrades (C -> B -> A) and p
     (config as { modelCallsEnabled: boolean }).modelCallsEnabled = prevModelCalls;
     await sql`DELETE FROM stock_telegraphs WHERE id = 900102`;
   }
+});
+
+test("DailyReviewInsightsSchema normalizes and clamps out-of-range or percentage confidence without rejecting payload", () => {
+  assert.equal(normalizeInsightConfidence(0.98), 0.95);
+  assert.equal(normalizeInsightConfidence(1.0), 0.95);
+  assert.equal(normalizeInsightConfidence(0.2), 0.4);
+  assert.equal(normalizeInsightConfidence(0.78), 0.78);
+  assert.equal(normalizeInsightConfidence(98), 0.95);
+  assert.equal(normalizeInsightConfidence(85), 0.85);
+  assert.equal(normalizeInsightConfidence("95%"), 0.95);
+  assert.equal(normalizeInsightConfidence("72%"), 0.72);
+  assert.equal(normalizeInsightConfidence("N/A"), undefined);
+  assert.equal(normalizeInsightConfidence(null), undefined);
+
+  const parsed = DailyReviewInsightsSchema.parse({
+    lessons: [],
+    distilled_insights: [
+      {
+        category: "风控纪律",
+        title: "冰点期严格控仓",
+        summary: "大盘情绪冰点时控制总仓位上限避免回撤扩大。",
+        action_rule: "风险温度低于25时总仓位不超过20%",
+        applies_to: "RISK",
+        confidence: 0.98,
+      },
+      {
+        category: "买点纪律",
+        title: "量化排序共振优先",
+        summary: "优先选择政策与资金双共振的量化高分标的。",
+        action_rule: "无共振信号时放弃追高买入",
+        applies_to: "BUY",
+        confidence: "92%",
+      },
+      {
+        category: "卖点纪律",
+        title: "跌破保护线果断止损",
+        summary: "持仓跌破预设止损线且排名滑落时执行纪律离场。",
+        action_rule: "触发退仓保护线次日竞价或开盘卖出",
+        applies_to: "SELL",
+        confidence: 100,
+      },
+    ],
+    next_day_focus: ["观察风险温度变化"],
+  });
+
+  assert.equal(parsed.distilled_insights[0]?.confidence, 0.95);
+  assert.equal(parsed.distilled_insights[1]?.confidence, 0.92);
+  assert.equal(parsed.distilled_insights[2]?.confidence, 0.95);
+});
+
+test("stock markdown parser handles GFM tables, nested lists, blockquotes, and code blocks", () => {
+  const md = [
+    "## 二、持有中与已卖出标的长期跟踪复盘",
+    "",
+    "### 持有中（3 只，全部贴成本）",
+    "",
+    "|标的|板块|成本|现价|浮盈|跟踪结论|",
+    "|---|---|---:|:---:|---|---|",
+    "|宝钢股份|钢铁|6.02|6.10|+1.33%|排名由 #1/#2 回落，**单票 30% 超配待减**|",
+    "|中国交建|一带一路|5.92|5.95|+0.51%|板块资金流缺失\\|待观察|",
+    "",
+    "- **因子一致性检验**：",
+    "  - 长安汽车：量化 #9，**一致**",
+    "",
+    "> 纪律提示：现金垫低于 15% 时冻结新开仓。",
+    "",
+    "---",
+    "",
+    "```json",
+    "{\"ok\":true}",
+    "```",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks[0]?.type, "heading");
+  assert.equal(blocks[1]?.type, "heading");
+
+  const table = blocks[2];
+  assert.equal(table?.type, "table");
+  if (table?.type === "table") {
+    assert.deepEqual(table.headers, ["标的", "板块", "成本", "现价", "浮盈", "跟踪结论"]);
+    assert.deepEqual(table.alignments, ["left", "left", "right", "center", "left", "left"]);
+    assert.equal(table.rows.length, 2);
+    assert.equal(table.rows[0]?.[0], "宝钢股份");
+    assert.equal(table.rows[0]?.[5], "排名由 #1/#2 回落，**单票 30% 超配待减**");
+    assert.equal(table.rows[1]?.[5], "板块资金流缺失|待观察");
+  }
+
+  assert.equal(blocks[3]?.type, "unordered-item");
+  assert.equal(blocks[4]?.type, "unordered-item");
+  if (blocks[4]?.type === "unordered-item") {
+    assert.equal(blocks[4].indent, 2);
+  }
+  assert.equal(blocks[5]?.type, "blockquote");
+  assert.equal(blocks[6]?.type, "hr");
+  assert.equal(blocks[7]?.type, "code");
+
+  // Single pipe line without separator must remain a paragraph
+  const nonTable = parseMarkdownBlocks("宝钢股份|钢铁|6.02");
+  assert.equal(nonTable[0]?.type, "paragraph");
+
+  assert.deepEqual(splitTableRow("| a | b |"), ["a", "b"]);
+  assert.equal(parseTableSeparator("|---|---|---|", 2), null);
+  assert.equal(visibleCellLength("**宝钢股份**"), 4);
+  assert.equal(visibleCellLength("[详情](https://example.com)"), 2);
 });

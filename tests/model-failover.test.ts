@@ -326,6 +326,28 @@ fs.appendFileSync(process.env.AIHOT_TEST_ALERT_OUT, process.argv[2] + "\\n---\\n
     const afterTruncated = await chatJson(kimiRequest("truncated"));
     assert.equal(afterTruncated.model, "deepseek-flash");
     assert.equal(afterTruncated.data.value, "deepseek-last");
+
+    // Kimi 3 (primary preset) sends model="k3", temperature=1, and reports Kimi（k3） in WeChat alerts.
+    await sql`DELETE FROM settings WHERE key = 'model.gemini.deepseek-fallback-notice'`;
+    await rm(alertFile, { force: true });
+    kimiMode = "ok";
+    const kimi3Request = (name: string) => ({
+      model: "kimi-3", purpose: "summarize_article", subject: `failover:${T}:kimi3-${name}`,
+      promptVersion: "failover-test", system: "Return the requested value.", user: `${T}:kimi3-${name}`,
+      schema: z.object({ value: z.string() }),
+    });
+    const k3Primary = await chatJson(kimi3Request("primary"));
+    assert.equal(k3Primary.model, "kimi-3");
+    assert.equal(k3Primary.data.value, "kimi-ok");
+    assert.equal((lastKimiBody as Record<string, unknown> | null)?.model, "k3");
+    assert.equal((lastKimiBody as Record<string, unknown> | null)?.temperature, 1);
+
+    kimiMode = "fail";
+    assert.equal((await chatJson(kimi3Request("deepseek-1"))).model, "deepseek-flash");
+    assert.equal((await chatJson(kimi3Request("deepseek-2"))).model, "deepseek-flash");
+    assert.equal((await chatJson(kimi3Request("deepseek-3"))).model, "deepseek-flash");
+    const k3Alert = await readFile(alertFile, "utf8");
+    assert.match(k3Alert, /Kimi（k3）近 15 分钟内已累计降级 3 次/);
   } finally {
     for (const name of names) {
       const value = saved[name];

@@ -5,7 +5,7 @@
 import type { ModelPreset } from "@aihot/contracts/site-config";
 export type { ModelPreset } from "@aihot/contracts/site-config";
 
-const PRIMARY_MODEL = "kimi-3.1-pro";
+const PRIMARY_MODEL = "kimi-3";
 const DEFAULT_CHAIN_CAPABILITIES = [
   "prefilter", "score", "understand", "summarize", "wording", "structure", "group", "groupReview",
   "digest", "report", "translate", "feedback", "stockTelegraph", "stockXwlb", "stockReport", "stockDaily",
@@ -25,6 +25,11 @@ export const PRESETS: Record<string, ModelPreset> = {
     service: "zhipu", model: "glm-5.3-flash", baseUrlEnv: "ZHIPU_BASE_URL", apiKeyEnv: "ZHIPU_API_KEY",
     extra: { thinking: { type: "enabled", clear_thinking: false }, reasoning_effort: "high", top_p: 0.95 }, jsonMode: true, vision: true,
     scoreCall: { temperature: 1, maxTokens: 65_536, timeoutMs: 180_000 },
+  },
+  "kimi-3": {
+    service: "kimi", model: "k3", baseUrlEnv: "KIMI_BASE_URL", apiKeyEnv: "KIMI_API_KEY",
+    extra: { temperature: 1 }, reasoningTokens: 16000, jsonMode: true,
+    fallbackChain: ["deepseek-flash"],
   },
   "kimi-3.1-pro": {
     service: "kimi", model: "k3.1-pro", baseUrlEnv: "KIMI_BASE_URL", apiKeyEnv: "KIMI_API_KEY",

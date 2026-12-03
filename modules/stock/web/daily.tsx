@@ -3,7 +3,7 @@ import { Link, useLoaderData, useNavigate } from "react-router";
 import { beijingWeekday, isoWeekRange } from "@aihot/contracts/time";
 import { SITE } from "@aihot/site";
 import { Wordmark } from "@aihot/site/brand/Logo.tsx";
-import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
+import { cachedPage, loadOr404, pagePathname } from "@aihot/web/lib/api.server";
 import { monthDay } from "@aihot/web/lib/format";
 import { pageMeta } from "@aihot/web/lib/seo";
 import { BarButton, PhoneBar } from "@aihot/web/components/shell/PhoneBar";
@@ -95,13 +95,13 @@ interface UnifiedLoaderPayload {
 }
 
 export async function loader({ request, params }: { request: Request; params: { date?: string; key?: string } }) {
-  const url = new URL(request.url);
-  const kind = kindFromPathname(url.pathname);
+  const { searchParams } = new URL(request.url);
+  const kind = kindFromPathname(pagePathname(request));
 
   let payload: Omit<UnifiedLoaderPayload, "quotes">;
 
   if (kind === "daily") {
-    const dateParam = params.date || url.searchParams.get("date");
+    const dateParam = params.date || searchParams.get("date");
     const apiPath = dateParam ? `/api/stock/daily/${encodeURIComponent(dateParam)}` : "/api/stock/daily";
     const page = await loadOr404<DailyEditionPageResponse>(apiPath, { signal: request.signal });
     payload = {
@@ -148,7 +148,7 @@ export async function loader({ request, params }: { request: Request; params: { 
       relatedStocks: page.relatedStocks ?? [],
     };
   } else {
-    const keyParam = params.key || url.searchParams.get("key");
+    const keyParam = params.key || searchParams.get("key");
     const apiPath = keyParam
       ? `/api/stock/${kind}/${encodeURIComponent(keyParam)}`
       : `/api/stock/${kind}`;
@@ -209,10 +209,10 @@ export async function loader({ request, params }: { request: Request; params: { 
   return cachedPage(60, { ...payload, quotes });
 }
 
-export function meta({ data }: { data?: UnifiedLoaderPayload }) {
-  const kind = data?.kind ?? "daily";
+export function meta({ loaderData }: { loaderData?: UnifiedLoaderPayload }) {
+  const kind = loaderData?.kind ?? "daily";
   const kindCn = STOCK_REVIEW_KIND_LABELS[kind];
-  const ed = data?.edition;
+  const ed = loaderData?.edition;
   return pageMeta({
     title: ed ? `股市复盘${kindCn} ${ed.key} · ${ed.title}` : `股市复盘 · ${kindCn}`,
     description: ed

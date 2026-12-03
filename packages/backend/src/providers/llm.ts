@@ -174,7 +174,11 @@ function chainContinues(spec: ModelSpec, error: unknown): boolean {
   return [401, 402, 403, 404, 429].includes(error.status ?? 0);
 }
 
-async function notifyChain(opts: { purpose: string; subject: string; primaryService: string }, success: boolean, errors: string[]) {
+async function notifyChain(
+  opts: { purpose: string; subject: string; primaryService: string; primaryModel?: string },
+  success: boolean,
+  errors: string[],
+) {
   try {
     await notifyGeminiDeepSeekFallback({ ...opts, success, errors });
   } catch (error) {
@@ -208,10 +212,14 @@ async function chatChain<S extends z.ZodType>(opts: ChatJsonOptions<S>, fallback
     const spec = MODELS[model]!;
     try {
       const result = await chatOnce({ ...opts, model }, true, fallbackFor);
-      if (spec.service === "deepseek") await notifyChain({ ...opts, primaryService: primary.service }, true, errors);
+      if (spec.service === "deepseek") {
+        await notifyChain({ ...opts, primaryService: primary.service, primaryModel: primary.model }, true, errors);
+      }
       return result;
     } catch (error) {
-      if (spec.service === "deepseek") await notifyChain({ ...opts, primaryService: primary.service }, false, errors);
+      if (spec.service === "deepseek") {
+        await notifyChain({ ...opts, primaryService: primary.service, primaryModel: primary.model }, false, errors);
+      }
       // A second unknown outcome may be billed too: do not buy another provider after it.
       if (failureKind(error) === "unknown") {
         unknownCount++;
