@@ -9,13 +9,16 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import requests
 
 from aihot_quant.backtest import audit_aihot_report_picks, run_t1_portfolio_backtest
 from aihot_quant.config import QuantConfig, SHANGHAI_TZ, normalize_instrument
 from aihot_quant.db import QuantDatabase
+from aihot_quant.corporate_actions import sync_paper_distributions
 from aihot_quant.execution import (
     evaluate_rolling_model_health,
     execute_paper_window,
+    mark_paper_positions,
     settle_fifo_realized_trades,
 )
 from aihot_quant.features import build_feature_panel, strategy_contract_hash
@@ -38,11 +41,26 @@ def _today_shanghai() -> date:
     return datetime.now(SHANGHAI_TZ).date()
 
 
-def _next_weekday(d: date) -> date:
-    nxt = d + timedelta(days=1)
-    while nxt.weekday() >= 5:
-        nxt += timedelta(days=1)
-    return nxt
+def _next_trading_date(d: date) -> date:
+    months: dict[tuple[int, int], dict[str, str]] = {}
+    for offset in range(1, 16):
+        candidate = d + timedelta(days=offset)
+        month = (candidate.year, candidate.month)
+        if month not in months:
+            response = requests.get(
+                "https://www.szse.cn/api/report/exchange/onepersistenthour/monthList",
+                params={"month": f"{month[0]}-{month[1]}"},
+                headers={"Referer": "https://www.szse.cn/", "User-Agent": "Mozilla/5.0"},
+                timeout=8,
+            )
+            response.raise_for_status()
+            months[month] = {str(row["jyrq"])[:10]: str(row["jybz"]) for row in response.json()["data"]}
+        flag = months[month].get(candidate.isoformat())
+        if flag not in {"0", "1"}:
+            raise ValueError(f"Trading calendar missing {candidate}")
+        if flag == "1":
+            return candidate
+    raise ValueError(f"No confirmed exchange session within 15 days of {d}")
 
 
 def _extra_codes_from_reports(db: QuantDatabase) -> list[tuple[str, str, str]]:
@@ -108,12 +126,14 @@ def cmd_train_and_rank(cfg: QuantConfig, db: QuantDatabase, force_train: bool = 
         lake = ParquetMarketLake(cfg)
         daily_df = lake.read_derived_daily()
         uni_df = lake.read_universe()
-        m5_df = lake.read_minute5_summary()
         sectors = {str(s["name"]): str(s["slug"]) for s in db.fetch_sectors_map()}
-        cutoff = datetime.now(SHANGHAI_TZ)
+        panel = build_feature_panel(daily_df)
+        pred_date = panel["trade_date"].max().date()
+        exec_date = _next_trading_date(pred_date)
+        cutoff = datetime.combine(pred_date, datetime.now(SHANGHAI_TZ).time(), tzinfo=SHANGHAI_TZ)
+        if pred_date < today:
+            cutoff = datetime.combine(pred_date, datetime.max.time(), tzinfo=SHANGHAI_TZ)
         sent_snap = build_point_in_time_sentiment_snapshot(db, uni_df, cutoff, sectors)
-
-        panel = build_feature_panel(daily_df, minute5_df=m5_df, sentiment_snapshot=sent_snap)
 
         version_ids: dict[str, int] = {}
         train_out: dict[str, Any] | None = None
@@ -138,13 +158,11 @@ def cmd_train_and_rank(cfg: QuantConfig, db: QuantDatabase, force_train: bool = 
         if ens_vid is None:
             with db.connect() as conn:
                 row = conn.execute(
-                    "SELECT id FROM stock_model_versions WHERE model_id = 'ENSEMBLE_FUSION' ORDER BY created_at DESC LIMIT 1"
+                    "SELECT id FROM stock_model_versions WHERE model_id = 'ENSEMBLE_FUSION' ORDER BY created_at DESC, id DESC LIMIT 1"
                 ).fetchone()
                 ens_vid = int(row["id"]) if row else 1
 
         pred = predict_latest_cross_section(cfg, panel, uni_df, sentiment_snapshot=sent_snap)
-        pred_date = date.fromisoformat(pred["predictionDate"])
-        exec_date = _next_weekday(pred_date)
         saved_ranks = db.save_prediction_ranks(
             model_version_id=ens_vid,
             model_id="ENSEMBLE_FUSION",
@@ -232,13 +250,13 @@ def cmd_train_and_rank(cfg: QuantConfig, db: QuantDatabase, force_train: bool = 
         raise
 
 
-def cmd_execute(cfg: QuantConfig, db: QuantDatabase, side: str, plan_id: str | None = None, plan_items_json: str | None = None) -> dict[str, Any]:
+def cmd_execute(cfg: QuantConfig, db: QuantDatabase, side: str, plan_id: str | None = None, plan_items_json: str | None = None, plan_cap: float | None = None) -> dict[str, Any]:
     today = _today_shanghai()
     bkey = f"exec:{side.lower()}:{today.isoformat()}"
     db.start_task_run(bkey, f"EXEC_{side.upper()}", today)
     try:
         items = json.loads(plan_items_json) if plan_items_json else None
-        res = execute_paper_window(cfg, db, side.upper(), today, plan_id=plan_id, plan_items=items)
+        res = execute_paper_window(cfg, db, side.upper(), today, plan_id=plan_id, plan_items=items, plan_cap_pct=plan_cap)
         settlement = settle_fifo_realized_trades(db, cfg.account_key)
         res["settlement"] = settlement
         db.finish_task_run(bkey, "SUCCESS", summary=res)
@@ -251,6 +269,9 @@ def cmd_execute(cfg: QuantConfig, db: QuantDatabase, side: str, plan_id: str | N
 def cmd_settle_and_review(cfg: QuantConfig, db: QuantDatabase) -> dict[str, Any]:
     today = _today_shanghai()
     db.ensure_trading_account(cfg)
+    if cfg.execution_mode == "paper":
+        sync_paper_distributions(db, cfg.account_key, today)
+        mark_paper_positions(db, cfg.account_key, db.fetch_positions(cfg.account_key))
     settlement = settle_fifo_realized_trades(db, cfg.account_key)
     review = evaluate_rolling_model_health(cfg, db, "ENSEMBLE_FUSION", today)
     return {"date": today.isoformat(), "settlement": settlement, "review": review}
@@ -284,6 +305,7 @@ def main(argv: list[str] | None = None) -> None:
     p_ex.add_argument("--side", choices=["BUY", "SELL"], required=True)
     p_ex.add_argument("--plan-id", default=None)
     p_ex.add_argument("--plan-items", default=None)
+    p_ex.add_argument("--plan-cap", type=float, default=None)
 
     sub.add_parser("settle-review")
 
@@ -291,21 +313,34 @@ def main(argv: list[str] | None = None) -> None:
     cfg = QuantConfig.from_env()
     db = QuantDatabase(cfg.database_url)
 
-    if args.command == "collect":
-        out = cmd_collect(cfg, db, lookback=args.lookback)
-    elif args.command == "sentiment":
-        out = cmd_sentiment(cfg, db)
-    elif args.command == "train-rank":
-        out = cmd_train_and_rank(cfg, db, force_train=args.force_train)
-    elif args.command == "daily-pipeline":
-        out = cmd_daily_pipeline(cfg, db, force_train=args.force_train)
-    elif args.command == "execute":
-        out = cmd_execute(cfg, db, side=args.side, plan_id=args.plan_id, plan_items_json=args.plan_items)
-    elif args.command == "settle-review":
-        out = cmd_settle_and_review(cfg, db)
-    else:
-        raise SystemExit(2)
-
+    # The CLI owns the lock for the full lifetime of the work, even if its caller exits.
+    with db.connect() as conn:
+        conn.autocommit = True
+        locked = conn.execute(
+            "SELECT pg_try_advisory_lock(hashtextextended('stock:quant:cli', 0)) AS acquired"
+        ).fetchone()
+        if not locked["acquired"]:
+            print(json.dumps({"busy": True}))
+            return
+        conn.execute(
+            """UPDATE stock_quant_task_runs
+               SET status = 'FAILED', finished_at = now(), error_message = '前一次量化进程中断'
+               WHERE status = 'RUNNING'"""
+        )
+        if args.command == "collect":
+            out = cmd_collect(cfg, db, lookback=args.lookback)
+        elif args.command == "sentiment":
+            out = cmd_sentiment(cfg, db)
+        elif args.command == "train-rank":
+            out = cmd_train_and_rank(cfg, db, force_train=args.force_train)
+        elif args.command == "daily-pipeline":
+            out = cmd_daily_pipeline(cfg, db, force_train=args.force_train)
+        elif args.command == "execute":
+            out = cmd_execute(cfg, db, side=args.side, plan_id=args.plan_id, plan_items_json=args.plan_items, plan_cap=args.plan_cap)
+        elif args.command == "settle-review":
+            out = cmd_settle_and_review(cfg, db)
+        else:
+            raise SystemExit(2)
     print(json.dumps(out, ensure_ascii=False, default=str))
 
 

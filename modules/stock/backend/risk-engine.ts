@@ -6,6 +6,9 @@ export interface MacroRiskContext {
   dtCount: number;
   killSwitchActive: boolean;
   killSwitchReason?: string | null;
+  currentExposurePct?: number;
+  cashCushionPct?: number;
+  feeToGrossRatio?: number | null;
 }
 
 export interface RiskCheckCandidate {
@@ -97,6 +100,7 @@ export function evaluateTradePlanRisk(opts: {
   singleStockMaxPct?: number;
   sectorMaxPct?: number;
   allowedPrefixes?: string[];
+  positions?: Array<{ instrument: string; sectorName: string; weightPct: number; projectedSaleFeePct: number }>;
 }): RiskAuditSummary {
   const singleMax = opts.singleStockMaxPct ?? 35;
   const sectorMax = opts.sectorMaxPct ?? 50;
@@ -125,7 +129,68 @@ export function evaluateTradePlanRisk(opts: {
     });
   }
 
+  const plannedExits = new Set(opts.candidates.filter((item) => item.action === "SELL").map((item) => item.instrument));
+  const positions = opts.positions ?? [];
+  const exits = positions.filter((position) => plannedExits.has(position.instrument));
+  const releasedWeight = exits.reduce((sum, position) => sum + position.weightPct, 0);
+  const saleFees = exits.reduce((sum, position) => sum + position.projectedSaleFeePct, 0);
+  const equityAfterSales = Math.max(0.01, (100 - saleFees) / 100);
+  const currentExposure = Math.max(0, (opts.macro.currentExposurePct ?? 0) - releasedWeight) / equityAfterSales;
+  const projectedCash = opts.macro.cashCushionPct === undefined ? 100
+    : (opts.macro.cashCushionPct + releasedWeight - saleFees) / equityAfterSales;
+  const remainingMacroHeadroom = Math.max(0, macroCap.maxExposurePct - currentExposure);
+  const buyHeadroom = Math.min(remainingMacroHeadroom, Math.max(0, projectedCash - 15));
+  const cashCushionLow = projectedCash < 15;
+  const feeThrottled =
+    opts.macro.feeToGrossRatio !== undefined &&
+    opts.macro.feeToGrossRatio !== null &&
+    opts.macro.feeToGrossRatio > 1;
+  const hasBuyCandidate = opts.candidates.some((c) => c.action === "BUY");
+
+  if (hasBuyCandidate && currentExposure > 0 && remainingMacroHeadroom < 5) {
+    events.push({
+      businessDate: opts.businessDate,
+      planId: opts.planId,
+      layer: "L1",
+      ruleCode: "EXISTING_EXPOSURE_AT_CAP",
+      severity: "HIGH",
+      action: "BLOCK",
+      message: `当前持仓仓位 ${currentExposure.toFixed(1)}% 已达或超过环境上限 ${macroCap.maxExposurePct}%（${macroCap.label}），L1 冻结全部新增开仓`,
+      detail: { currentExposurePct: currentExposure, maxExposurePct: macroCap.maxExposurePct },
+    });
+  }
+  if (hasBuyCandidate && cashCushionLow) {
+    events.push({
+      businessDate: opts.businessDate,
+      planId: opts.planId,
+      layer: "L3",
+      ruleCode: "CASH_CUSHION_BELOW_FLOOR",
+      severity: "HIGH",
+      action: "BLOCK",
+      message: `可用现金垫仅 ${projectedCash.toFixed(1)}%（低于 15% 纪律线），L3 冻结全部新增开仓`,
+      detail: { cashCushionPct: projectedCash },
+    });
+  }
+  if (hasBuyCandidate && feeThrottled) {
+    events.push({
+      businessDate: opts.businessDate,
+      planId: opts.planId,
+      layer: "L3",
+      ruleCode: "FEE_TO_GROSS_THROTTLE",
+      severity: "HIGH",
+      action: "BLOCK",
+      message: `近期交易费用/毛利比达 ${(Number(opts.macro.feeToGrossRatio) * 100).toFixed(0)}%（>100% 触发最高档降频），L3 冻结新开仓、仅允许止损卖出`,
+      detail: { feeToGrossRatio: opts.macro.feeToGrossRatio },
+    });
+  }
+
   const sectorAccum = new Map<string, number>();
+  const weightByInstrument = new Map(positions.map((position) => [position.instrument, position.weightPct]));
+  for (const position of positions) {
+    if (plannedExits.has(position.instrument)) continue;
+    const sector = position.sectorName || "未分类";
+    sectorAccum.set(sector, (sectorAccum.get(sector) ?? 0) + position.weightPct / equityAfterSales);
+  }
   let totalBuyWeight = 0;
 
   for (const c of opts.candidates) {
@@ -134,8 +199,17 @@ export function evaluateTradePlanRisk(opts: {
       continue;
     }
 
+    if (c.action === "HOLD") {
+      cappedWeights[c.instrument] = weightByInstrument.get(c.instrument) ?? 0;
+      continue;
+    }
+
     // L2: Hard blacklists & RISK_ONLY event veto (never diluted by bullish news)
     if (c.action === "BUY" && opts.macro.killSwitchActive) {
+      blockedInstruments.push(c.instrument);
+      continue;
+    }
+    if (c.action === "BUY" && (cashCushionLow || feeThrottled || (currentExposure > 0 && remainingMacroHeadroom < 5))) {
       blockedInstruments.push(c.instrument);
       continue;
     }
@@ -318,7 +392,7 @@ export function evaluateTradePlanRisk(opts: {
     const sec = c.sectorName || "未分类";
     const usedSec = sectorAccum.get(sec) ?? 0;
     if (usedSec + w > sectorMax) {
-      const allowed = Math.max(0, Number((sectorMax - usedSec).toFixed(1)));
+      const allowed = Math.max(0, Math.floor((sectorMax - usedSec) * 10) / 10);
       events.push({
         businessDate: opts.businessDate,
         planId: opts.planId,
@@ -332,16 +406,18 @@ export function evaluateTradePlanRisk(opts: {
       w = allowed;
     }
 
-    if (totalBuyWeight + w > macroCap.maxExposurePct) {
-      w = Math.max(0, Number((macroCap.maxExposurePct - totalBuyWeight).toFixed(1)));
-    }
-    if (c.action === "BUY" && w < 5) {
-      blockedInstruments.push(c.instrument);
-      continue;
+    if (c.action === "BUY") {
+      if (totalBuyWeight + w > buyHeadroom) {
+        w = Math.max(0, Math.floor((buyHeadroom - totalBuyWeight) * 10) / 10);
+      }
+      if (w < 5) {
+        blockedInstruments.push(c.instrument);
+        continue;
+      }
+      totalBuyWeight += w;
     }
 
     sectorAccum.set(sec, usedSec + w);
-    totalBuyWeight += w;
     cappedWeights[c.instrument] = w;
   }
 

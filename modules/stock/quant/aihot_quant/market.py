@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import logging
+import random
+import socket
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
 
 from aihot_quant.config import (
     QuantConfig,
@@ -153,6 +159,17 @@ HTTP_HEADERS = {
 }
 
 
+
+def _write_parquet_atomically(frame: pd.DataFrame, target: Path) -> None:
+    with NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        frame.to_parquet(temporary, index=False)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 @dataclass(frozen=True)
 class FiveLevelQuote:
     instrument: str
@@ -256,13 +273,35 @@ def fetch_tencent_five_level_quotes(instruments: list[str]) -> dict[str, FiveLev
     return result
 
 
-def fetch_tencent_daily_bars(instrument: str, count: int = 360) -> pd.DataFrame:
+def fetch_tencent_daily_bars(
+    instrument: str,
+    count: int = 360,
+    session: requests.Session | None = None,
+) -> pd.DataFrame:
     """Fetch forward-adjusted (qfq) daily OHLCV bars from Tencent web API."""
     tc = to_tencent_code(instrument)
     url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={tc},day,,,{count},qfq"
-    resp = requests.get(url, headers=HTTP_HEADERS, timeout=10)
-    resp.raise_for_status()
-    payload = resp.json()
+    client = session or requests
+    last_err: Exception | None = None
+    payload: dict[str, Any] = {}
+    for attempt in range(3):
+        try:
+            resp = client.get(url, headers=HTTP_HEADERS, timeout=10)
+            if resp.status_code in {429, 500, 501, 502, 503, 504} and attempt < 2:
+                time.sleep(0.6 * (2 ** attempt) + random.uniform(0.0, 0.35))
+                continue
+            resp.raise_for_status()
+            payload = resp.json()
+            last_err = None
+            break
+        except requests.RequestException as err:
+            last_err = err
+            if attempt < 2:
+                time.sleep(0.6 * (2 ** attempt) + random.uniform(0.0, 0.35))
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
     node = payload.get("data", {}).get(tc, {})
     rows = node.get("qfqday") or node.get("day") or []
     if not rows:
@@ -449,6 +488,10 @@ def fetch_baostock_universe_history(
     instruments: list[str],
     start_date: str,
     end_date: str,
+    per_instrument_start: dict[str, str] | None = None,
+    known_basic: dict[str, dict[str, Any]] | None = None,
+    max_seconds: float = 180.0,
+    socket_timeout: float = 12.0,
 ) -> tuple[dict[str, pd.DataFrame], dict[str, dict[str, Any]]]:
     """
     Fetch historical daily valuation (peTTM/pbMRQ/psTTM/turn/tradestatus/isST, a-stock-data §6.5)
@@ -457,6 +500,7 @@ def fetch_baostock_universe_history(
     """
     try:
         import baostock as bs
+        import baostock.common.context as bs_context
     except ImportError:
         LOGGER.warning("baostock not installed; skipping historical valuation enrichment")
         return {}, {}
@@ -467,58 +511,92 @@ def fetch_baostock_universe_history(
 
     val_map: dict[str, pd.DataFrame] = {}
     basic_map: dict[str, dict[str, Any]] = {}
+    known_basic_set = set(known_basic.keys()) if known_basic else set()
 
-    lg = bs.login()
-    if lg.error_code != "0":
-        LOGGER.warning("baostock login failed: %s %s", lg.error_code, lg.error_msg)
-        return {}, {}
-
-    fields = "date,peTTM,pbMRQ,psTTM,pcfNcfTTM,turn,tradestatus,isST"
+    prev_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(socket_timeout)
     try:
-        for inst in eligible:
-            bs_code = to_baostock_code(inst)
+        lg = bs.login()
+        if lg.error_code != "0":
+            LOGGER.warning("baostock login failed: %s %s", lg.error_code, lg.error_msg)
+            return {}, {}
+        sock = getattr(bs_context, "default_socket", None)
+        if sock is not None:
             try:
-                rs = bs.query_history_k_data_plus(
-                    bs_code,
-                    fields,
-                    start_date=start_date,
-                    end_date=end_date,
-                    frequency="d",
-                    adjustflag="3",
-                )
-                if rs.error_code == "0":
-                    rows = []
-                    while rs.next():
-                        rows.append(rs.get_row_data())
-                    if rows:
-                        vdf = pd.DataFrame(rows, columns=rs.fields)
-                        vdf["trade_date"] = pd.to_datetime(vdf["date"])
-                        for col in ("peTTM", "pbMRQ", "psTTM", "pcfNcfTTM", "turn"):
-                            vdf[col] = pd.to_numeric(vdf[col], errors="coerce")
-                        vdf["tradestatus"] = pd.to_numeric(vdf["tradestatus"], errors="coerce").fillna(1).astype(int)
-                        vdf["isST"] = vdf["isST"].astype(str).str.strip() == "1"
-                        val_map[inst] = vdf[
-                            ["trade_date", "peTTM", "pbMRQ", "psTTM", "turn", "tradestatus", "isST"]
-                        ].drop_duplicates(subset=["trade_date"])
+                sock.settimeout(socket_timeout)
+            except OSError:
+                pass
 
-                rs_basic = bs.query_stock_basic(code=bs_code)
-                if rs_basic.error_code == "0" and rs_basic.next():
-                    rec = dict(zip(rs_basic.fields, rs_basic.get_row_data()))
-                    out_date = str(rec.get("outDate") or "").strip()
-                    status = str(rec.get("status") or "1").strip()
-                    basic_map[inst] = {
-                        "ipo_date": str(rec.get("ipoDate") or "").strip(),
-                        "out_date": out_date,
-                        "is_delisted": status == "0" or bool(out_date),
-                    }
-            except Exception as err:
-                LOGGER.debug("baostock fetch failed for %s: %s", inst, err)
-                continue
-    finally:
+        fields = "date,peTTM,pbMRQ,psTTM,pcfNcfTTM,turn,tradestatus,isST,preclose,open,high,low,close"
+        started = time.monotonic()
+        consecutive_errors = 0
         try:
-            bs.logout()
-        except Exception:
-            pass
+            for idx, inst in enumerate(eligible):
+                if idx > 0 and max_seconds > 0 and (time.monotonic() - started) >= max_seconds:
+                    LOGGER.warning(
+                        "baostock time budget reached (%.1fs); fetched %d/%d instruments",
+                        max_seconds,
+                        len(val_map),
+                        len(eligible),
+                    )
+                    break
+                bs_code = to_baostock_code(inst)
+                q_start = (per_instrument_start or {}).get(inst, start_date)
+                try:
+                    rs = bs.query_history_k_data_plus(
+                        bs_code,
+                        fields,
+                        start_date=q_start,
+                        end_date=end_date,
+                        frequency="d",
+                        adjustflag="3",
+                    )
+                    if rs.error_code == "0":
+                        consecutive_errors = 0
+                        rows = []
+                        while rs.next():
+                            rows.append(rs.get_row_data())
+                        if rows:
+                            vdf = pd.DataFrame(rows, columns=rs.fields)
+                            vdf["trade_date"] = pd.to_datetime(vdf["date"])
+                            for col in ("peTTM", "pbMRQ", "psTTM", "pcfNcfTTM", "turn"):
+                                vdf[col] = pd.to_numeric(vdf[col], errors="coerce")
+                            raw_prices = ["preclose", "open", "high", "low", "close"]
+                            vdf = vdf.rename(columns={column: f"raw_{column}" for column in raw_prices})
+                            for column in raw_prices:
+                                vdf[f"raw_{column}"] = pd.to_numeric(vdf[f"raw_{column}"], errors="coerce")
+                            vdf["tradestatus"] = pd.to_numeric(vdf["tradestatus"], errors="coerce").fillna(1).astype(int)
+                            vdf["isST"] = vdf["isST"].astype(str).str.strip() == "1"
+                            val_map[inst] = vdf[
+                                ["trade_date", "peTTM", "pbMRQ", "psTTM", "turn", "tradestatus", "isST"] + [f"raw_{column}" for column in raw_prices]
+                            ].drop_duplicates(subset=["trade_date"])
+                    else:
+                        consecutive_errors += 1
+
+                    if inst not in known_basic_set:
+                        rs_basic = bs.query_stock_basic(code=bs_code)
+                        if rs_basic.error_code == "0" and rs_basic.next():
+                            rec = dict(zip(rs_basic.fields, rs_basic.get_row_data()))
+                            out_date = str(rec.get("outDate") or "").strip()
+                            status = str(rec.get("status") or "1").strip()
+                            basic_map[inst] = {
+                                "ipo_date": str(rec.get("ipoDate") or "").strip(),
+                                "out_date": out_date,
+                                "is_delisted": status == "0" or bool(out_date),
+                            }
+                except Exception as err:
+                    consecutive_errors += 1
+                    LOGGER.debug("baostock fetch failed for %s: %s", inst, err)
+                if consecutive_errors >= 5:
+                    LOGGER.warning("baostock aborted after %d consecutive errors", consecutive_errors)
+                    break
+        finally:
+            try:
+                bs.logout()
+            except Exception:
+                pass
+    finally:
+        socket.setdefaulttimeout(prev_timeout)
 
     return val_map, basic_map
 
@@ -541,13 +619,6 @@ def enrich_derived_daily(
         (out["vwap"] >= out["low"] * 0.95) & (out["vwap"] <= out["high"] * 1.05),
         (out["open"] + out["high"] + out["low"] + out["close"]) / 4.0,
     )
-    limit_up_px = np.floor(out["preclose"].fillna(out["open"]) * (1.0 + rate) * 100.0 + 0.5) / 100.0
-    limit_down_px = np.floor(out["preclose"].fillna(out["open"]) * (1.0 - rate) * 100.0 + 0.5) / 100.0
-    out["is_limit_up_locked"] = (out["low"] >= limit_up_px - 0.01) & (out["close"] >= limit_up_px - 0.01)
-    out["is_limit_down_locked"] = (out["high"] <= limit_down_px + 0.01) & (out["close"] <= limit_down_px + 0.01)
-    out["hit_limit_down"] = out["close"] <= limit_down_px + 0.01
-    out["recent_limit_downs_10d"] = out["hit_limit_down"].astype(int).rolling(10, min_periods=1).sum()
-
     # Default fallback from Tencent snapshot
     fallback_turn = float(quote.turnover_pct) if quote else 1.5
     fallback_pe = float(quote.pe_ttm) if quote else 0.0
@@ -559,7 +630,7 @@ def enrich_derived_daily(
     out["pb_mrq"] = fallback_pb
     out["ps_ttm"] = 0.0
     out["tradestatus"] = 1
-    out["is_st"] = fallback_st
+    out["is_st"] = (out["trade_date"] == out["trade_date"].max()) & fallback_st
 
     # Point-in-time historical valuation merge (eliminates look-ahead bias!)
     if val_hist is not None and not val_hist.empty:
@@ -577,10 +648,26 @@ def enrich_derived_daily(
         if "tradestatus_bs" in out.columns:
             out["tradestatus"] = out["tradestatus_bs"].fillna(1).astype(int)
         if "isST" in out.columns:
-            out["is_st"] = out["isST"].fillna(fallback_st).astype(bool)
+            out["is_st"] = out["isST"].map({0: False, 1: True, "0": False, "1": True}).where(out["isST"].notna(), out["is_st"]).fillna(False).astype(bool)
         drop_cols = [c for c in ("turn", "peTTM", "pbMRQ", "psTTM", "tradestatus_bs", "isST") if c in out.columns]
         if drop_cols:
             out = out.drop(columns=drop_cols)
+
+    # Both main boards moved risk-warning shares from 5% to 10% on 2026-07-06.
+    limit_rate = np.where(
+        (rate == 0.10) & (out["trade_date"] < pd.Timestamp("2026-07-06")) & out["is_st"], 0.05, rate,
+    )
+    ref = out.get("raw_preclose", out["preclose"]).combine_first(out["preclose"]).fillna(out["open"])
+    high = out.get("raw_high", out["high"]).combine_first(out["high"])
+    low = out.get("raw_low", out["low"]).combine_first(out["low"])
+    close = out.get("raw_close", out["close"]).combine_first(out["close"])
+    limit_up = np.floor(ref * (1.0 + limit_rate) * 100.0 + 0.5) / 100.0
+    limit_down = np.floor(ref * (1.0 - limit_rate) * 100.0 + 0.5) / 100.0
+    tradeable = out["tradestatus"].ne(0) & out["volume"].gt(0)
+    out["is_limit_up_locked"] = tradeable & (low >= limit_up - 0.005) & (close >= limit_up - 0.005)
+    out["is_limit_down_locked"] = tradeable & (high <= limit_down + 0.005) & (close <= limit_down + 0.005)
+    out["hit_limit_down"] = tradeable & (close <= limit_down + 0.005)
+    out["recent_limit_downs_10d"] = out["hit_limit_down"].astype(int).rolling(10, min_periods=1).sum()
 
     pe_arr = pd.to_numeric(out["pe_ttm"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
     pb_arr = pd.to_numeric(out["pb_mrq"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
@@ -629,58 +716,103 @@ class ParquetMarketLake:
         start_date: str,
         end_date: str,
     ) -> tuple[dict[str, pd.DataFrame], dict[str, dict[str, Any]]]:
-        """Cache daily baostock valuation & listing/delisting basic info in Parquet (refreshed once per day)."""
+        """Cache daily baostock valuation & listing/delisting basic info in Parquet with incremental updates."""
         today_str = datetime.now(SHANGHAI_TZ).date().isoformat()
         val_map: dict[str, pd.DataFrame] = {}
         basic_map: dict[str, dict[str, Any]] = {}
+        eligible = [i for i in instruments if i.startswith(("SH", "SZ"))]
+        mtime_day: str | None = None
 
-        if self.baostock_val_path.is_file() and self.stock_basic_path.is_file():
+        if self.baostock_val_path.is_file():
             try:
                 mtime_day = datetime.fromtimestamp(self.baostock_val_path.stat().st_mtime, tz=SHANGHAI_TZ).date().isoformat()
-                if mtime_day == today_str:
-                    cached_val = pd.read_parquet(self.baostock_val_path)
-                    cached_basic = pd.read_parquet(self.stock_basic_path)
-                    covered = set(cached_val["instrument"].astype(str).unique()) if not cached_val.empty else set()
-                    eligible = [i for i in instruments if i.startswith(("SH", "SZ"))]
-                    if len(covered) >= int(len(eligible) * 0.8):
-                        for inst, sub in cached_val.groupby("instrument", sort=False):
-                            val_map[str(inst)] = sub.drop(columns=["instrument"]).reset_index(drop=True)
-                        for rec in cached_basic.to_dict("records"):
-                            basic_map[str(rec["instrument"])] = {
-                                "ipo_date": str(rec.get("ipo_date") or ""),
-                                "out_date": str(rec.get("out_date") or ""),
-                                "is_delisted": bool(rec.get("is_delisted", False)),
-                            }
-                        return val_map, basic_map
+                cached_val = pd.read_parquet(self.baostock_val_path)
+                if "raw_preclose" in cached_val.columns and not cached_val.empty:
+                    cached_val["trade_date"] = pd.to_datetime(cached_val["trade_date"])
+                    for inst, sub in cached_val.groupby("instrument", sort=False):
+                        val_map[str(inst)] = sub.drop(columns=["instrument"]).reset_index(drop=True)
             except Exception as err:
-                LOGGER.warning("Failed reading baostock parquet cache, refreshing: %s", err)
+                LOGGER.warning("Failed reading baostock valuation cache, refreshing: %s", err)
+                val_map.clear()
 
-        val_map, basic_map = fetch_baostock_universe_history(instruments, start_date, end_date)
+        if self.stock_basic_path.is_file():
+            try:
+                cached_basic = pd.read_parquet(self.stock_basic_path)
+                for rec in cached_basic.to_dict("records"):
+                    basic_map[str(rec["instrument"])] = {
+                        "ipo_date": str(rec.get("ipo_date") or ""),
+                        "out_date": str(rec.get("out_date") or ""),
+                        "is_delisted": bool(rec.get("is_delisted", False)),
+                    }
+            except Exception as err:
+                LOGGER.warning("Failed reading baostock stock_basic cache: %s", err)
+                basic_map.clear()
+
+        end_ts = pd.Timestamp(end_date)
+        up_to_date = {
+            inst
+            for inst in eligible
+            if inst in val_map and not val_map[inst].empty and pd.Timestamp(val_map[inst]["trade_date"].max()) >= end_ts
+        }
+        if eligible and len(up_to_date) >= max(1, int(len(eligible) * 0.85)):
+            return val_map, basic_map
+
+        stale = [inst for inst in eligible if inst not in up_to_date]
+        # Fetch missing or oldest-dated instruments first so partial budget runs rotate across the universe.
+        stale.sort(
+            key=lambda inst: (
+                0 if inst not in val_map or val_map[inst].empty else 1,
+                pd.Timestamp(val_map[inst]["trade_date"].max()) if inst in val_map and not val_map[inst].empty else pd.Timestamp.min,
+                inst,
+            )
+        )
+        per_instrument_start: dict[str, str] = {}
+        start_ts = pd.Timestamp(start_date)
+        for inst in stale:
+            if inst in val_map and not val_map[inst].empty:
+                cached_max = pd.Timestamp(val_map[inst]["trade_date"].max())
+                inc_start = max(start_ts, cached_max - timedelta(days=5))
+                per_instrument_start[inst] = inc_start.date().isoformat()
+
+        new_val_map, new_basic_map = fetch_baostock_universe_history(
+            stale,
+            start_date,
+            end_date,
+            per_instrument_start=per_instrument_start,
+            known_basic=basic_map,
+        )
+        for inst, new_df in new_val_map.items():
+            if inst in val_map and not val_map[inst].empty:
+                merged = pd.concat([val_map[inst], new_df], ignore_index=True)
+                merged["trade_date"] = pd.to_datetime(merged["trade_date"])
+                merged = merged.drop_duplicates(subset=["trade_date"], keep="last").sort_values("trade_date").reset_index(drop=True)
+                val_map[inst] = merged
+            else:
+                val_map[inst] = new_df
+        basic_map.update(new_basic_map)
+
         if val_map:
             all_val = pd.concat(
                 [df.assign(instrument=inst) for inst, df in val_map.items()],
                 ignore_index=True,
             )
-            tmp_v = self.baostock_val_path.with_suffix(".parquet.tmp")
-            all_val.to_parquet(tmp_v, index=False)
-            tmp_v.replace(self.baostock_val_path)
+            _write_parquet_atomically(all_val, self.baostock_val_path)
         if basic_map:
             basic_df = pd.DataFrame.from_records(
                 [{"instrument": inst, **info} for inst, info in basic_map.items()]
             )
-            tmp_b = self.stock_basic_path.with_suffix(".parquet.tmp")
-            basic_df.to_parquet(tmp_b, index=False)
-            tmp_b.replace(self.stock_basic_path)
+            _write_parquet_atomically(basic_df, self.stock_basic_path)
         return val_map, basic_map
 
     def collect_universe(
         self,
         extra_codes: list[tuple[str, str, str]] | None = None,
         lookback_bars: int = 320,
-        max_workers: int = 12,
+        max_workers: int = 6,
         use_baostock: bool = True,
+        include_minute5: bool = False,
     ) -> dict[str, Any]:
-        """Collect multi-source daily K-lines, live 5-level snapshots, baostock point-in-time valuation/CYQ, and 5m summaries into Parquet."""
+        """Collect multi-source daily K-lines, live 5-level snapshots, and baostock point-in-time valuation/CYQ into Parquet."""
         meta_map: dict[str, dict[str, str]] = {}
         for code, name, sector in CORE_A_SHARE_UNIVERSE:
             inst = normalize_instrument(code)
@@ -699,33 +831,73 @@ class ParquetMarketLake:
         raw_bars: dict[str, pd.DataFrame] = {}
         failed: list[str] = []
         minute5_rows: list[dict[str, Any]] = []
+        today_str = datetime.now(SHANGHAI_TZ).date().isoformat()
+        thread_local = threading.local()
+        sessions: list[requests.Session] = []
+        sessions_lock = threading.Lock()
+
+        def _get_session() -> requests.Session:
+            sess = getattr(thread_local, "session", None)
+            if sess is None:
+                sess = requests.Session()
+                sess.headers.update(HTTP_HEADERS)
+                adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
+                sess.mount("https://", adapter)
+                sess.mount("http://", adapter)
+                thread_local.session = sess
+                with sessions_lock:
+                    sessions.append(sess)
+            return sess
 
         def _fetch_one(inst: str) -> tuple[str, pd.DataFrame, dict[str, float] | None]:
-            bars = fetch_tencent_daily_bars(inst, count=lookback_bars)
-            m5 = fetch_tencent_minute5_summary(inst)
+            bars = fetch_tencent_daily_bars(inst, count=lookback_bars, session=_get_session())
+            m5 = fetch_tencent_minute5_summary(inst) if include_minute5 else None
             return inst, bars, m5
 
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {pool.submit(_fetch_one, inst): inst for inst in instruments}
-            for fut in as_completed(futures):
-                inst = futures[fut]
-                try:
-                    _, raw_df, m5 = fut.result()
-                    if raw_df.empty or len(raw_df) < 30:
-                        failed.append(inst)
-                        continue
+        try:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {pool.submit(_fetch_one, inst): inst for inst in instruments}
+                for fut in as_completed(futures):
+                    inst = futures[fut]
                     raw_path = self._cfg.raw_dir / f"{inst}.parquet"
-                    raw_df.to_parquet(raw_path, index=False)
-                    raw_bars[inst] = raw_df
-                    q = quotes.get(inst)
-                    if q and q.name:
-                        meta_map[inst]["name"] = q.name
-                    if m5:
-                        m5["instrument"] = inst
-                        minute5_rows.append(m5)
-                except Exception as err:
-                    LOGGER.warning("Failed collecting %s: %s", inst, err)
-                    failed.append(inst)
+                    try:
+                        _, raw_df, m5 = fut.result()
+                        if raw_df.empty or len(raw_df) < 30:
+                            failed.append(inst)
+                            continue
+                        _write_parquet_atomically(raw_df, raw_path)
+                        raw_bars[inst] = raw_df
+                        q = quotes.get(inst)
+                        if q and q.name:
+                            meta_map[inst]["name"] = q.name
+                        if m5:
+                            m5["instrument"] = inst
+                            minute5_rows.append(m5)
+                    except Exception as err:
+                        reused = False
+                        if raw_path.is_file():
+                            try:
+                                mtime_day = datetime.fromtimestamp(raw_path.stat().st_mtime, tz=SHANGHAI_TZ).date().isoformat()
+                                if mtime_day == today_str:
+                                    cached_df = pd.read_parquet(raw_path)
+                                    if not cached_df.empty and len(cached_df) >= 30:
+                                        cached_df["trade_date"] = pd.to_datetime(cached_df["trade_date"])
+                                        raw_bars[inst] = cached_df
+                                        q = quotes.get(inst)
+                                        if q and q.name:
+                                            meta_map[inst]["name"] = q.name
+                                        reused = True
+                            except Exception:
+                                pass
+                        if not reused:
+                            LOGGER.warning("Failed collecting %s: %s", inst, err)
+                            failed.append(inst)
+        finally:
+            for sess in sessions:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
         if not raw_bars:
             raise RuntimeError("No market bars collected; check network connectivity")
@@ -770,9 +942,7 @@ class ParquetMarketLake:
 
         all_daily = pd.concat(frames, ignore_index=True)
         all_daily = all_daily.sort_values(["trade_date", "instrument"]).reset_index(drop=True)
-        tmp_daily = self.derived_daily_path.with_suffix(".parquet.tmp")
-        all_daily.to_parquet(tmp_daily, index=False)
-        tmp_daily.replace(self.derived_daily_path)
+        _write_parquet_atomically(all_daily, self.derived_daily_path)
 
         uni_rows = []
         for inst, info in meta_map.items():
@@ -800,10 +970,10 @@ class ParquetMarketLake:
                 }
             )
         uni_df = pd.DataFrame.from_records(uni_rows)
-        uni_df.to_parquet(self.universe_path, index=False)
+        _write_parquet_atomically(uni_df, self.universe_path)
 
         if minute5_rows:
-            pd.DataFrame.from_records(minute5_rows).to_parquet(self.minute5_summary_path, index=False)
+            _write_parquet_atomically(pd.DataFrame.from_records(minute5_rows), self.minute5_summary_path)
 
         latest_date = pd.Timestamp(all_daily["trade_date"].max()).date().isoformat()
         first_date = pd.Timestamp(all_daily["trade_date"].min()).date().isoformat()

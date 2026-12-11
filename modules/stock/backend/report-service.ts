@@ -1,9 +1,10 @@
+import { acquireStockTaskLock } from "./stock-task-lock.ts";
 import { sql } from "@aihot/backend/db";
 import { addDays, beijingAt, beijingDate, beijingTime, isValidDate } from "@aihot/contracts/time";
 import { sanitizeStocks } from "./code-validator.ts";
 import { runStockChatJson } from "./llm.ts";
 import { fetchMacroRadar } from "./macro-fetcher.ts";
-import { fetchMarketSignals } from "./market-signals-fetcher.ts";
+import { getReportMarketSignals } from "./market-signals-fetcher.ts";
 import { buildSlotReportPrompt, SLOT_REPORT_PROMPT_VERSION, SlotReportSchema } from "./prompts.ts";
 import { enrichMarketSignalsWithXwlb } from "./resonance-matcher.ts";
 import { fetchRiskRadar } from "./risk-radar-fetcher.ts";
@@ -11,7 +12,6 @@ import { ensureStandardSectors, STANDARD_SECTORS } from "./sectors-seed.ts";
 import { getSectorRanking } from "./sector-service.ts";
 import type { ReportConstraints, ReportSlot, StockPick } from "./types.ts";
 
-const generatingKeys = new Set<string>();
 
 export class ReportConflictError extends Error {
   readonly code = "conflict";
@@ -40,7 +40,7 @@ function slotWindowBounds(date: string, slot: ReportSlot): { startSec: number; e
   // evening: 覆盖全天电报
   return {
     startSec: Math.floor(beijingAt(date, "00:00").getTime() / 1000),
-    endSec: Math.floor(beijingAt(date, "23:59").getTime() / 1000),
+    endSec: beijingAt(addDays(date, 1), "00:00").getTime() / 1000 - 1,
   };
 }
 
@@ -52,11 +52,11 @@ export async function generateSlotReport(
 ) {
   if (!isValidDate(reportDate)) throw new Error(`Invalid date: ${reportDate}`);
   const lockKey = `${reportDate}:${slot}`;
-  if (generatingKeys.has(lockKey)) throw new ReportConflictError("该时段报告正在生成中，请勿重复提交");
-  generatingKeys.add(lockKey);
+  const release = await acquireStockTaskLock(`report:${lockKey}`, () => new ReportConflictError("该时段报告正在生成中，请勿重复提交"));
 
   try {
     await ensureStandardSectors();
+    const isLiveDate = reportDate === beijingDate(Date.now());
     const { startSec, endSec } = slotWindowBounds(reportDate, slot);
 
     const [abTeles, cTeles, rank7d, rank1d, xwlbRow, sectorRows, marketSignals, macroRadar, riskRadar] = await Promise.all([
@@ -74,15 +74,15 @@ export async function generateSlotReport(
         ORDER BY ctime DESC
         LIMIT 30
       `,
-      getSectorRanking("7d"),
-      getSectorRanking("1d"),
+      getSectorRanking("7d", reportDate),
+      getSectorRanking("1d", reportDate),
       sql<{ summary: string }[]>`
         SELECT summary FROM stock_xwlb_days WHERE status = 'done' AND report_date <= ${reportDate}::date ORDER BY report_date DESC LIMIT 1
       `,
       sql<{ name: string }[]>`SELECT name FROM stock_sectors WHERE enabled = true`,
-      fetchMarketSignals().catch(() => null),
-      fetchMacroRadar({ waitForFresh: false }).catch(() => null),
-      fetchRiskRadar({ waitForFresh: false }).catch(() => null),
+      getReportMarketSignals(reportDate, slot),
+      isLiveDate ? fetchMacroRadar({ waitForFresh: false }).catch(() => null) : null,
+      isLiveDate ? fetchRiskRadar({ waitForFresh: false }).catch(() => null) : null,
     ]);
 
     let telegraphs = [...abTeles, ...cTeles];
@@ -91,6 +91,7 @@ export async function generateSlotReport(
       telegraphs = await sql<{ ctime: string; level: string; title: string | null; content: string }[]>`
         SELECT ctime, level, title, content
         FROM stock_telegraphs
+        WHERE ctime <= ${endSec}
         ORDER BY CASE level WHEN 'A' THEN 0 WHEN 'B' THEN 1 ELSE 2 END, ctime DESC
         LIMIT 40
       `;
@@ -108,7 +109,7 @@ export async function generateSlotReport(
       subConcepts: s.topSubConcepts.slice(0, 3),
     }));
 
-    const enrichedSignals = marketSignals
+    const enrichedSignals = marketSignals?.date === reportDate
       ? enrichMarketSignalsWithXwlb({
           signals: marketSignals,
           allSectors: STANDARD_SECTORS,
@@ -191,7 +192,7 @@ export async function generateSlotReport(
       updatedAt: saved!.updated_at.toISOString(),
     };
   } finally {
-    generatingKeys.delete(lockKey);
+    await release();
   }
 }
 

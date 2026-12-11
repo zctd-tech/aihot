@@ -417,10 +417,19 @@ async function buildSentimentWaveSnapshot(): Promise<SentimentWaveSnapshot> {
       LIMIT 180
     `.catch(() => []),
     sql<{ instrument: string; rank: number }[]>`
-      SELECT instrument, rank
-      FROM stock_prediction_ranks
-      WHERE model_id = 'ENSEMBLE_FUSION'
-        AND prediction_date = (SELECT max(prediction_date) FROM stock_prediction_ranks WHERE model_id = 'ENSEMBLE_FUSION')
+      WITH latest_run AS (
+        SELECT r2.prediction_date, r2.model_version_id
+        FROM stock_prediction_ranks r2
+        JOIN stock_model_versions mv ON mv.id = r2.model_version_id
+        WHERE r2.model_id = 'ENSEMBLE_FUSION'
+          AND r2.prediction_date = (SELECT max(prediction_date) FROM stock_prediction_ranks WHERE model_id = 'ENSEMBLE_FUSION')
+        ORDER BY mv.created_at DESC, mv.id DESC
+        LIMIT 1
+      )
+      SELECT r.instrument, r.rank
+      FROM stock_prediction_ranks r
+      JOIN latest_run lr ON lr.prediction_date = r.prediction_date AND lr.model_version_id = r.model_version_id
+      WHERE r.model_id = 'ENSEMBLE_FUSION'
     `.catch(() => []),
   ]);
 

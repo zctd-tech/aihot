@@ -206,7 +206,7 @@ export async function loader({ request, params }: { request: Request; params: { 
         .catch(() => ({} as Record<string, StockQuoteView>))
     : ({} as Record<string, StockQuoteView>);
 
-  return cachedPage(60, { ...payload, quotes });
+  return cachedPage(searchParams.has("rev") ? 0 : 60, { ...payload, quotes });
 }
 
 export function meta({ loaderData }: { loaderData?: UnifiedLoaderPayload }) {
@@ -229,7 +229,9 @@ function formatEditionTopDate(kind: StockReviewKind, key: string, periodStart?: 
     return `${key.slice(0, 4)} 年 ${Number(key.slice(5, 7))} 月 ${Number(key.slice(8, 10))} 日 · ${beijingWeekday(key)}`;
   }
   if (kind === "weekly") {
-    const r = periodStart && periodEnd ? { start: periodStart, end: periodEnd } : isoWeekRange(key);
+    const week = isoWeekRange(key);
+    if (!week) return key;
+    const r = periodStart && periodEnd ? { start: periodStart, end: periodEnd } : week;
     const span = r ? ` · ${r.start.slice(5).replace("-", ".")} — ${r.end.slice(5).replace("-", ".")}` : "";
     return `${key.slice(0, 4)} 年第 ${Number(key.slice(6))} 周${span}`;
   }
@@ -245,7 +247,9 @@ function formatDateEye(kind: StockReviewKind, key: string, periodStart?: string,
     };
   }
   if (kind === "weekly") {
-    const r = periodStart && periodEnd ? { start: periodStart, end: periodEnd } : isoWeekRange(key);
+    const week = isoWeekRange(key);
+    if (!week) return { figure: key, top: "", bottom: "" };
+    const r = periodStart && periodEnd ? { start: periodStart, end: periodEnd } : week;
     return {
       figure: key.slice(5),
       top: `${key.slice(0, 4)} 年第 ${Number(key.slice(6))} 周`,
@@ -385,14 +389,13 @@ export default function StockReviewPage() {
   const admin = useStockAdmin();
   const navigate = useNavigate();
 
-  const [edition, setEdition] = useState(data.edition);
+  const edition = data.edition;
   const [quotes, setQuotes] = useState<Record<string, StockQuoteView>>(initialQuotes);
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    setEdition(data.edition);
     setQuotes(initialQuotes);
     setErrMsg(null);
   }, [data.edition, kind, initialQuotes]);
@@ -439,10 +442,10 @@ export default function StockReviewPage() {
     try {
       if (kind === "daily") {
         const next = await regenerateDailyEditionClient(admin.csrf, { date: targetKey });
-        void navigate(`/stock/daily/${next.date}`, { replace: true });
+        void navigate(`/stock/daily/${next.date}?rev=${Date.now()}`, { replace: true });
       } else {
         const next = await regeneratePeriodEditionClient(admin.csrf, kind, { key: targetKey });
-        void navigate(`/stock/${kind}/${next.key}`, { replace: true });
+        void navigate(`/stock/${kind}/${next.key}?rev=${Date.now()}`, { replace: true });
       }
     } catch (error) {
       setErrMsg(error instanceof Error ? error.message : `生成股市复盘${kindCn}失败`);
@@ -698,6 +701,27 @@ export default function StockReviewPage() {
                   <p className="mt-5 text-ui-body-xl leading-[1.9] text-ink-2 @[560px]:text-justify @[880px]:text-ui-subheading">
                     {edition.leadParagraph}
                   </p>
+
+                  {edition.content.styleVerdict && (edition.content.styleVerdict.headline || edition.content.styleVerdict.taboo) && (
+                    <div className="mt-5 grid grid-cols-1 gap-2.5 rounded-panel border border-line-strong bg-surface p-3.5 @[640px]:grid-cols-2">
+                      {edition.content.styleVerdict.headline && (
+                        <div className="flex items-start gap-2.5">
+                          <Badge tone="accent" className="mt-0.5 shrink-0">风格定调</Badge>
+                          <span className="text-ui-body-sm font-semibold leading-[1.6] text-ink">
+                            {edition.content.styleVerdict.headline}
+                          </span>
+                        </div>
+                      )}
+                      {edition.content.styleVerdict.taboo && (
+                        <div className="flex items-start gap-2.5">
+                          <Badge tone="ok" className="mt-0.5 shrink-0">操作禁忌</Badge>
+                          <span className="text-ui-body-sm font-semibold leading-[1.6] text-ok">
+                            {edition.content.styleVerdict.taboo}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {edition.content.xwlbDivergence.summary && (
                     <div className="mt-6 rounded-panel border border-line bg-well px-4 py-3.5 text-ui-body leading-[1.75] text-ink-2">
@@ -999,6 +1023,59 @@ export default function StockReviewPage() {
                       )}
                     </div>
                   </div>
+
+                  {edition.content.marketWind.shortTermMicro && (
+                    <div className="rounded-panel border border-line bg-surface p-4 @[640px]:p-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <Kicker>短线微观生态与题材层级</Kicker>
+                        {kind === "daily" && edition.dailySnapshot?.sentiment?.ladder && edition.dailySnapshot.sentiment.ladder.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {edition.dailySnapshot.sentiment.ladder.slice(0, 5).map((l) => (
+                              <Badge key={l.days} tone={l.days >= 4 ? "hot" : "neutral"}>
+                                {l.days}板 · {l.count}家
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="mt-3 grid grid-cols-1 gap-4 @[760px]:grid-cols-2">
+                        {edition.content.marketWind.shortTermMicro.ladderSummary && (
+                          <div className="rounded-tile border border-line-soft bg-well p-3.5">
+                            <div className="text-ui-caption font-semibold text-ink-3">梯队高度与卡位博弈</div>
+                            <p className="mt-1.5 text-ui-body-sm leading-[1.75] text-ink-2">
+                              {edition.content.marketWind.shortTermMicro.ladderSummary}
+                            </p>
+                          </div>
+                        )}
+                        {edition.content.marketWind.shortTermMicro.mainVsBranch && (
+                          <div className="rounded-tile border border-line-soft bg-well p-3.5">
+                            <div className="text-ui-caption font-semibold text-ink-3">主线 vs 伴生支线定性</div>
+                            <p className="mt-1.5 text-ui-body-sm leading-[1.75] text-ink-2">
+                              {edition.content.marketWind.shortTermMicro.mainVsBranch}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      {edition.content.marketWind.shortTermMicro.highTargets.length > 0 && (
+                        <div className="mt-4 grid grid-cols-1 gap-2.5 @[680px]:grid-cols-2 @[1040px]:grid-cols-3">
+                          {edition.content.marketWind.shortTermMicro.highTargets.map((t, i) => (
+                            <div key={`${t.name}-${i}`} className="rounded-tile border border-line-soft bg-well px-3.5 py-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-ui-body-sm font-bold text-ink">
+                                  {t.name}
+                                  {t.code ? <span className="ml-1 font-mono text-ui-caption font-normal text-ink-4">{t.code}</span> : null}
+                                </span>
+                                {t.status && <Badge tone="amber">{t.status}</Badge>}
+                              </div>
+                              {t.note && <p className="mt-1 text-ui-caption leading-[1.6] text-ink-3">{t.note}</p>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </SectionBlock>
 

@@ -37,10 +37,7 @@ FEATURE_COLUMNS: tuple[str, ...] = (
     "turnover_rate", "signed_log_pe", "signed_log_pb", "signed_log_ps", "log_mcap",
     # Chip distribution CYQ (a-stock-data §4.6)
     "cyq_profit_ratio", "cyq_cost_gap", "cyq_concentration_90",
-    # Intraday 5-minute path features
-    "intraday_pm_strength", "late_vol_ratio", "intraday_range",
-    # Point-in-time sentiment (temporal-news-v2)
-    "sent_score", "sent_conf", "sent_has_news", "sent_sector_raw",
+
 )
 
 
@@ -48,9 +45,10 @@ def strategy_contract_hash(label_horizon: int = 1) -> str:
     payload = json.dumps(
         {
             "contract": TRADING_TIME_CONTRACT,
-            "label": "daily_vwap(D+2)/daily_vwap(D+1)-1_excess",
+            "label": "open(D+2)/close(D+1)-1_excess; locked exits marked at close",
             "labelHorizon": label_horizon,
             "features": list(FEATURE_COLUMNS),
+            "blend": "validation-only-same-fusion-as-serving-v2",
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -58,15 +56,8 @@ def strategy_contract_hash(label_horizon: int = 1) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def build_feature_panel(
-    daily_df: pd.DataFrame,
-    minute5_df: pd.DataFrame | None = None,
-    sentiment_snapshot: dict[str, dict[str, float]] | None = None,
-) -> pd.DataFrame:
-    """
-    Build vectorized Alpha158-style + Minute5Path + temporal-news-v2 cross-sectional feature panel
-    with strict T+1 excess VWAP return labels (D -> buy D+1 -> sell D+2) and lock filtering.
-    """
+def build_feature_panel(daily_df: pd.DataFrame) -> pd.DataFrame:
+    """Build historical daily features and one-session T+1 excess return labels."""
     df = daily_df.sort_values(["instrument", "trade_date"]).copy()
     g = df.groupby("instrument", sort=False)
 
@@ -125,34 +116,6 @@ def build_feature_panel(
         .fillna(0.0)
     )
 
-    # Intraday 5m path defaults (merged on latest date where available)
-    df["intraday_pm_strength"] = 0.0
-    df["late_vol_ratio"] = 0.25
-    df["intraday_range"] = df["amp_1d"]
-    if minute5_df is not None and not minute5_df.empty:
-        m5 = minute5_df.copy()
-        m5["trade_date"] = pd.to_datetime(m5["trade_date"])
-        m5_cols = ["instrument", "trade_date", "intraday_pm_strength", "late_vol_ratio", "intraday_range"]
-        m5 = m5[[c for c in m5_cols if c in m5.columns]].drop_duplicates(subset=["instrument", "trade_date"])
-        df = df.merge(m5, on=["instrument", "trade_date"], how="left", suffixes=("", "_m5"))
-        for col in ("intraday_pm_strength", "late_vol_ratio", "intraday_range"):
-            if f"{col}_m5" in df.columns:
-                df[col] = df[f"{col}_m5"].fillna(df[col])
-                df.drop(columns=[f"{col}_m5"], inplace=True)
-
-    # Point-in-time sentiment features (applied safely to latest observation date; neutral 0 on older unlabelled days)
-    df["sent_score"] = 0.0
-    df["sent_conf"] = 0.0
-    df["sent_has_news"] = 0.0
-    df["sent_sector_raw"] = 0.0
-    if sentiment_snapshot:
-        latest_day = df["trade_date"].max()
-        mask = df["trade_date"] == latest_day
-        for col in ("sent_score", "sent_conf", "sent_has_news", "sent_sector_raw"):
-            df.loc[mask, col] = df.loc[mask, "instrument"].map(
-                lambda inst, c=col: float(sentiment_snapshot.get(inst, {}).get(c, 0.0))
-            )
-
     # Ensure historical valuation & CYQ columns exist even on synthetic / legacy DataFrames
     if "signed_log_ps" not in df.columns:
         df["signed_log_ps"] = 0.0
@@ -165,19 +128,22 @@ def build_feature_panel(
         )
         g = df.groupby("instrument", sort=False)
 
-    # Strict T+1 VWAP label: predict on D -> buy VWAP on D+1 -> sell VWAP on D+2
-    buy_vwap = g["vwap"].shift(-1)
-    sell_vwap = g["vwap"].shift(-2)
-    buy_locked = g["is_limit_up_locked"].shift(-1).astype("boolean").fillna(False).to_numpy(dtype=bool)
-    sell_locked = g["is_limit_down_locked"].shift(-2).astype("boolean").fillna(False).to_numpy(dtype=bool)
-    if "tradestatus" in df.columns:
-        buy_susp = (g["tradestatus"].shift(-1).fillna(1).to_numpy(dtype=float) == 0)
-        sell_susp = (g["tradestatus"].shift(-2).fillna(1).to_numpy(dtype=float) == 0)
-    else:
-        buy_susp = np.zeros(len(df), dtype=bool)
-        sell_susp = np.zeros(len(df), dtype=bool)
-    raw_ret = sell_vwap / (buy_vwap + eps) - 1.0
-    raw_ret = raw_ret.where((buy_vwap > 0) & (sell_vwap > 0) & (~buy_locked) & (~sell_locked) & (~buy_susp) & (~sell_susp))
+    # A signal at D can enter at D+1 close and exit at D+2 open under T+1.
+    # A locked or suspended exit retains the D+2 mark instead of dropping the loss.
+    buy_close = g["close"].shift(-1)
+    sell_open = g["open"].shift(-2)
+    sell_close = g["close"].shift(-2)
+    buy_locked = g["is_limit_up_locked"].shift(-1).astype("boolean").fillna(False)
+    sell_locked = g["is_limit_down_locked"].shift(-2).astype("boolean").fillna(False)
+    buy_susp = g["tradestatus"].shift(-1).eq(0) if "tradestatus" in df else pd.Series(False, index=df.index)
+    sell_susp = g["tradestatus"].shift(-2).eq(0) if "tradestatus" in df else False
+    sell_mark = sell_open.where(~(sell_locked | sell_susp), sell_close)
+    calendar = pd.Series(sorted(df["trade_date"].unique()))
+    next_date = df["trade_date"].map(dict(zip(calendar, calendar.shift(-1))))
+    exit_date = df["trade_date"].map(dict(zip(calendar, calendar.shift(-2))))
+    contiguous = g["trade_date"].shift(-1).eq(next_date) & g["trade_date"].shift(-2).eq(exit_date)
+    eligible = contiguous & buy_close.gt(0) & sell_mark.gt(0) & ~buy_locked & ~buy_susp
+    raw_ret = (sell_mark / (buy_close + eps) - 1.0).where(eligible)
     df["label_raw_ret"] = raw_ret
     # Cross-sectional market excess return
     mkt_mean = df.groupby("trade_date")["label_raw_ret"].transform("mean")

@@ -10,6 +10,21 @@ let web: WebServer;
 const stockRequests: string[] = [];
 const api = fakeApi((url) => {
   if (url.pathname === '/api/health') return { ok: true };
+  if (url.pathname === '/api/stock/quant') {
+    stockRequests.push(url.pathname);
+    return {
+      predictionDate: '2026-11-30',
+      executionDate: '2026-12-01',
+      models: [],
+      rankings: [],
+      backtests: [],
+      sentiment: { models: [], riskOnlyAlerts: [] },
+      evaluations: [],
+      recentTasks: [],
+      tracking: { holding: [], postSell: [], archived: [] },
+      distilledInsights: [],
+    };
+  }
   if (url.pathname.startsWith('/api/stock/')) {
     stockRequests.push(url.pathname);
     return { today: '2026-11-30', currentPeriodKey: '2026-11', edition: null, index: [], trend: [] };
@@ -48,4 +63,27 @@ test('stock review documents name the selected period even when no edition has b
     assert.ok(html('title').text().includes(`股市复盘 · ${label}`));
     assert.ok(html('body').text().includes(`暂未出刊《股市复盘 · ${label}》`));
   }
+});
+
+
+test('regenerated stock issues reload the requested archive without using the previous browser cache', async () => {
+  const response = await fetch(`${web.origin}/stock/weekly/2026-W48.data?rev=123`);
+  assert.equal(response.status, 200, web.logs());
+  await response.text();
+  assert.equal(stockRequests.at(-1), '/api/stock/weekly/2026-W48');
+  assert.match(response.headers.get('cache-control') ?? '', /no-cache|no-store|max-age=0/);
+});
+
+test('stock quant route bypasses the 30s browser cache when rev query param is present', async () => {
+  const normal = await fetch(`${web.origin}/stock/quant.data`);
+  assert.equal(normal.status, 200, web.logs());
+  await normal.text();
+  assert.equal(stockRequests.at(-1), '/api/stock/quant');
+  assert.match(normal.headers.get('cache-control') ?? '', /max-age=(?:2[89]|30)/);
+
+  const bypassed = await fetch(`${web.origin}/stock/quant.data?rev=456`);
+  assert.equal(bypassed.status, 200, web.logs());
+  await bypassed.text();
+  assert.equal(stockRequests.at(-1), '/api/stock/quant');
+  assert.match(bypassed.headers.get('cache-control') ?? '', /no-cache|no-store|max-age=0/);
 });

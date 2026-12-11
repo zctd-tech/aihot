@@ -557,10 +557,27 @@ export interface SentimentWaveSnapshot {
   interactions: InteractionQaItem[];
 }
 
+export interface DailyStyleVerdict {
+  headline: string;
+  taboo: string;
+}
+
+export interface DailyShortTermMicro {
+  ladderSummary: string;
+  mainVsBranch: string;
+  highTargets: Array<{
+    name: string;
+    code?: string | null;
+    status: string;
+    note: string;
+  }>;
+}
+
 export interface DailyEditionContent {
   title: string;
   subtitle: string;
   leadParagraph: string;
+  styleVerdict?: DailyStyleVerdict | null;
   highlights: DailyHighlightItem[];
   crossDay: {
     summary: string;
@@ -577,6 +594,7 @@ export interface DailyEditionContent {
     analysis: string;
     capitalDrivers: string[];
     riskAlerts: string[];
+    shortTermMicro?: DailyShortTermMicro | null;
   };
   xwlbDivergence: {
     direction: DivergenceDirection;

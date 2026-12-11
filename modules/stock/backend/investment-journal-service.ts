@@ -1,12 +1,12 @@
+import { getPaperLedgerSummary } from "./paper-ledger-summary.ts";
+import { acquireStockTaskLock } from "./stock-task-lock.ts";
 import { z } from "zod";
 import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
-import { beijingDate } from "@aihot/contracts/time";
+import { BEIJING_TIMEZONE, beijingDate, isValidDate } from "@aihot/contracts/time";
 import { runStockChatJson } from "./llm.ts";
-import { getTrackingDashboardData } from "./position-tracking-service.ts";
 import { getQuantDashboardData, getTradingConsoleData } from "./quant-console-service.ts";
 import {
-  distillInsightsFromLessons,
   listDistilledInsights,
   persistDistilledReviewInsights,
   type DistilledInsightInput,
@@ -15,7 +15,7 @@ import {
 
 export { listDistilledInsights, type DistilledInsightView } from "./review-insights-service.ts";
 
-export const INVESTMENT_REVIEW_PROMPT_VERSION = "stock-investment-review-v3";
+export const INVESTMENT_REVIEW_PROMPT_VERSION = "stock-investment-review-v5";
 
 export interface DecisionLogInput {
   decisionKey: string;
@@ -46,14 +46,20 @@ export interface InvestmentLesson {
   ruleUpdate: string;
 }
 
+// Check reader-facing text before a model result can enter the journal or the rule library.
+const internalNotation = /\b(?:null|undefined|NaN|N\/A|totalEquity|initialCash|availableCash|marketValue|openPositionsCount|closedTrades|winRate|grossProfit|netProfit|totalFees|riskAppetiteScore|windDirection|xwlbDivergenceScore|ensembleRankIc|top3Quant|sourceVersion|modelInsightsComplete|decisionCount|riskBlocksCount)\b|[a-z][a-z0-9_]{2,}\s*=|[a-z]+(?:_[a-z]+)+|(?:^|\n)\s*(?:```|~~~)|"[^"\n]+"\s*:/i;
+const reviewText = (min: number) => z.string().trim().min(min).refine((text) => !internalNotation.test(text), {
+  message: "投资复盘正文含内部字段或数据占位符",
+});
+
 const DailyReviewBodySchema = z.object({
-  headline: z.string().min(6),
-  daily_review_md: z.string().min(20),
-  insights_md: z.string().min(20),
+  headline: reviewText(6),
+  daily_review_md: reviewText(20),
+  insights_md: reviewText(20),
   decision_reflections: z.array(
     z.object({
       decision_key: z.string(),
-      reflection: z.string(),
+      reflection: reviewText(2),
     }),
   ).default([]),
 });
@@ -79,19 +85,19 @@ export function normalizeInsightConfidence(value: unknown): number | undefined {
 export const DailyReviewInsightsSchema = z.object({
   lessons: z.array(
     z.object({
-      tag: z.string().min(1),
-      title: z.string().min(2),
-      detail: z.string().min(6),
-      rule_update: z.string().default(""),
+      tag: reviewText(1),
+      title: reviewText(2),
+      detail: reviewText(6),
+      rule_update: reviewText(0).default(""),
     }),
   ).default([]),
   distilled_insights: z.array(
     z.object({
       insight_key: z.string().optional(),
-      category: z.string().min(1),
-      title: z.string().min(2),
-      summary: z.string().min(6),
-      action_rule: z.string().min(4),
+      category: reviewText(1),
+      title: reviewText(2),
+      summary: reviewText(6),
+      action_rule: reviewText(4),
       applies_to: z.enum(["BUY", "SELL", "HOLD", "RISK", "ALL"]).default("ALL"),
       confidence: z
         .union([z.number(), z.string()])
@@ -100,7 +106,7 @@ export const DailyReviewInsightsSchema = z.object({
         .transform((v) => normalizeInsightConfidence(v)),
     }),
   ).default([]),
-  next_day_focus: z.array(z.string()).default([]),
+  next_day_focus: z.array(reviewText(2)).default([]),
 });
 
 /** 幂等写入或更新单条投资决策档案，确保每一笔买/卖/持有/风控拦截都可追溯学习。 */
@@ -125,6 +131,7 @@ export async function recordDecisionLog(input: DecisionLogInput): Promise<void> 
       ${sql.json((input.executionResult ?? {}) as never)}, now()
     )
     ON CONFLICT (decision_key) DO UPDATE SET
+      business_date = EXCLUDED.business_date,
       client_order_id = COALESCE(EXCLUDED.client_order_id, stock_decision_logs.client_order_id),
       model_used = EXCLUDED.model_used,
       jev_decision_json = EXCLUDED.jev_decision_json,
@@ -138,61 +145,217 @@ export async function recordDecisionLog(input: DecisionLogInput): Promise<void> 
   `;
 }
 
-/** 将最新 FIFO 已实现成交结果回写到对应的决策学习档案中，自动标注 WIN/LOSS/NEUTRAL 与真实收益率。 */
-export async function syncDecisionOutcomesFromLedger(): Promise<number> {
-  const trades = await sql<{
-    instrument: string;
-    buy_date: string;
-    sell_date: string;
-    net_return: number;
-    gross_profit: number;
-    net_profit: number;
-    buy_order_id: string;
-    sell_order_id: string;
-  }[]>`
-    SELECT instrument, to_char(buy_date, 'YYYY-MM-DD') AS buy_date,
-           to_char(sell_date, 'YYYY-MM-DD') AS sell_date,
-           net_return, gross_profit, net_profit, buy_order_id, sell_order_id
-    FROM stock_realized_trades
-    ORDER BY sell_date DESC
-    LIMIT 100
+function ledgerOutcomes(asOf: string | null) {
+  return sql`
+    SELECT decision.id, sum(trade.net_profit) AS net_profit,
+           sum(trade.net_profit) / NULLIF(sum(trade.cost_basis + trade.buy_fee), 0) AS realized_return
+    FROM stock_realized_trades trade
+    CROSS JOIN LATERAL (VALUES (trade.buy_order_id, 'BUY', 'BUY_DECISION'),
+                               (trade.sell_order_id, 'SELL', 'SELL_DECISION')) AS fill(order_id, side, kind)
+    JOIN stock_order_attempts ord ON ord.client_order_id = fill.order_id AND ord.status = 'FILLED'
+      AND ord.account_key = trade.account_key AND ord.instrument = trade.instrument AND ord.side = fill.side
+    JOIN stock_decision_logs decision ON decision.instrument = trade.instrument AND decision.action = fill.side
+      AND decision.risk_verdict <> 'BLOCK'
+      AND (
+        (decision.decision_type = 'EXECUTION_RESULT' AND decision.client_order_id = ord.client_order_id)
+        OR (ord.plan_id IS NOT NULL AND decision.decision_type = fill.kind AND decision.plan_id = ord.plan_id)
+        OR (
+          ord.plan_id IS NULL
+          AND decision.plan_id IS NOT NULL
+          AND decision.decision_type = fill.kind
+          AND decision.business_date = ord.business_date
+          AND NOT EXISTS (
+            SELECT 1 FROM stock_decision_logs d2
+            WHERE d2.instrument = decision.instrument
+              AND d2.business_date = decision.business_date
+              AND d2.action = decision.action
+              AND d2.decision_type = decision.decision_type
+              AND d2.risk_verdict <> 'BLOCK'
+              AND d2.plan_id IS NOT NULL
+              AND (d2.created_at, d2.id) > (decision.created_at, decision.id)
+          )
+        )
+      )
+    WHERE (${asOf}::date IS NULL OR trade.sell_date <= ${asOf}::date)
+      AND trade.account_key = 'paper:default'
+    GROUP BY decision.id
   `;
-  let updated = 0;
-  for (const t of trades) {
-    const outcome = t.net_profit > 0 ? "WIN" : t.net_profit < 0 ? "LOSS" : "NEUTRAL";
-    const res = await sql`
-      UPDATE stock_decision_logs
-      SET outcome_status = ${outcome},
-          realized_return = ${t.net_return},
-          updated_at = now()
-      WHERE instrument = ${t.instrument}
-        AND (business_date = ${t.buy_date}::date OR business_date = ${t.sell_date}::date)
-        AND outcome_status = 'PENDING'
-    `;
-    updated += res.count;
-  }
-  return updated;
+}
+
+/** Reconcile only decisions tied to filled orders in the FIFO ledger, including prior bad attributions. */
+export async function syncDecisionOutcomesFromLedger(): Promise<number> {
+  const updated = await sql`
+    WITH outcomes AS (${ledgerOutcomes(null)}), states AS (
+      SELECT decision.id,
+             CASE WHEN outcomes.net_profit > 0 THEN 'WIN' WHEN outcomes.net_profit < 0 THEN 'LOSS'
+                  WHEN outcomes.id IS NOT NULL THEN 'NEUTRAL' ELSE 'PENDING' END AS status,
+             outcomes.realized_return
+      FROM stock_decision_logs decision LEFT JOIN outcomes USING (id)
+      WHERE decision.outcome_status IN ('PENDING', 'WIN', 'LOSS', 'NEUTRAL')
+    )
+    UPDATE stock_decision_logs decision
+    SET outcome_status = states.status, realized_return = states.realized_return, updated_at = now()
+    FROM states WHERE states.id = decision.id AND
+      (decision.outcome_status, decision.realized_return) IS DISTINCT FROM (states.status, states.realized_return)
+  `;
+  return updated.count;
+}
+
+async function getHistoricalReviewRankings(reviewDate: string): Promise<{
+  rankings: string[];
+  predictionDate: string | null;
+}> {
+  const rows = await sql<{ stock_name: string; instrument: string; rank: number; prediction_date: string }[]>`
+    WITH latest_run AS (
+      SELECT model_version_id, prediction_date FROM stock_prediction_ranks
+      WHERE model_id = 'ENSEMBLE_FUSION' AND prediction_date <= ${reviewDate}::date
+        AND created_at < (${reviewDate}::date + 1)::timestamp AT TIME ZONE ${BEIJING_TIMEZONE}
+      ORDER BY prediction_date DESC, created_at DESC, id DESC LIMIT 1
+    )
+    SELECT r.stock_name, r.instrument, r.rank, to_char(r.prediction_date, 'YYYY-MM-DD') AS prediction_date
+    FROM stock_prediction_ranks r
+    JOIN latest_run USING (model_version_id, prediction_date)
+    WHERE r.created_at < (${reviewDate}::date + 1)::timestamp AT TIME ZONE ${BEIJING_TIMEZONE}
+    ORDER BY r.rank ASC LIMIT 3
+  `;
+  return {
+    rankings: rows.map((row) => `${row.stock_name}(${row.instrument.slice(2)})#${row.rank}`),
+    predictionDate: rows[0]?.prediction_date ?? null,
+  };
+}
+
+async function getDatedReviewEvidence(reviewDate: string) {
+  const [orders, trades, notes] = await Promise.all([
+    sql<{ stock: string; side: string; quantity: number; price: number; fees: number }[]>`
+      SELECT coalesce(nullif(stock_name, ''), instrument) AS stock, side,
+             filled_quantity AS quantity, average_fill_price AS price, fee_total AS fees
+      FROM stock_order_attempts
+      WHERE business_date = ${reviewDate}::date AND account_key = 'paper:default' AND status = 'FILLED'
+      ORDER BY created_at DESC, client_order_id LIMIT 10
+    `,
+    sql<{ stock: string; quantity: number; gross: number; fees: number; net: number }[]>`
+      SELECT coalesce(nullif(max(stock_name), ''), instrument) AS stock, sum(quantity)::int AS quantity,
+             sum(gross_profit) AS gross, sum(buy_fee + sell_fee) AS fees, sum(net_profit) AS net
+      FROM stock_realized_trades
+      WHERE sell_date = ${reviewDate}::date AND account_key = 'paper:default'
+      GROUP BY instrument, sell_order_id
+      ORDER BY abs(sum(net_profit)) DESC, sell_order_id LIMIT 6
+    `,
+    sql<{ stock: string; phase: string; entry_change: number | null; exit_change: number | null; analysis: string }[]>`
+      SELECT coalesce(nullif(w.stock_name, ''), n.instrument) AS stock, n.phase,
+             n.pnl_since_entry_pct AS entry_change, n.change_since_exit_pct AS exit_change,
+             left(n.analysis_md, 420) AS analysis
+      FROM stock_tracking_notes n JOIN stock_tracking_watches w ON w.id = n.watch_id
+      WHERE n.track_date = ${reviewDate}::date
+        AND n.updated_at < (${reviewDate}::date + 1)::timestamp AT TIME ZONE ${BEIJING_TIMEZONE}
+      ORDER BY n.instrument LIMIT 12
+    `,
+  ]);
+  return { orders, trades, notes };
+}
+
+const amount = (value: number) => `${value.toFixed(2)} 元`;
+const percentage = (fraction: number) => `${(fraction * 100).toFixed(1)}%`;
+
+function ledgerText(summary: Awaited<ReturnType<typeof getPaperLedgerSummary>>) {
+  return summary.closedTrades === 0 ? "没有已实现卖出记录"
+    : `${summary.closedTrades} 笔卖单结算，毛盈亏 ${amount(summary.grossProfit)}，费用 ${amount(summary.totalFees)}，净盈亏 ${amount(summary.netProfit)}，净盈利笔数占比 ${percentage(summary.winRate)}`;
+}
+
+function reviewJson(value: unknown) {
+  return JSON.stringify(value, (_key, field) => {
+    if (field === null || (typeof field === "number" && !Number.isFinite(field))) return undefined;
+    return field;
+  }, 2);
 }
 
 /**
  * 每日投资数据总结、复盘与投资心得生成（`stockReview` 能力，完整记账）。
  * 拆成两次模型调用：第一次出复盘正文，第二次基于正文沉淀教训与心得规则，避免单次长 JSON 超输出预算被截断。
  */
+type InvestmentReviewSource = { version: string; rankings: string[] };
+
+/** Keep the readiness check and the ranking snapshot in one database read. */
+async function getInvestmentReviewSource(reviewDate: string): Promise<InvestmentReviewSource | null> {
+  const [source] = await sql<InvestmentReviewSource[]>`
+    SELECT concat(edition.updated_at::text, '/', rank_run.model_version_id::text, '/',
+                  md5(to_jsonb(top.rankings)::text)) AS version, top.rankings
+    FROM stock_daily_editions edition
+    JOIN LATERAL (
+      SELECT ranks.model_version_id
+      FROM stock_prediction_ranks ranks
+      JOIN stock_model_versions model ON model.id = ranks.model_version_id
+      WHERE ranks.model_id = 'ENSEMBLE_FUSION' AND ranks.prediction_date = edition.report_date
+      ORDER BY model.created_at DESC, model.id DESC LIMIT 1
+    ) rank_run ON true
+    JOIN LATERAL (
+      SELECT array_agg(concat(r.stock_name, '(', substring(r.instrument from 3), ')#', r.rank)
+                       ORDER BY r.rank, r.instrument) AS rankings
+      FROM (
+        SELECT stock_name, instrument, rank FROM stock_prediction_ranks
+        WHERE model_id = 'ENSEMBLE_FUSION' AND prediction_date = edition.report_date
+          AND model_version_id = rank_run.model_version_id
+        ORDER BY rank, instrument LIMIT 3
+      ) r
+    ) top ON true
+    WHERE edition.report_date = ${reviewDate}::date AND edition.is_trading_day
+  `;
+  return source ?? null;
+}
+
+export async function getInvestmentReviewSourceVersion(reviewDate: string): Promise<string | null> {
+  return (await getInvestmentReviewSource(reviewDate))?.version ?? null;
+}
+
+export async function generateScheduledInvestmentReview(reviewDate: string) {
+  const source = await getInvestmentReviewSource(reviewDate);
+  if (!source) return null;
+  return generateDailyInvestmentReview({ reviewDate, onlyIfIncomplete: true, source, attemptTag: source.version });
+}
+
 export async function generateDailyInvestmentReview(opts: {
   reviewDate?: string;
   attemptTag?: string;
+  onlyIfIncomplete?: boolean;
+  source?: InvestmentReviewSource;
 } = {}) {
-  const reviewDate = opts.reviewDate ?? beijingDate(Date.now());
+  const today = beijingDate(Date.now());
+  const reviewDate = opts.reviewDate ?? today;
+  if (!isValidDate(reviewDate) || reviewDate > today) throw new Error("复盘日期无效");
+  const release = await acquireStockTaskLock(`investment-review:${reviewDate}`, () =>
+    new Error(`${reviewDate} 投资复盘正在生成`),
+  );
+  try {
+    return await generateInvestmentReview(reviewDate, opts);
+  } finally {
+    await release();
+  }
+}
+
+async function generateInvestmentReview(reviewDate: string, opts: {
+  attemptTag?: string;
+  onlyIfIncomplete?: boolean;
+  source?: InvestmentReviewSource;
+}) {
+  const [previous] = await sql`
+    SELECT *, to_char(review_date, 'YYYY-MM-DD') AS review_date
+    FROM stock_investment_reviews WHERE review_date = ${reviewDate}::date
+  `;
+  const previousHasModelBody = previous && previous.model_used !== "deterministic-review-v1";
+  const previousHasInsights = previousHasModelBody && (
+    previous.data_summary_json?.modelInsightsComplete ??
+    (previous.lessons_json.length > 0 && previous.lessons_json[0]?.title !== "市场冰点期严守 L1 仓位阀门")
+  );
+  if (opts.onlyIfIncomplete && previousHasInsights &&
+      previous.data_summary_json?.promptVersion === INVESTMENT_REVIEW_PROMPT_VERSION &&
+      (!opts.source || previous.data_summary_json?.sourceVersion === opts.source.version)) return previous;
+
   await syncDecisionOutcomesFromLedger();
 
-  const [quant, trading, tracking, dayDecisions, dailyRows, prevReviews, existingInsights] = await Promise.all([
-    getQuantDashboardData(),
-    getTradingConsoleData(),
-    getTrackingDashboardData().catch(() => ({
-      holding: [],
-      postSell: [],
-      stats: { holdingCount: 0, postSellCount: 0, strongSellAlerts: 0, validatedExits: 0, missedExits: 0 },
-    })),
+  const historical = reviewDate !== beijingDate(Date.now());
+  const [quant, trading, dayDecisions, dailyRows, prevReviews, existingInsights, realized, historicalRanks, dayLedger, dated] = await Promise.all([
+    historical ? null : getQuantDashboardData(),
+    historical ? null : getTradingConsoleData(),
     sql<{
       decision_key: string;
       decision_type: string;
@@ -215,11 +378,18 @@ export async function generateDailyInvestmentReview(opts: {
       SELECT decision_key, decision_type, instrument, stock_name, sector_name, action,
              model_used, quant_rank, quant_score, sentiment_score, risk_temp,
              reasoning_md, risk_verdict, jev_decision_json, execution_result_json,
-             outcome_status, realized_return
-      FROM stock_decision_logs
-      WHERE business_date <= ${reviewDate}::date
-      ORDER BY business_date DESC, created_at DESC
-      LIMIT 30
+             CASE WHEN outcomes.net_profit > 0 THEN 'WIN' WHEN outcomes.net_profit < 0 THEN 'LOSS'
+                  WHEN outcomes.id IS NOT NULL THEN 'NEUTRAL' WHEN decision.outcome_status = 'SKIPPED' THEN 'SKIPPED'
+                  ELSE 'PENDING' END AS outcome_status,
+             outcomes.realized_return
+      FROM stock_decision_logs decision
+      LEFT JOIN (${ledgerOutcomes(reviewDate)}) outcomes ON outcomes.id = decision.id
+      WHERE decision.business_date = ${reviewDate}::date
+        AND NOT EXISTS (
+          SELECT 1 FROM stock_trade_plans plan WHERE plan.plan_id = decision.plan_id
+            AND plan.target_execution_date > ${reviewDate}::date
+        )
+      ORDER BY created_at DESC, decision.id DESC
     `,
     sql<{
       report_date: string;
@@ -232,8 +402,7 @@ export async function generateDailyInvestmentReview(opts: {
       SELECT to_char(report_date, 'YYYY-MM-DD') AS report_date, wind_direction,
              risk_appetite_score, xwlb_divergence_direction, xwlb_divergence_score, lead_paragraph
       FROM stock_daily_editions
-      ORDER BY report_date DESC
-      LIMIT 1
+      WHERE is_trading_day AND report_date = ${reviewDate}::date
     `,
     sql<{ review_date: string; headline: string; lessons_json: InvestmentLesson[] }[]>`
       SELECT to_char(review_date, 'YYYY-MM-DD') AS review_date, headline, lessons_json
@@ -242,34 +411,71 @@ export async function generateDailyInvestmentReview(opts: {
       ORDER BY review_date DESC
       LIMIT 3
     `,
-    listDistilledInsights({ status: "ACTIVE", limit: 15 }).catch(() => [] as DistilledInsightView[]),
+    historical ? [] : listDistilledInsights({ status: "ACTIVE", limit: 15 }).catch(() => [] as DistilledInsightView[]),
+    getPaperLedgerSummary(reviewDate),
+    historical && !opts.source ? getHistoricalReviewRankings(reviewDate) : { rankings: [], predictionDate: null },
+    getPaperLedgerSummary(reviewDate, true),
+    getDatedReviewEvidence(reviewDate),
   ]);
 
   const dailyEd = dailyRows[0];
-  const ensModel = quant.models.find((m) => m.modelId === "ENSEMBLE_FUSION");
+  const ensModel = quant?.models.find((m) => m.modelId === "ENSEMBLE_FUSION");
+  // These values are only measured on the review date. Reuse the saved snapshot on reruns.
+  const archived = previous?.data_summary_json;
   const dataSummary = {
     reviewDate,
-    totalEquity: trading.account.totalEquity,
-    initialCash: trading.account.initialCash,
-    availableCash: trading.account.availableCash,
-    marketValue: trading.account.marketValue,
-    openPositionsCount: trading.positions.length,
-    closedTrades: trading.realizedSummary.closedTrades,
-    winRate: trading.realizedSummary.winRate,
-    grossProfit: trading.realizedSummary.grossProfit,
-    netProfit: trading.realizedSummary.netProfit,
-    totalFees: trading.realizedSummary.totalFees,
+    promptVersion: INVESTMENT_REVIEW_PROMPT_VERSION,
+    sourceVersion: opts.source?.version ?? null,
+    totalEquity: trading?.account.totalEquity ?? (archived?.totalEquity ?? null) as number | null,
+    initialCash: trading?.account.initialCash ?? (archived?.initialCash ?? null) as number | null,
+    availableCash: trading?.account.availableCash ?? (archived?.availableCash ?? null) as number | null,
+    marketValue: trading?.account.marketValue ?? (archived?.marketValue ?? null) as number | null,
+    openPositionsCount: trading?.positions.length ?? (archived?.openPositionsCount ?? null) as number | null,
+    closedTrades: realized.closedTrades,
+    winRate: realized.winRate,
+    grossProfit: realized.grossProfit,
+    netProfit: realized.netProfit,
+    totalFees: realized.totalFees,
     decisionCount: dayDecisions.length,
     riskBlocksCount: dayDecisions.filter((d) => d.risk_verdict === "BLOCK").length,
-    riskAppetiteScore: dailyEd?.risk_appetite_score ?? 50,
-    windDirection: dailyEd?.wind_direction ?? "结构轮动",
-    xwlbDivergenceScore: dailyEd?.xwlb_divergence_score ?? 0,
-    ensembleRankIc: Number(ensModel?.metrics?.rankIcMean ?? 0),
-    top3Quant: quant.rankings.slice(0, 3).map((r) => `${r.stockName}(${r.code})#${r.rank}`),
+    riskAppetiteScore: dailyEd?.risk_appetite_score ?? null,
+    windDirection: dailyEd?.wind_direction ?? null,
+    xwlbDivergenceScore: dailyEd?.xwlb_divergence_score ?? null,
+    ensembleRankIc: ensModel?.metrics?.rankIcMean == null ? null : Number(ensModel.metrics.rankIcMean),
+    top3Quant: opts.source?.rankings ?? quant?.rankings.slice(0, 3).map((r) => `${r.stockName}(${r.code})#${r.rank}`) ?? historicalRanks.rankings,
+    modelInsightsComplete: false,
   };
 
+  const marketText = dailyEd
+    ? `${dailyEd.wind_direction}，风险偏好 ${dailyEd.risk_appetite_score}/100。新闻联播与盘面偏离度 ${dailyEd.xwlb_divergence_score}（${dailyEd.xwlb_divergence_direction}）。`
+    : "";
+  const accountFacts = [
+    dataSummary.totalEquity != null && `总权益 ${amount(dataSummary.totalEquity)}`,
+    dataSummary.availableCash != null && `可用资金 ${amount(dataSummary.availableCash)}`,
+    dataSummary.openPositionsCount != null && `持仓 ${dataSummary.openPositionsCount} 只`,
+  ].filter(Boolean);
+  const accountText = accountFacts.length > 0 ? `当日模拟盘账户快照：${accountFacts.join("，")}。` : "";
+  const missingRankText = historical && !opts.source && historicalRanks.predictionDate !== reviewDate
+    ? (historicalRanks.predictionDate
+      ? `当日盘后量化模型排名缺失，下文量化候选取自上一期 ${historicalRanks.predictionDate} 盘后排名，仅供前序背景参考，不可当作当日新排名。`
+      : "当日盘后量化模型排名缺失。")
+    : "";
+  const evidenceSummary = [
+    `复盘日期 ${reviewDate}，模拟盘。`,
+    `当日已实现账本：${ledgerText(dayLedger)}。`,
+    `截至当日累计已实现账本：${ledgerText(realized)}。`,
+    historical && !accountText ? "没有归档的历史账户快照，日志里的仓位和现金数字只是当时记载，不能当作成交后的账户状态。" : "",
+    missingRankText,
+    accountText,
+    marketText,
+    `记录 ${dayDecisions.length} 条决策日志，其中明确风控拦截 ${dataSummary.riskBlocksCount} 条。日志条数不等于成交笔数。`,
+  ].filter(Boolean).join("\n");
+  const sampledDecisions = dayDecisions.slice(0, 15);
+
   let modelUsed = "deterministic-review-v1";
-  let headline = `${reviewDate} 投资复盘：总权益 ¥${dataSummary.totalEquity.toFixed(2)}，记录 ${dayDecisions.length} 项决策`;
+  let headline = dataSummary.totalEquity === null
+    ? `${reviewDate} 投资复盘：记录 ${dayDecisions.length} 项决策`
+    : `${reviewDate} 投资复盘：总权益 ¥${dataSummary.totalEquity.toFixed(2)}，记录 ${dayDecisions.length} 项决策`;
   let dailyReviewMd = "";
   let insightsMd = "";
   let decisionReflections: Array<{ decision_key: string; reflection: string }> = [];
@@ -285,65 +491,46 @@ export async function generateDailyInvestmentReview(opts: {
         subject: `investment_review:${reviewDate}`,
         promptVersion: `${INVESTMENT_REVIEW_PROMPT_VERSION}-body`,
         system:
-          "你是资深 A 股量化交易员与投资复盘教练。请客观、犀利、不粉饰错误地复盘当日投资数据、长期跟踪标的（含持有中与卖后追踪验证）与全部决策，严格输出 JSON。",
-        user: `请基于以下【当日投资数据、量化排名、持仓与卖后长期跟踪档案、全部投资决策档案与风控拦截】，撰写今日投资复盘正文，严格输出 JSON：
+          "你是写给普通投资者看的模拟盘复盘编辑。只根据所附证据，用简明中文解释哪里判断得对、哪里执行走样，以及下一交易日怎样检验。只输出约定的 JSON，字段里的文字须可以直接发布。",
+        user: `写一篇简短、有明确主线的复盘。输出 JSON：
 {
-  "headline": "35字内核心复盘标题（点出市场温度、操作纪律与盈亏/风控焦点）",
-  "daily_review_md": "结构化 Markdown 每日复盘（含：一、今日投资数据与仓位体检；二、持有中与已卖出标的长期跟踪复盘（结合板块、新闻联播与买卖后走势验证）；三、逐笔决策质量剖析与因子一致性检验）",
-  "insights_md": "深度投资心得（200-450字，结合今日真实盘面、卖后验证与纪律执行，写给投资者复盘学习的干货认知）",
-  "decision_reflections": [
-    { "decision_key": "对应决策的 decision_key", "reflection": "针对该笔决策的简短复盘点评（40字内）" }
-  ]
+  "headline": "一句话概括最重要的发现，35 字内",
+  "daily_review_md": "使用两个二级小标题「今天发生了什么」和「最值得复盘的一笔或一个决定」，先说结论，再用 1–2 个关键数字或案例说明。前者写市场与真实成交，后者按原来怎么判断、实际怎么执行、结果如何、下一次怎么核对来写。",
+  "insights_md": "用 1–2 个短段写出一条可迁移的经验。给出触发条件、要核对的记录和证据变化时推翻判断的条件，不重复正文数字。",
+  "decision_reflections": [{ "decision_key": "原始决策键", "reflection": "40 字内的中文点评" }]
 }
+写作规则：
+- 标题、正文、心得和点评使用自然中文。内部变量、原始 JSON、枚举值、ID、代码块和空值占位符不得出现在读者文案。股票优先写简称，只有可能混淆时带一次证券代码。
+- 明确区别当日已实现与累计已实现、计划与成交、候选排名与持仓、结果与推测。累计收益不能归因于今天。无成交时复盘一项有记录的观望、延期或风控决定。无执行回执时只说明未核实，不能断言漏单或违反纪律。
+- 成交样本能证明买卖已发生。决策档案里的回执字段为空，只能说明尚未核实该计划与成交的对应关系。日志里的仓位和现金比例只作为原计划的记载，不代表收盘或成交后的实际比例。没有成交后快照时，不判定是否清仓、超卖、达到仓位目标或回补现金垫。
+- 正的已实现盈亏只证明卖价覆盖了成本及费用。卖后涨跌和排名变化单独陈述。缺少可比较的基准、时间窗口和持有对照时，禁用「躲过下跌」「避险成功」「卖飞」「规则验证通过」等定性。盘弱或排名下滑本身不能证明卖出有利，也不能作为调整仓位阈值的依据。
+- 账本的费用是成交记录中的买卖费用。滑点应另用执行基准价对照成交价估算，不能当成费用的组成项来拆。不能从累计盈亏推断交易频率过高，也不能用小样本写出通用买卖阈值。零笔平仓时不写胜率。
+- 缺资料时只交代它影响哪条结论、需要核对哪份记录。下一步是核对动作，未经验证的假设不得写成交易指令。少用套话，短段落内直接叙述事实和判断。
 
-【当日投资数据汇总】
-${JSON.stringify(dataSummary, null, 2)}
+【账本、账户与市场】
+${evidenceSummary}
+${dailyEd?.lead_paragraph ?? ""}
 
-【当前持仓与成交】
-${JSON.stringify({ positions: trading.positions, recentOrders: trading.orderAttempts.slice(0, 10), realizedTrades: trading.realizedTrades.slice(0, 10) }, null, 2)}
+【当日成交样本】
+${dated.orders.length ? dated.orders.map((o) => `${o.stock} ${o.side === "BUY" ? "买入" : "卖出"} ${o.quantity} 股，成交均价 ${amount(o.price)}，本单费用 ${amount(o.fees)}。`).join("\n") : "无成交回执。"}
 
-【买入后 & 卖出后长期跟踪档案（含板块/联播/投资洞察最新研判）】
-${JSON.stringify(
-  {
-    stats: tracking.stats,
-    holding: tracking.holding.map((w) => ({
-      stock: `${w.stockName}(${w.code})`,
-      sector: w.sectorName,
-      entryDate: w.entryDate,
-      entryPrice: w.entryPrice,
-      lastPrice: w.lastPrice,
-      sinceEntryPct: w.sinceEntryPct,
-      trackingDays: w.trackingDays,
-      stance: w.latestStance,
-      signalScore: w.latestSignalScore,
-      summary: w.latestSummary,
-      actionSuggestion: w.notes[0]?.actionSuggestion ?? "",
-      latestAnalysisSnippet: w.notes[0]?.analysisMd?.slice(0, 420) ?? "",
-    })),
-    postSell: tracking.postSell.map((w) => ({
-      stock: `${w.stockName}(${w.code})`,
-      sector: w.sectorName,
-      exitDate: w.exitDate,
-      exitPrice: w.exitPrice,
-      lastPrice: w.lastPrice,
-      sinceExitPct: w.sinceExitPct,
-      trackingDays: w.trackingDays,
-      stance: w.latestStance,
-      signalScore: w.latestSignalScore,
-      summary: w.latestSummary,
-      actionSuggestion: w.notes[0]?.actionSuggestion ?? "",
-      latestAnalysisSnippet: w.notes[0]?.analysisMd?.slice(0, 420) ?? "",
-    })),
-  },
-  null,
-  2,
-)}
+【当日已结算卖单样本】
+${dated.trades.map((t) => `${t.stock} ${t.quantity} 股，毛盈亏 ${amount(t.gross)}，买卖费用 ${amount(t.fees)}，净盈亏 ${amount(t.net)}。`).join("\n")}
 
-【近期投资决策档案】
-${JSON.stringify(dayDecisions.slice(0, 15), null, 2)}
+【同日跟踪笔记】
+${reviewJson(dated.notes.map((n) => ({
+  标的: n.stock,
+  跟踪阶段: n.phase === "POST_SELL" ? "卖出后" : "持有中",
+  买入后涨跌: n.entry_change == null ? undefined : `${n.entry_change.toFixed(1)}%`,
+  卖出后涨跌: n.exit_change == null ? undefined : `${n.exit_change.toFixed(1)}%`,
+  笔记: n.analysis,
+})))}
 
-【股市日报大势参考】
-${JSON.stringify(dailyEd ?? {}, null, 2)}`,
+【当前持仓（有账户快照时）与该期量化候选】
+${reviewJson({ 当前持仓: trading?.positions.map((p) => p.stockName), 量化候选: dataSummary.top3Quant })}
+
+【当日决策样本，决策键仅用于回填点评】
+${reviewJson(sampledDecisions)}`,
         schema: DailyReviewBodySchema,
         maxTokens: 8192,
         temperature: 0.25,
@@ -356,14 +543,6 @@ ${JSON.stringify(dailyEd ?? {}, null, 2)}`,
       insightsMd = res.data.insights_md.trim();
       decisionReflections = res.data.decision_reflections;
 
-      for (const ref of decisionReflections) {
-        if (!ref.decision_key || !ref.reflection) continue;
-        await sql`
-          UPDATE stock_decision_logs
-          SET post_reflection = ${ref.reflection}, updated_at = now()
-          WHERE decision_key = ${ref.decision_key}
-        `;
-      }
     } catch (err) {
       console.warn("[stock/journal] daily review body call fell back to deterministic summary:", err instanceof Error ? err.message : String(err));
     }
@@ -376,8 +555,10 @@ ${JSON.stringify(dailyEd ?? {}, null, 2)}`,
           subject: `investment_review_insights:${reviewDate}`,
           promptVersion: `${INVESTMENT_REVIEW_PROMPT_VERSION}-insights`,
           system:
-            "你是资深 A 股量化交易员与投资复盘教练。你刚刚已经完成了今日投资复盘的前半段正文，现在请直接承接你上一步的生成结果继续续写后半段（提炼可复用教训、沉淀长期复盘心得库、列出明日重点观察项），保持观点、数据与结论与前半段严格一致，不要重复输出前半段字段，严格输出 JSON。",
-          user: `以下是你上一步刚刚生成的【今日复盘前半段结果】，请直接在此基础上续写后半段 JSON（lessons、distilled_insights、next_day_focus），将真正可落地到下一阶段开放验证（买点准入、卖点离场、持仓跟踪与仓位风控）的复盘心得沉淀进长期心得库，严格输出 JSON：
+            "你负责从模拟盘复盘提炼有证据的经验。所有读者文案用自然中文，不写内部字段、代码、枚举或数据占位符。只输出约定的 JSON。",
+          user: `基于下面的复盘和账本，最多提炼两条心得和两项下一交易日观察。每条须有可核验的事实、适用条件和核对动作。
+${historical ? "这是历史复盘。distilled_insights 留空，只写复盘观察和记录核对，不修改当前交易规则。" : "长期心得只沉淀已核实且能重复验证的记录核对项。不得从单日仓位记载或单笔成交提炼新的买卖条件。"}
+已完成成交与原计划是否按比例执行，是两个不同的问题。盈利不证明卖出后的走势判断正确，未核实执行结果的目标、仓位与现金比例不能写成已验证。禁止建议冻结权限、调整仓位或改变买卖门槛。缺少充分证据时相应数组留空。不要复述正文或编造数据。输出 JSON：
 {
   "lessons": [
     {
@@ -393,7 +574,7 @@ ${JSON.stringify(dailyEd ?? {}, null, 2)}`,
       "category": "买点纪律 | 卖点纪律 | 仓位管理 | 风控纪律 | 情绪周期 | 量化因子 | 长期跟踪",
       "title": "18字内精炼可复用心得标题",
       "summary": "60字内提炼的底层经验与适用场景",
-      "action_rule": "60字内给「开放验证」AI 交易计划与准入裁决直接执行的硬规则或检查项",
+      "action_rule": "60字内说明要核对的原始记录与判断标准，不新增买卖规则或门槛",
       "applies_to": "BUY | SELL | HOLD | RISK | ALL",
       "confidence": 0.78
     }
@@ -404,8 +585,8 @@ ${JSON.stringify(dailyEd ?? {}, null, 2)}`,
 【上一步已生成的今日复盘前半段（请承接此内容续写）】
 ${JSON.stringify({ headline, daily_review_md: dailyReviewMd, insights_md: insightsMd, decision_reflections: decisionReflections }, null, 2)}
 
-【当日投资数据汇总】
-${JSON.stringify(dataSummary, null, 2)}
+【账本、账户与市场】
+${evidenceSummary}
 
 【已沉淀的长期复盘心得库（请在此基础上强化、迭代或补充新心得，避免重复造词）】
 ${JSON.stringify(
@@ -425,7 +606,7 @@ ${JSON.stringify(
 )}
 
 【最近历史复盘（用于连续进化，避免重复废话）】
-${JSON.stringify(prevReviews, null, 2)}`,
+${reviewJson(prevReviews)}`,
           schema: DailyReviewInsightsSchema,
           maxTokens: 6144,
           temperature: 0.25,
@@ -433,13 +614,13 @@ ${JSON.stringify(prevReviews, null, 2)}`,
         });
 
         if (res.model !== modelUsed) modelUsed = `${modelUsed} + ${res.model}`;
-        lessons = res.data.lessons.slice(0, 5).map((l) => ({
+        lessons = res.data.lessons.slice(0, 2).map((l) => ({
           tag: l.tag,
           title: l.title,
           detail: l.detail,
           ruleUpdate: l.rule_update,
         }));
-        distilledInputs = res.data.distilled_insights.slice(0, 5).map((d) => ({
+        distilledInputs = res.data.distilled_insights.slice(0, 2).map((d) => ({
           insightKey: d.insight_key,
           category: d.category,
           title: d.title,
@@ -448,85 +629,81 @@ ${JSON.stringify(prevReviews, null, 2)}`,
           appliesTo: d.applies_to,
           confidence: d.confidence,
         }));
-        nextDayFocus = res.data.next_day_focus.slice(0, 5);
+        nextDayFocus = res.data.next_day_focus.slice(0, 2);
+        dataSummary.modelInsightsComplete = true;
       } catch (err) {
-        console.warn("[stock/journal] daily review insights call fell back to deterministic lessons:", err instanceof Error ? err.message : String(err));
+        console.warn("[stock/journal] daily review insights generation failed:", err instanceof Error ? err.message : String(err));
       }
     }
   }
 
   if (!dailyReviewMd) {
     dailyReviewMd = [
-      `### 一、今日投资数据与仓位体检`,
-      `- 总权益 **¥${dataSummary.totalEquity.toFixed(2)}**（初始 ¥${dataSummary.initialCash.toFixed(2)}），可用资金 ¥${dataSummary.availableCash.toFixed(2)}，当前持仓 ${dataSummary.openPositionsCount} 只。`,
-      `- FIFO 闭环已实现净收益 **¥${dataSummary.netProfit.toFixed(2)}**（毛收益 ¥${dataSummary.grossProfit.toFixed(2)}，累计费用 ¥${dataSummary.totalFees.toFixed(2)}），胜率 ${(dataSummary.winRate * 100).toFixed(1)}%。`,
-      `### 二、市场环境与决策记录`,
-      `- 市场风险偏好温度 **${dataSummary.riskAppetiteScore}/100**（${dataSummary.windDirection}），联播偏离度 ${dataSummary.xwlbDivergenceScore}，量化融合模型样本外 RankIC = ${dataSummary.ensembleRankIc.toFixed(4)}。`,
-      `- 本周期共记录 **${dayDecisions.length}** 条结构化投资决策（其中风控拦截 ${dataSummary.riskBlocksCount} 条），全部证据快照已永久留档供回溯学习。`,
-    ].join("\n");
-    insightsMd = `在风险温度 ${dataSummary.riskAppetiteScore}/100 的市场环境下，坚持「量化横截面排序 + Qwen Jev 概率决策 + 四层确定性风控」的解耦原则，比盲目追逐情绪波动更重要。低温度区主动控仓保护本金，待风险温度回升至 50 以上且政策×资金共振增强时再逐步放大敞口。`;
+      "## 今天发生了什么",
+      marketText,
+      `当日模拟盘${ledgerText(dayLedger)}。`,
+      `截至当日，模拟盘累计${ledgerText(realized)}。`,
+      accountText,
+      "## 下一步核对",
+      dayLedger.closedTrades > 0
+        ? "逐笔对照成交回执和账单，找出扣费后由盈转亏的交易。"
+        : "逐项对照决策日志和成交回执，核实哪些决定已执行，哪些仍待确认。",
+    ].filter(Boolean).join("\n\n");
+    insightsMd = realized.grossProfit > 0 && realized.netProfit < 0
+      ? "截至当日，累计毛盈亏为正，扣除费用后转亏。下一次复盘按卖单核对扣费前后的结果，确认成本集中在哪些成交，再判断是否需要调整执行。"
+      : "复盘先核对原决策、成交回执和结算账单。只有当三者能对应到同一笔交易时，才用盈亏检验原判断。";
   }
 
-  if (lessons.length === 0) {
-    lessons = [
-      {
-        tag: "仓位管理",
-        title: "市场冰点期严守 L1 仓位阀门",
-        detail: `当前风险偏好温度 ${dataSummary.riskAppetiteScore}/100，确定性风控自动限制总敞口，避免弱势环境重仓挨打。`,
-        ruleUpdate: "保持温度 <25 锁死 <=20% 仓位，绝不人工情绪化突破上限。",
-      },
-      {
-        tag: "决策留痕",
-        title: "决策与结果分离复盘",
-        detail: "记录每一笔决策当时的量化排名、下行 CVaR、情感分数与风控结论，避免事后诸葛亮偏差。",
-        ruleUpdate: "坚持每笔闭环卖出后对照原 Evidence 快照核查因子是否如期兑现。",
-      },
-    ];
+  if ((previousHasModelBody && modelUsed === "deterministic-review-v1") ||
+      (previousHasInsights && !dataSummary.modelInsightsComplete)) {
+    return previous;
   }
 
-  if (nextDayFocus.length === 0) {
-    nextDayFocus = [
-      "观察大盘风险偏好温度是否脱离冰点区间并伴随涨停晋级率回升",
-      "跟踪量化 Top5 候选在次日早盘/午后盘口的真实承接强度",
-      "复核持仓股 T+1 排名变化与是否触发退仓保护线",
-    ];
-  }
+  return sql.begin(async (tx) => {
+    const [saved] = await tx`
+      INSERT INTO stock_investment_reviews (
+        review_date, model_used, headline, data_summary_json,
+        daily_review_md, insights_md, lessons_json, next_day_focus_json,
+        decision_count, updated_at
+      )
+      VALUES (
+        ${reviewDate}::date, ${modelUsed}, ${headline}, ${tx.json(dataSummary as never)},
+        ${dailyReviewMd}, ${insightsMd}, ${tx.json(lessons as never)},
+        ${tx.json(nextDayFocus as never)}, ${dayDecisions.length}, now()
+      )
+      ON CONFLICT (review_date) DO UPDATE SET
+        model_used = EXCLUDED.model_used,
+        headline = EXCLUDED.headline,
+        data_summary_json = EXCLUDED.data_summary_json,
+        daily_review_md = EXCLUDED.daily_review_md,
+        insights_md = EXCLUDED.insights_md,
+        lessons_json = EXCLUDED.lessons_json,
+        next_day_focus_json = EXCLUDED.next_day_focus_json,
+        decision_count = EXCLUDED.decision_count,
+        updated_at = now()
+      RETURNING id, to_char(review_date, 'YYYY-MM-DD') AS review_date, model_used, headline,
+                data_summary_json, daily_review_md, insights_md, lessons_json,
+                next_day_focus_json, decision_count, created_at, updated_at
+    `;
 
-  const [saved] = await sql`
-    INSERT INTO stock_investment_reviews (
-      review_date, model_used, headline, data_summary_json,
-      daily_review_md, insights_md, lessons_json, next_day_focus_json,
-      decision_count, updated_at
-    )
-    VALUES (
-      ${reviewDate}::date, ${modelUsed}, ${headline}, ${sql.json(dataSummary as never)},
-      ${dailyReviewMd}, ${insightsMd}, ${sql.json(lessons as never)},
-      ${sql.json(nextDayFocus as never)}, ${dayDecisions.length}, now()
-    )
-    ON CONFLICT (review_date) DO UPDATE SET
-      model_used = EXCLUDED.model_used,
-      headline = EXCLUDED.headline,
-      data_summary_json = EXCLUDED.data_summary_json,
-      daily_review_md = EXCLUDED.daily_review_md,
-      insights_md = EXCLUDED.insights_md,
-      lessons_json = EXCLUDED.lessons_json,
-      next_day_focus_json = EXCLUDED.next_day_focus_json,
-      decision_count = EXCLUDED.decision_count,
-      updated_at = now()
-    RETURNING id, to_char(review_date, 'YYYY-MM-DD') AS review_date, model_used, headline,
-              data_summary_json, daily_review_md, insights_md, lessons_json,
-              next_day_focus_json, decision_count, created_at, updated_at
-  `;
+    const reflectionKeys = new Set(sampledDecisions.map((decision) => decision.decision_key));
+    for (const ref of decisionReflections) {
+      if (!ref.reflection || !reflectionKeys.has(ref.decision_key)) continue;
+      if (historical) continue;
+      await tx`
+        UPDATE stock_decision_logs SET post_reflection = ${ref.reflection}, updated_at = now()
+        WHERE decision_key = ${ref.decision_key} AND business_date = ${reviewDate}::date
+      `;
+    }
+    if (!historical && dataSummary.modelInsightsComplete && distilledInputs.length > 0) {
+      await persistDistilledReviewInsights({
+        reviewDate,
+        insights: distilledInputs,
+      }, tx);
+    }
 
-  // 将本次复盘心得沉淀进长期复盘心得库（若模型未单独输出 distilled_insights，则从 lessons 自动提炼）
-  const insightsToPersist =
-    distilledInputs.length > 0 ? distilledInputs : distillInsightsFromLessons(lessons);
-  await persistDistilledReviewInsights({
-    reviewDate,
-    insights: insightsToPersist,
+    return saved!;
   });
-
-  return saved!;
 }
 
 /** 开放只读查询：投资决策学习档案（支持代码/名称搜索、动作与结果筛选）。 */
@@ -614,7 +791,8 @@ export async function queryDecisionLogs(opts: {
 
 /** 开放只读查询：复盘学习主页数据（每日复盘归档 + 指定/最新复盘详情 + 沉淀复盘心得库 + 决策统计与列表）。 */
 export async function getInvestmentJournalPage(opts: { date?: string; q?: string; action?: string; outcome?: string } = {}) {
-  const [archiveRows, statsRows, decisions, distilledInsights] = await Promise.all([
+  const statsDate = opts.date && isValidDate(opts.date) ? opts.date : null;
+  const [archiveRows, statsRows, decisions, distilledInsights, tradeSummary] = await Promise.all([
     sql<{
       review_date: string;
       headline: string;
@@ -626,24 +804,20 @@ export async function getInvestmentJournalPage(opts: { date?: string; q?: string
       ORDER BY review_date DESC
       LIMIT 60
     `,
-    sql<{
-      total: string;
-      wins: string;
-      losses: string;
-      blocked: string;
-      buy_cnt: string;
-      sell_cnt: string;
-    }[]>`
-      SELECT count(*)::text AS total,
-             sum(CASE WHEN outcome_status = 'WIN' THEN 1 ELSE 0 END)::text AS wins,
-             sum(CASE WHEN outcome_status = 'LOSS' THEN 1 ELSE 0 END)::text AS losses,
-             sum(CASE WHEN risk_verdict = 'BLOCK' THEN 1 ELSE 0 END)::text AS blocked,
-             sum(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END)::text AS buy_cnt,
-             sum(CASE WHEN action = 'SELL' THEN 1 ELSE 0 END)::text AS sell_cnt
-      FROM stock_decision_logs
+    sql<{ total: number; blocked: number; buy_cnt: number; sell_cnt: number }[]>`
+      SELECT
+        (SELECT count(*)::int FROM stock_decision_logs WHERE (${statsDate}::date IS NULL OR business_date = ${statsDate}::date)) AS total,
+        (SELECT count(*)::int FROM stock_decision_logs WHERE decision_type = 'RISK_BLOCKED'
+          AND (${statsDate}::date IS NULL OR business_date = ${statsDate}::date)) AS blocked,
+        count(*) FILTER (WHERE side = 'BUY')::int AS buy_cnt,
+        count(*) FILTER (WHERE side = 'SELL')::int AS sell_cnt
+      FROM stock_order_attempts
+      WHERE account_key = 'paper:default' AND status = 'FILLED'
+        AND (${statsDate}::date IS NULL OR business_date = ${statsDate}::date)
     `,
     queryDecisionLogs({ q: opts.q, action: opts.action, outcome: opts.outcome, date: opts.date, limit: 80 }),
     listDistilledInsights({ status: "ACTIVE", limit: 24 }),
+    getPaperLedgerSummary(statsDate, Boolean(statsDate)),
   ]);
 
   const targetDate = opts.date && /^\d{4}-\d{2}-\d{2}$/.test(opts.date)
@@ -699,8 +873,8 @@ export async function getInvestmentJournalPage(opts: { date?: string; q?: string
       : null,
     decisionStats: {
       total: Number(st?.total ?? 0),
-      wins: Number(st?.wins ?? 0),
-      losses: Number(st?.losses ?? 0),
+      wins: tradeSummary.wins,
+      losses: tradeSummary.losses,
       blocked: Number(st?.blocked ?? 0),
       buyCount: Number(st?.buy_cnt ?? 0),
       sellCount: Number(st?.sell_cnt ?? 0),

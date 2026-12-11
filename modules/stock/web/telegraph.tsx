@@ -54,6 +54,7 @@ export default function StockTelegraphPage() {
   const [streamStatus, setStreamStatus] = useState<"idle" | "running" | "done" | "error">("idle");
   const [streamErr, setStreamErr] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => abortRef.current?.abort(), []);
   const latestCtimeRef = useRef<number>(tele.items[0]?.ctime ?? Math.floor(Date.now() / 1000));
 
   useEffect(() => {
@@ -143,22 +144,33 @@ export default function StockTelegraphPage() {
     setStreamErr(null);
     setStreamStatus("running");
 
-    await streamAnalyzeTelegraphClient(
-      admin.csrf,
-      item.id,
-      {
-        onChunk: (delta) => setStreamText((prev) => prev + delta),
-        onDone: ({ summary, analysis }) => {
-          setStreamStatus("done");
-          setItems((prev) => prev.map((t) => (t.id === item.id ? { ...t, aiStatus: "done", aiSummary: summary, aiAnalysis: analysis, aiError: null } : t)));
+    try {
+      await streamAnalyzeTelegraphClient(
+        admin.csrf,
+        item.id,
+        {
+          onChunk: (delta) => {
+            if (!ac.signal.aborted) setStreamText((prev) => prev + delta);
+          },
+          onDone: ({ summary, analysis }) => {
+            if (ac.signal.aborted) return;
+            setStreamStatus("done");
+            setItems((prev) => prev.map((t) => (t.id === item.id ? { ...t, aiStatus: "done", aiSummary: summary, aiAnalysis: analysis, aiError: null } : t)));
+          },
+          onError: (msg) => {
+            if (ac.signal.aborted) return;
+            setStreamStatus("error");
+            setStreamErr(msg);
+          },
         },
-        onError: (msg) => {
-          setStreamStatus("error");
-          setStreamErr(msg);
-        },
-      },
-      ac.signal,
-    );
+        ac.signal,
+      );
+    } catch {
+      if (!ac.signal.aborted) {
+        setStreamStatus("error");
+        setStreamErr("解读连接中断，请重试");
+      }
+    }
   };
 
   const closeModal = () => {

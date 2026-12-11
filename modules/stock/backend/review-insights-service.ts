@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { sql } from "@aihot/backend/db";
+import { sql, type Tx } from "@aihot/backend/db";
 
 export type InsightAppliesTo = "BUY" | "SELL" | "HOLD" | "RISK" | "ALL";
 
@@ -150,105 +150,108 @@ function mapInsightRow(r: InsightRow): DistilledInsightView {
 export async function persistDistilledReviewInsights(opts: {
   reviewDate: string;
   insights: DistilledInsightInput[];
-}): Promise<DistilledInsightView[]> {
+}, transaction?: Tx): Promise<DistilledInsightView[]> {
   const { reviewDate, insights } = opts;
   if (!insights.length) return [];
 
-  const existingRows = await sql<InsightRow[]>`
-    SELECT id, insight_key, category, title, summary, action_rule, applies_to, status,
-           confidence, reinforce_count, applied_count,
-           to_char(first_review_date, 'YYYY-MM-DD') AS first_review_date,
-           to_char(last_review_date, 'YYYY-MM-DD') AS last_review_date,
-           to_char(last_applied_date, 'YYYY-MM-DD') AS last_applied_date,
-           source_dates_json, updated_at
-    FROM stock_review_insights
-    WHERE status = 'ACTIVE'
-  `;
-
-  const byKey = new Map<string, InsightRow>();
-  const byTitleFp = new Map<string, InsightRow>();
-  for (const row of existingRows) {
-    byKey.set(row.insight_key, row);
-    const fp = normalizeTitleFingerprint(row.title);
-    if (fp) byTitleFp.set(fp, row);
-  }
-
-  const saved: DistilledInsightView[] = [];
-  const seenKeys = new Set<string>();
-
-  for (const raw of insights) {
-    const title = raw.title.trim().slice(0, 80);
-    const summary = (raw.summary || raw.actionRule || "").trim().slice(0, 400);
-    const actionRule = (raw.actionRule || raw.summary || "").trim().slice(0, 320);
-    if (title.length < 2 || (!summary && !actionRule)) continue;
-
-    const category = (raw.category || "交易纪律").trim().slice(0, 30);
-    const appliesTo = normalizeAppliesTo(raw.appliesTo, category, `${title} ${summary} ${actionRule}`);
-    const incomingConf = Math.max(0.4, Math.min(0.95, Number.isFinite(raw.confidence) ? Number(raw.confidence) : 0.72));
-
-    const matchedExisting =
-      (raw.insightKey ? byKey.get(raw.insightKey.trim().toLowerCase()) : undefined) ??
-      byTitleFp.get(normalizeTitleFingerprint(title));
-
-    const insightKey = matchedExisting?.insight_key ?? buildInsightKey(category, title, raw.insightKey);
-    if (seenKeys.has(insightKey)) continue;
-    seenKeys.add(insightKey);
-
-    const prevDates = Array.isArray(matchedExisting?.source_dates_json)
-      ? matchedExisting.source_dates_json.map((d) => String(d)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
-      : [];
-    const isNewDate = !prevDates.includes(reviewDate);
-    const mergedDates = Array.from(new Set([...prevDates, reviewDate])).sort();
-    const reinforceCount = mergedDates.length;
-    const confidence = matchedExisting
-      ? Number(Math.min(0.98, Math.max(matchedExisting.confidence, incomingConf) + (isNewDate ? 0.05 : 0)).toFixed(2))
-      : Number(incomingConf.toFixed(2));
-    const firstDate = matchedExisting && matchedExisting.first_review_date < reviewDate
-      ? matchedExisting.first_review_date
-      : reviewDate;
-    const lastDate = matchedExisting && matchedExisting.last_review_date > reviewDate
-      ? matchedExisting.last_review_date
-      : reviewDate;
-
-    const [row] = await sql<InsightRow[]>`
-      INSERT INTO stock_review_insights (
-        insight_key, category, title, summary, action_rule, applies_to, status,
-        confidence, reinforce_count, first_review_date, last_review_date, source_dates_json, updated_at
-      )
-      VALUES (
-        ${insightKey}, ${category}, ${title}, ${summary}, ${actionRule}, ${appliesTo}, 'ACTIVE',
-        ${confidence}, ${reinforceCount}, ${firstDate}::date, ${lastDate}::date,
-        ${sql.json(mergedDates as never)}, now()
-      )
-      ON CONFLICT (insight_key) DO UPDATE SET
-        category = EXCLUDED.category,
-        title = EXCLUDED.title,
-        summary = EXCLUDED.summary,
-        action_rule = EXCLUDED.action_rule,
-        applies_to = EXCLUDED.applies_to,
-        status = 'ACTIVE',
-        confidence = EXCLUDED.confidence,
-        reinforce_count = EXCLUDED.reinforce_count,
-        first_review_date = LEAST(stock_review_insights.first_review_date, EXCLUDED.first_review_date),
-        last_review_date = GREATEST(stock_review_insights.last_review_date, EXCLUDED.last_review_date),
-        source_dates_json = EXCLUDED.source_dates_json,
-        updated_at = now()
-      RETURNING id, insight_key, category, title, summary, action_rule, applies_to, status,
-                confidence, reinforce_count, applied_count,
-                to_char(first_review_date, 'YYYY-MM-DD') AS first_review_date,
-                to_char(last_review_date, 'YYYY-MM-DD') AS last_review_date,
-                to_char(last_applied_date, 'YYYY-MM-DD') AS last_applied_date,
-                source_dates_json, updated_at
+  async function persist(tx: Tx) {
+    // Fingerprint matching can select an existing row with a different key.
+    await tx`LOCK TABLE stock_review_insights IN SHARE ROW EXCLUSIVE MODE`;
+    const existingRows = await tx<InsightRow[]>`
+      SELECT id, insight_key, category, title, summary, action_rule, applies_to, status,
+             confidence, reinforce_count, applied_count,
+             to_char(first_review_date, 'YYYY-MM-DD') AS first_review_date,
+             to_char(last_review_date, 'YYYY-MM-DD') AS last_review_date,
+             to_char(last_applied_date, 'YYYY-MM-DD') AS last_applied_date,
+             source_dates_json, updated_at
+      FROM stock_review_insights
     `;
-    if (row) {
+
+    const byKey = new Map<string, InsightRow>();
+    const byTitleFp = new Map<string, InsightRow>();
+    for (const row of existingRows) {
       byKey.set(row.insight_key, row);
       const fp = normalizeTitleFingerprint(row.title);
-      if (fp) byTitleFp.set(fp, row);
-      saved.push(mapInsightRow(row));
+      if (fp && (row.status === "ARCHIVED" || !byTitleFp.has(fp))) byTitleFp.set(fp, row);
     }
-  }
 
-  return saved;
+    const saved: DistilledInsightView[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const raw of insights) {
+      const title = raw.title.trim().slice(0, 80);
+      const summary = (raw.summary || raw.actionRule || "").trim().slice(0, 400);
+      const actionRule = (raw.actionRule || raw.summary || "").trim().slice(0, 320);
+      if (title.length < 2 || (!summary && !actionRule)) continue;
+
+      const category = (raw.category || "交易纪律").trim().slice(0, 30);
+      const appliesTo = normalizeAppliesTo(raw.appliesTo, category, `${title} ${summary} ${actionRule}`);
+      const incomingConf = Math.max(0.4, Math.min(0.95, Number.isFinite(raw.confidence) ? Number(raw.confidence) : 0.72));
+
+      const matchedExisting =
+        (raw.insightKey ? byKey.get(raw.insightKey.trim().toLowerCase()) : undefined) ??
+        byTitleFp.get(normalizeTitleFingerprint(title));
+
+      const insightKey = matchedExisting?.insight_key ?? buildInsightKey(category, title, raw.insightKey);
+      if (matchedExisting?.status === "ARCHIVED" || seenKeys.has(insightKey)) continue;
+      seenKeys.add(insightKey);
+
+      const prevDates = Array.isArray(matchedExisting?.source_dates_json)
+        ? matchedExisting.source_dates_json.map((d) => String(d)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+        : [];
+      const isNewDate = !prevDates.includes(reviewDate);
+      const mergedDates = Array.from(new Set([...prevDates, reviewDate])).sort();
+      const reinforceCount = mergedDates.length;
+      const confidence = matchedExisting
+        ? Number(Math.min(0.98, Math.max(matchedExisting.confidence, incomingConf) + (isNewDate ? 0.05 : 0)).toFixed(2))
+        : Number(incomingConf.toFixed(2));
+      const firstDate = matchedExisting && matchedExisting.first_review_date < reviewDate
+        ? matchedExisting.first_review_date
+        : reviewDate;
+      const lastDate = matchedExisting && matchedExisting.last_review_date > reviewDate
+        ? matchedExisting.last_review_date
+        : reviewDate;
+
+      const [row] = await tx<InsightRow[]>`
+        INSERT INTO stock_review_insights (
+          insight_key, category, title, summary, action_rule, applies_to, status,
+          confidence, reinforce_count, first_review_date, last_review_date, source_dates_json, updated_at
+        )
+        VALUES (
+          ${insightKey}, ${category}, ${title}, ${summary}, ${actionRule}, ${appliesTo}, 'ACTIVE',
+          ${confidence}, ${reinforceCount}, ${firstDate}::date, ${lastDate}::date,
+          ${tx.json(mergedDates as never)}, now()
+        )
+        ON CONFLICT (insight_key) DO UPDATE SET
+          category = EXCLUDED.category,
+          title = EXCLUDED.title,
+          summary = EXCLUDED.summary,
+          action_rule = EXCLUDED.action_rule,
+          applies_to = EXCLUDED.applies_to,
+          confidence = EXCLUDED.confidence,
+          reinforce_count = EXCLUDED.reinforce_count,
+          first_review_date = LEAST(stock_review_insights.first_review_date, EXCLUDED.first_review_date),
+          last_review_date = GREATEST(stock_review_insights.last_review_date, EXCLUDED.last_review_date),
+          source_dates_json = EXCLUDED.source_dates_json,
+          updated_at = now()
+        RETURNING id, insight_key, category, title, summary, action_rule, applies_to, status,
+                  confidence, reinforce_count, applied_count,
+                  to_char(first_review_date, 'YYYY-MM-DD') AS first_review_date,
+                  to_char(last_review_date, 'YYYY-MM-DD') AS last_review_date,
+                  to_char(last_applied_date, 'YYYY-MM-DD') AS last_applied_date,
+                  source_dates_json, updated_at
+      `;
+      if (row) {
+        byKey.set(row.insight_key, row);
+        const fp = normalizeTitleFingerprint(row.title);
+        if (fp) byTitleFp.set(fp, row);
+        saved.push(mapInsightRow(row));
+      }
+    }
+
+    return saved;
+  }
+  return transaction ? persist(transaction) : sql.begin(persist);
 }
 
 /**
@@ -268,6 +271,9 @@ export async function ensureDistilledInsightsBackfilled(): Promise<number> {
   }[]>`
     SELECT to_char(review_date, 'YYYY-MM-DD') AS review_date, headline, insights_md, lessons_json
     FROM stock_investment_reviews
+    WHERE model_used <> 'deterministic-review-v1'
+      -- Versioned reviews publish only the rules explicitly approved by the insights step.
+      AND NOT (data_summary_json ? 'promptVersion')
     ORDER BY review_date ASC
     LIMIT 60
   `;
@@ -275,7 +281,9 @@ export async function ensureDistilledInsightsBackfilled(): Promise<number> {
 
   let total = 0;
   for (const rev of history) {
-    const fromLessons = Array.isArray(rev.lessons_json) ? distillInsightsFromLessons(rev.lessons_json) : [];
+    const fromLessons = Array.isArray(rev.lessons_json) ? distillInsightsFromLessons(rev.lessons_json.filter((lesson) =>
+      lesson.title !== "市场冰点期严守 L1 仓位阀门" && lesson.title !== "决策与结果分离复盘",
+    )) : [];
     const items =
       fromLessons.length > 0
         ? fromLessons
@@ -343,12 +351,12 @@ export async function recordDistilledInsightsApplied(
   await sql`
     UPDATE stock_review_insights
     SET applied_count = CASE
-          WHEN last_applied_date IS DISTINCT FROM ${businessDate}::date THEN applied_count + 1
+          WHEN last_applied_date IS NULL OR last_applied_date < ${businessDate}::date THEN applied_count + 1
           ELSE GREATEST(applied_count, 1)
         END,
         last_applied_date = GREATEST(COALESCE(last_applied_date, ${businessDate}::date), ${businessDate}::date),
         updated_at = now()
-    WHERE insight_key = ANY(${uniq})
+    WHERE status = 'ACTIVE' AND insight_key = ANY(${uniq})
   `;
 }
 

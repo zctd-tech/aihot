@@ -253,3 +253,595 @@ def test_needs_retrain_for_contract_detects_hash_mismatch(tmp_path: Path):
     # Matching contractHash -> no retrain needed
     ens_path.write_text(json.dumps({"contractHash": strategy_contract_hash()}), encoding="utf-8")
     assert needs_retrain_for_contract(cfg) is False
+
+
+def test_execution_guardrails_and_plan_hold_retention():
+    from aihot_quant.execution import evaluate_buy_account_guardrails, should_retain_position
+
+    # Low cash cushion (< 15%) blocks new BUY
+    code, _, _ = evaluate_buy_account_guardrails(
+        available_cash=11907.42,
+        total_market_value=90565.0,
+        recent_trades=[],
+    )
+    assert code == "CASH_CUSHION_BELOW_FLOOR"
+
+    # Fee > gross profit (>= 3 closed trades) blocks new BUY
+    code_fee, _, _ = evaluate_buy_account_guardrails(
+        available_cash=50000.0,
+        total_market_value=50000.0,
+        recent_trades=[
+            {"gross_profit": 10.0, "buy_fee": 20.0, "sell_fee": 25.0},
+            {"gross_profit": 5.0, "buy_fee": 20.0, "sell_fee": 25.0},
+            {"gross_profit": 0.0, "buy_fee": 20.0, "sell_fee": 25.0},
+        ],
+    )
+    assert code_fee == "FEE_TO_GROSS_THROTTLE"
+
+    # Explicit HOLD retains even when rank slipped past exit_position or hold_days >= max_holding_days
+    retain, reason = should_retain_position(
+        plan_action="HOLD",
+        has_plan_items=True,
+        hold_days=8,
+        max_holding_days=5,
+        cur_rank=18,
+        exit_position=5,
+        pnl_pct=0.01,
+        risk_only_veto=False,
+    )
+    assert retain is True
+    assert reason == "PLAN_HOLD_RETAINED"
+
+    # Hard stop-loss (-7%) overrides explicit HOLD
+    retain_sl, reason_sl = should_retain_position(
+        plan_action="HOLD",
+        has_plan_items=True,
+        hold_days=2,
+        max_holding_days=5,
+        cur_rank=3,
+        exit_position=5,
+        pnl_pct=-0.08,
+        risk_only_veto=False,
+    )
+    assert retain_sl is False
+    assert reason_sl == "HARD_STOP_LOSS"
+
+
+def test_paper_order_replays_without_changing_cash_or_positions_twice(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    import os
+    from urllib.parse import urlparse
+    from uuid import uuid4
+
+    import pytest
+
+    from aihot_quant.db import QuantDatabase
+    from aihot_quant.execution import PaperBrokerClient
+
+    dsn = os.environ.get("AIHOT_PAPER_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("requires a migrated throwaway database")
+    assert urlparse(dsn).path.endswith(("_test", "_ci"))
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    account = f"paper:test:{uuid4().hex}"
+    db = QuantDatabase(dsn)
+    cfg = replace(QuantConfig.from_env(), account_key=account, initial_cash=100_000)
+    db.ensure_trading_account(cfg)
+    broker = PaperBrokerClient(cfg, db)
+    quote = FiveLevelQuote(
+        instrument="SH600519", name="测试股", price=10.0, last_close=10.0,
+        open_price=10.0, high=10.1, low=9.9, volume_hands=10_000, amount_wan=100,
+        turnover_pct=0.2, pe_ttm=25.0, pb=8.0, mcap_yi=10.0, limit_up=11.0, limit_down=9.0,
+        bids=(10.0,) * 5, bid_vols=(100,) * 5, asks=(10.0,) * 5, ask_vols=(100,) * 5,
+        is_stale=False, is_st=False,
+    )
+    monkeypatch.setattr(broker, "get_five_level_quote", lambda _instrument: quote)
+
+    def submit_twice(side, day):
+        def submit():
+            return broker.submit_limit_order(
+                client_order_id=f"{account}:{side}", plan_id="fixture", business_date=day,
+                instrument=quote.instrument, side=side, quantity=100, price=10.0,
+                urgency_stage="NORMAL", price_level="BID1", model_version_id=None, prediction_date=None,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(submit)
+            second = pool.submit(submit)
+            orders = [first.result(), second.result()]
+        assert {order["status"] for order in orders} == {"FILLED"}
+        assert orders[0]["broker_order_id"] == orders[1]["broker_order_id"]
+
+    try:
+        buy_date = date(2026, 11, 19)
+        sell_date = date(2026, 11, 20)
+        submit_twice("BUY", buy_date)
+        [position] = db.fetch_positions(account)
+        assert position["quantity"] == 100
+        assert position["available_quantity"] == 0
+        buy_cash = 100_000 - 1000 - calc_trade_fee(1000, "BUY", cfg)
+        assert db.ensure_trading_account(cfg)["available_cash"] == pytest.approx(buy_cash)
+
+        db.unlock_t1_positions(account, sell_date)
+        submit_twice("SELL", sell_date)
+        assert db.fetch_positions(account) == []
+        expected_cash = buy_cash + 1000 - calc_trade_fee(1000, "SELL", cfg)
+        assert db.ensure_trading_account(cfg)["available_cash"] == pytest.approx(expected_cash)
+        assert len(db.fetch_filled_orders(account)) == 2
+    finally:
+        with db.connect() as conn:
+            conn.execute("DELETE FROM stock_order_attempts WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_trading_accounts WHERE account_key = %s", (account,))
+
+
+def test_paper_order_rejected_can_retry_same_day_and_cash_precision_holds(monkeypatch):
+    from dataclasses import replace
+    import os
+    from urllib.parse import urlparse
+    from uuid import uuid4
+
+    import pytest
+
+    from aihot_quant.db import QuantDatabase
+    from aihot_quant.execution import PaperBrokerClient
+
+    dsn = os.environ.get("AIHOT_PAPER_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("requires a migrated throwaway database")
+    assert urlparse(dsn).path.endswith(("_test", "_ci"))
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    account = f"paper:retry:{uuid4().hex}"
+    db = QuantDatabase(dsn)
+    fee_for_1000 = calc_trade_fee(1000.0, "BUY", QuantConfig.from_env())
+    # Give slightly below exact cost within 1e-7 float tolerance to test precision clamp to 0
+    cfg = replace(QuantConfig.from_env(), account_key=account, initial_cash=1000.0 + fee_for_1000 - 1e-7)
+    db.ensure_trading_account(cfg)
+    broker = PaperBrokerClient(cfg, db)
+    quote = FiveLevelQuote(
+        instrument="SH600519", name="贵州茅台", price=10.0, last_close=10.0,
+        open_price=10.0, high=10.1, low=9.9, volume_hands=10_000, amount_wan=100,
+        turnover_pct=0.2, pe_ttm=25.0, pb=8.0, mcap_yi=10.0, limit_up=11.0, limit_down=9.0,
+        bids=(10.0,) * 5, bid_vols=(100,) * 5, asks=(10.0,) * 5, ask_vols=(100,) * 5,
+        is_stale=False, is_st=False,
+    )
+
+    coid = f"{account}:BUY:retry"
+    try:
+        # 1. Transient missing quote -> REJECTED
+        monkeypatch.setattr(broker, "get_five_level_quote", lambda _instrument: None)
+        rejected = broker.submit_limit_order(
+            client_order_id=coid, plan_id="plan-retry-1", business_date=date(2026, 12, 4),
+            instrument="SH600519", side="BUY", quantity=100, price=10.0,
+            urgency_stage="NORMAL", price_level="BID1", model_version_id=None, prediction_date=None,
+        )
+        assert rejected["status"] == "REJECTED"
+        assert rejected["error_message"] == "NO_LIVE_QUOTE"
+        assert db.fetch_positions(account) == []
+
+        # A limit below the best ask must never cross at the ask price.
+        monkeypatch.setattr(broker, "get_five_level_quote", lambda _instrument: quote)
+        passive = broker.submit_limit_order(
+            client_order_id=coid, plan_id="plan-retry-1", business_date=date(2026, 12, 4),
+            instrument="SH600519", side="BUY", quantity=100, price=9.99,
+            urgency_stage="NORMAL", price_level="BID1", model_version_id=None, prediction_date=None,
+        )
+        assert passive["error_message"] == "LIMIT_NOT_MARKETABLE"
+        assert db.fetch_positions(account) == []
+
+        # 2. Same-day retry with live quote -> transitions to FILLED and clamps cash >= 0 without CHECK error
+        monkeypatch.setattr(broker, "get_five_level_quote", lambda _instrument: quote)
+        filled = broker.submit_limit_order(
+            client_order_id=coid, plan_id=None, business_date=date(2026, 12, 4),
+            instrument="SH600519", side="BUY", quantity=100, price=10.0,
+            urgency_stage="NORMAL", price_level="BID1", model_version_id=None, prediction_date=None,
+        )
+        assert filled["status"] == "FILLED"
+        acct_after = db.ensure_trading_account(cfg)
+        assert acct_after["available_cash"] == 0.0
+        [saved_attempt] = db.fetch_filled_orders(account)
+        assert saved_attempt["plan_id"] == "plan-retry-1"
+
+        # 3. Replay after FILLED -> idempotent return, no second deduction or position increase
+        replayed = broker.submit_limit_order(
+            client_order_id=coid, plan_id="plan-retry-1", business_date=date(2026, 12, 4),
+            instrument="SH600519", side="BUY", quantity=100, price=10.0,
+            urgency_stage="NORMAL", price_level="BID1", model_version_id=None, prediction_date=None,
+        )
+        assert replayed["status"] == "FILLED"
+        assert replayed["broker_order_id"] == filled["broker_order_id"]
+        [pos] = db.fetch_positions(account)
+        assert pos["quantity"] == 100
+    finally:
+        with db.connect() as conn:
+            conn.execute("DELETE FROM stock_trading_positions WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_order_attempts WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_trading_accounts WHERE account_key = %s", (account,))
+
+
+def test_fetch_latest_predictions_and_execution_pin_latest_model_version(monkeypatch):
+    from dataclasses import replace
+    import os
+    from urllib.parse import urlparse
+    from uuid import uuid4
+
+    import pytest
+
+    from aihot_quant.db import QuantDatabase
+    from aihot_quant.execution import execute_paper_window
+
+    dsn = os.environ.get("AIHOT_PAPER_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("requires a migrated throwaway database")
+    assert urlparse(dsn).path.endswith(("_test", "_ci"))
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    db = QuantDatabase(dsn)
+    tag = uuid4().hex[:8]
+    test_date = date(2099, 1, 2)
+    exec_date = date(2099, 1, 3)
+
+    v_old = db.register_model_version(
+        model_id="ENSEMBLE_FUSION",
+        artifact_hash=f"old_{tag}",
+        algorithm="ContinuousRankEnsemble",
+        feature_set="test",
+        role_mode="ACTIVE",
+        ensemble_weight=1.0,
+        contract_hash=f"c_{tag}",
+        artifact_path="/tmp/old",
+        metrics={},
+    )
+    v_new = db.register_model_version(
+        model_id="ENSEMBLE_FUSION",
+        artifact_hash=f"new_{tag}",
+        algorithm="ContinuousRankEnsemble",
+        feature_set="test",
+        role_mode="ACTIVE",
+        ensemble_weight=1.0,
+        contract_hash=f"c_{tag}",
+        artifact_path="/tmp/new",
+        metrics={},
+    )
+    account = f"paper:mv:{tag}"
+    try:
+        db.save_prediction_ranks(
+            model_version_id=v_old,
+            model_id="ENSEMBLE_FUSION",
+            prediction_date=test_date,
+            execution_date=exec_date,
+            rows=[
+                {"instrument": "SH600519", "stock_name": "贵州茅台", "rank": 1, "score": 0.99},
+                {"instrument": "SZ000333", "stock_name": "美的集团", "rank": 50, "score": 0.10},
+            ],
+        )
+        db.save_prediction_ranks(
+            model_version_id=v_new,
+            model_id="ENSEMBLE_FUSION",
+            prediction_date=test_date,
+            execution_date=exec_date,
+            rows=[
+                {"instrument": "SH600519", "stock_name": "贵州茅台", "rank": 50, "score": 0.10},
+                {"instrument": "SZ000333", "stock_name": "美的集团", "rank": 1, "score": 0.99},
+            ],
+        )
+        latest = db.fetch_latest_predictions("ENSEMBLE_FUSION", limit=30)
+        assert len(latest) == 2
+        assert {int(r["model_version_id"]) for r in latest} == {v_new}
+        assert latest[0]["instrument"] == "SZ000333"
+        assert latest[0]["rank"] == 1
+        assert latest[1]["instrument"] == "SH600519"
+        assert latest[1]["rank"] == 50
+
+        # Ensure execute_paper_window SELL side respects v_new (SH600519 rank=50 -> sold, SZ000333 rank=1 -> retained)
+        cfg = replace(QuantConfig.from_env(), account_key=account, initial_cash=100_000, exit_position=5, max_holding_days=5)
+        db.ensure_trading_account(cfg)
+        with db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO stock_trading_positions (
+                  account_key, instrument, stock_name, quantity, available_quantity, avg_cost, last_price, buy_date
+                )
+                VALUES
+                  (%s, 'SH600519', '贵州茅台', 100, 100, 10.0, 10.0, %s),
+                  (%s, 'SZ000333', '美的集团', 100, 100, 10.0, 10.0, %s)
+                """,
+                (account, date(2099, 1, 1), account, date(2099, 1, 1)),
+            )
+            conn.commit()
+        monkeypatch.setattr(
+            "aihot_quant.execution.PaperBrokerClient.get_five_level_quote",
+            lambda _self, inst: FiveLevelQuote(
+                instrument=inst, name="测试股", price=10.0, last_close=10.0,
+                open_price=10.0, high=10.1, low=9.9, volume_hands=10_000, amount_wan=100,
+                turnover_pct=0.2, pe_ttm=25.0, pb=8.0, mcap_yi=10.0, limit_up=11.0, limit_down=9.0,
+                bids=(10.0,) * 5, bid_vols=(100,) * 5, asks=(10.0,) * 5, ask_vols=(100,) * 5,
+                is_stale=False, is_st=False,
+            ),
+        )
+        res = execute_paper_window(cfg, db, "SELL", exec_date)
+        sold = {o["instrument"] for o in res["orders"]}
+        retained = {s["instrument"]: s["reason"] for s in res["skipped"]}
+        assert sold == {"SH600519"}
+        assert retained == {"SZ000333": "RANK_RETAINED_#1"}
+    finally:
+        with db.connect() as conn:
+            conn.execute("DELETE FROM stock_trading_positions WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_order_attempts WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_trading_accounts WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_prediction_ranks WHERE model_version_id IN (%s, %s)", (v_old, v_new))
+            conn.execute("DELETE FROM stock_model_versions WHERE id IN (%s, %s)", (v_old, v_new))
+
+
+def test_fee_throttle_expires_and_star_board_uses_its_own_lot_size():
+    from aihot_quant.execution import affordable_quantity, evaluate_buy_account_guardrails
+    from aihot_quant.config import buy_lot_rule
+
+    assert buy_lot_rule("SH688001") == (200, 1)
+    assert buy_lot_rule("SZ300001") == (100, 100)
+    poor_fills = [{"sell_date": "2026-12-04", "gross_profit": 1.0, "buy_fee": 5.0}] * 3
+    context = dict(available_cash=100000, total_market_value=0, recent_trades=poor_fills)
+    assert evaluate_buy_account_guardrails(**context, business_date=date(2026, 12, 7))[0] == "FEE_TO_GROSS_THROTTLE"
+    assert evaluate_buy_account_guardrails(**context, business_date=date(2026, 12, 11))[0] is None
+    cfg = QuantConfig.from_env()
+    assert affordable_quantity(1500, 10, cfg, "SH688001") == 0
+    budget = 2050 + calc_trade_fee(2050, "BUY", cfg) + 0.001
+    qty = affordable_quantity(budget, 10, cfg, "SH688001")
+    assert qty == 205
+
+
+def test_locked_exit_keeps_loss_label_and_fusion_handles_missing_models():
+    from aihot_quant.models import _blend_model_scores
+    from aihot_quant.features import FEATURE_COLUMNS
+
+    daily, _ = _make_synthetic_daily(n_stocks=3, n_days=12)
+    rows = daily.index[daily.instrument == daily.instrument.iloc[0]]
+    daily.loc[rows[2], "is_limit_down_locked"] = True
+    daily.loc[rows[2], "close"] = daily.loc[rows[1], "close"] * 0.9
+    panel = build_feature_panel(daily)
+    day0 = panel[panel.instrument == daily.instrument.iloc[0]].iloc[0]
+    assert abs(day0.label_raw_ret + 0.1) < 1e-5
+    assert not {"sent_score", "intraday_range", "late_vol_ratio"} & set(FEATURE_COLUMNS)
+    frame = pd.DataFrame({
+        "trade_date": ["2026-12-04"] * 3, "score_lgb": [.1, .4, .2],
+        "score_xgb": [0.0, 0.0, 0.0], "score_lstm": [np.nan, np.inf, .3],
+        "lstm_exp_ret": [np.nan, np.inf, .01], "lstm_downside_q10": [np.nan, np.inf, -.05],
+    })
+    pred = _blend_model_scores(frame, (.4, .2, .4))
+    assert np.isfinite(pred[["score", "up_prob", "expected_return", "lstm_downside_q10"]]).all().all()
+    assert pred["lstm_downside_q10"].tolist() == [-.05] * 3
+    assert pred.score.idxmax() == 1
+
+
+def test_historical_main_board_st_limit_changes_by_session_date():
+    from aihot_quant.market import enrich_derived_daily
+
+    dates = pd.to_datetime(["2026-07-02", "2026-07-03", "2026-07-06"])
+    prices = [10.0, 9.50, 9.03]
+    bars = pd.DataFrame({
+        "trade_date": dates, "instrument": ["SH600519"] * 3,
+        "open": prices, "close": prices, "high": prices, "low": prices,
+        "volume": [1000] * 3, "amount": [p * 1000 for p in prices],
+    })
+    history = pd.DataFrame({"trade_date": dates, "isST": [1, 1, 1],
+                            "raw_preclose": [10.0, 10.0, 9.5], "tradestatus": [1, 1, 1]})
+    derived = enrich_derived_daily(bars, None, history)
+    assert derived.is_limit_down_locked.tolist() == [False, True, False]
+
+
+def test_paper_dividend_and_bonus_credits_are_idempotent():
+    import os
+    from dataclasses import replace
+    from urllib.parse import urlparse
+    from uuid import uuid4
+
+    import pytest
+
+    from aihot_quant.corporate_actions import apply_paper_distributions
+    from aihot_quant.db import QuantDatabase
+
+    dsn = os.environ.get("AIHOT_PAPER_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("requires a migrated throwaway database")
+    assert urlparse(dsn).path.endswith(("_test", "_ci"))
+    db = QuantDatabase(dsn)
+    account = f"paper:distribution:{uuid4().hex}"
+    instrument = "SH600001"
+    cfg = replace(QuantConfig.from_env(), account_key=account, initial_cash=100_000)
+    db.ensure_trading_account(cfg)
+    try:
+        with db.connect() as conn:
+            conn.execute(
+                """INSERT INTO stock_order_attempts
+                   (client_order_id, account_key, instrument, side, status, business_date, quantity,
+                    filled_quantity, price, average_fill_price)
+                   VALUES (%s, %s, %s, 'BUY', 'FILLED', '2026-11-11', 100, 100, 10, 10)""",
+                (account + ":buy", account, instrument),
+            )
+            conn.execute(
+                """INSERT INTO stock_trading_positions
+                   (account_key, instrument, quantity, available_quantity, avg_cost, buy_date)
+                   VALUES (%s, %s, 100, 100, 10, '2026-11-11')""",
+                (account, instrument),
+            )
+        rows = {instrument: [{
+            "dividOperateDate": "2026-11-17", "dividRegistDate": "2026-11-16",
+            "dividPayDate": "2026-11-18", "dividStockMarketDate": "2026-11-19",
+            "dividCashPsBeforeTax": ".25", "dividReserveToStockPs": ".2",
+        }]}
+        assert apply_paper_distributions(db, account, date(2026, 11, 17), rows) == {instrument}
+        assert apply_paper_distributions(db, account, date(2026, 11, 19), rows) == set()
+        assert apply_paper_distributions(db, account, date(2026, 11, 20), rows) == set()
+        assert db.ensure_trading_account(cfg)["available_cash"] == 100_025
+        [position] = db.fetch_positions(account)
+        assert position["quantity"] == position["available_quantity"] == 120
+        assert position["avg_cost"] == pytest.approx(975 / 120)
+        [bonus_lot] = db.fetch_corporate_share_lots(account)
+        assert bonus_lot["filled_quantity"] == 20
+    finally:
+        with db.connect() as conn:
+            conn.execute("DELETE FROM stock_paper_corporate_actions WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_order_attempts WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_trading_accounts WHERE account_key = %s", (account,))
+
+
+def test_report_audit_keeps_blocked_positions_and_marks_daily_equity(monkeypatch):
+    from dataclasses import replace
+
+    from aihot_quant.backtest import audit_aihot_report_picks
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://localhost/test")
+    cfg = replace(QuantConfig.from_env(), initial_cash=1000, slippage_bps=0,
+                  commission_rate=0, min_commission=0, stamp_tax_rate=0, transfer_fee_rate=0)
+    dates = pd.bdate_range("2026-11-23", periods=7)
+    bars = pd.DataFrame([
+        {"trade_date": day, "instrument": instrument, "open": close, "close": close,
+         "is_limit_down_locked": locked, "tradestatus": status}
+        for instrument, sequence in [
+            ("SH600100", [(10, False, 1), (10, False, 1), (9, True, 1),
+                          (9, False, 0), (8, True, 1), (8.5, False, 1), (9, False, 1)]),
+            ("SH600101", [(10, False, 1)] * 7),
+        ]
+        for day, (close, locked, status) in zip(dates, sequence)
+    ])
+    reports = [
+        {"report_date": "2026-11-23", "slot": slot, "stocks_json": [{"code": "600100"}]}
+        for slot in ["pre", "evening"]
+    ]
+    reports.append({"report_date": "2026-11-24", "slot": "evening", "stocks_json": [{"code": "600101"}]})
+    result = audit_aihot_report_picks(cfg, reports, bars)
+    first_pick = result["summary"]["picks"][0]
+    assert first_pick["exitDate"] == first_pick["t3ExitDate"] == "2026-11-30"
+    assert first_pick["t1Return"] == first_pick["t3Return"] == -0.15
+    assert result["max_drawdown"] == 0.2
+    assert result["net_return"] == -0.15
+    assert result["equity_curve"][-3]["equity"] == 800
+
+    pending = audit_aihot_report_picks(cfg, reports[:1], bars[bars.trade_date <= dates[4]])
+    assert pending["closed_trades"] == 0
+    assert pending["summary"]["pendingCount"] == 1
+    assert pending["summary"]["picks"][0]["t3Return"] is None
+    assert pending["equity_curve"][-1]["equity"] == 800
+
+    missing_entry = audit_aihot_report_picks(
+        cfg, reports[:1], bars[~((bars.instrument == "SH600100") & (bars.trade_date == dates[1]))],
+    )
+    assert missing_entry["summary"]["totalPicksTracked"] == 0
+    assert missing_entry["equity_curve"] == []
+
+    # The T+1 exit can fill even when the later T+3 target is sealed.
+    bars.loc[(bars.instrument == "SH600100") & (bars.trade_date == dates[2]), "is_limit_down_locked"] = False
+    early_exit = audit_aihot_report_picks(cfg, reports[:1], bars)["summary"]["picks"][0]
+    assert early_exit["exitDate"] == "2026-11-25"
+    assert early_exit["t1Return"] == -0.1
+    assert early_exit["t3ExitDate"] == "2026-11-30"
+    assert early_exit["t3Return"] == -0.15
+
+
+def test_tencent_bars_retry_501_and_baostock_incremental_cache(tmp_path: Path, monkeypatch):
+    from dataclasses import replace
+    from aihot_quant.market import ParquetMarketLake, fetch_tencent_daily_bars
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://localhost/test")
+    monkeypatch.setattr("aihot_quant.market.time.sleep", lambda _s: None)
+
+    class _FakeResp:
+        def __init__(self, status_code: int, data: dict):
+            self.status_code = status_code
+            self._data = data
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                import requests
+                raise requests.HTTPError(f"{self.status_code} Error")
+
+        def json(self):
+            return self._data
+
+    calls = 0
+
+    class _FakeSession:
+        def get(self, _url, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return _FakeResp(501, {})
+            return _FakeResp(
+                200,
+                {
+                    "code": 0,
+                    "data": {
+                        "sh600519": {
+                            "qfqday": [
+                                ["2026-12-07", "1500.0", "1510.0", "1515.0", "1495.0", "10000"],
+                                ["2026-12-08", "1510.0", "1520.0", "1525.0", "1505.0", "12000"],
+                            ]
+                        }
+                    },
+                },
+            )
+
+    bars = fetch_tencent_daily_bars("SH600519", count=10, session=_FakeSession())  # type: ignore[arg-type]
+    assert calls == 2
+    assert len(bars) == 2
+    assert bars["trade_date"].dt.strftime("%Y-%m-%d").tolist() == ["2026-12-07", "2026-12-08"]
+
+    cfg = replace(QuantConfig.from_env(), data_root=tmp_path)
+    lake = ParquetMarketLake(cfg)
+    old_val = pd.DataFrame(
+        {
+            "trade_date": pd.to_datetime(["2026-12-03", "2026-12-04"]),
+            "peTTM": [20.0, 20.5],
+            "pbMRQ": [5.0, 5.1],
+            "psTTM": [8.0, 8.1],
+            "turn": [1.2, 1.3],
+            "tradestatus": [1, 1],
+            "isST": [False, False],
+            "raw_preclose": [1480.0, 1490.0],
+            "raw_open": [1485.0, 1495.0],
+            "raw_high": [1495.0, 1505.0],
+            "raw_low": [1478.0, 1488.0],
+            "raw_close": [1490.0, 1500.0],
+            "instrument": ["SH600519", "SH600519"],
+        }
+    )
+    old_val.to_parquet(lake.baostock_val_path, index=False)
+    pd.DataFrame([{"instrument": "SH600519", "ipo_date": "2001-08-27", "out_date": "", "is_delisted": False}]).to_parquet(
+        lake.stock_basic_path, index=False
+    )
+
+    seen: dict[str, object] = {}
+
+    def _fake_bs(instruments, start_date, end_date, per_instrument_start=None, known_basic=None, **_kwargs):
+        seen["instruments"] = instruments
+        seen["per_instrument_start"] = per_instrument_start
+        seen["known_basic"] = known_basic
+        return (
+            {
+                "SH600519": pd.DataFrame(
+                    {
+                        "trade_date": pd.to_datetime(["2026-12-04", "2026-12-07"]),
+                        "peTTM": [20.6, 21.0],
+                        "pbMRQ": [5.1, 5.2],
+                        "psTTM": [8.1, 8.2],
+                        "turn": [1.3, 1.4],
+                        "tradestatus": [1, 1],
+                        "isST": [False, False],
+                        "raw_preclose": [1490.0, 1500.0],
+                        "raw_open": [1495.0, 1502.0],
+                        "raw_high": [1505.0, 1515.0],
+                        "raw_low": [1488.0, 1495.0],
+                        "raw_close": [1500.0, 1510.0],
+                    }
+                )
+            },
+            {},
+        )
+
+    monkeypatch.setattr("aihot_quant.market.fetch_baostock_universe_history", _fake_bs)
+    val_map, basic_map = lake._load_or_fetch_baostock(["SH600519"], "2026-01-01", "2026-12-07")
+    assert seen["instruments"] == ["SH600519"]
+    assert seen["per_instrument_start"] == {"SH600519": "2026-11-29"}
+    assert "SH600519" in seen["known_basic"]
+    assert val_map["SH600519"]["trade_date"].dt.strftime("%Y-%m-%d").tolist() == ["2026-12-03", "2026-12-04", "2026-12-07"]
+    assert float(val_map["SH600519"].loc[val_map["SH600519"]["trade_date"] == "2026-12-04", "peTTM"].iloc[0]) == 20.6
+    assert basic_map["SH600519"]["ipo_date"] == "2001-08-27"

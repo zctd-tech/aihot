@@ -341,10 +341,27 @@ export interface DailyHorizonStrategyView {
   invalidation: string;
 }
 
+export interface DailyStyleVerdictView {
+  headline: string;
+  taboo: string;
+}
+
+export interface DailyShortTermMicroView {
+  ladderSummary: string;
+  mainVsBranch: string;
+  highTargets: Array<{
+    name: string;
+    code?: string | null;
+    status: string;
+    note: string;
+  }>;
+}
+
 export interface DailyEditionContentView {
   title: string;
   subtitle: string;
   leadParagraph: string;
+  styleVerdict?: DailyStyleVerdictView | null;
   highlights: Array<{ title: string; tag: string; summary: string; anchor?: string }>;
   crossDay: {
     summary: string;
@@ -374,6 +391,7 @@ export interface DailyEditionContentView {
     analysis: string;
     capitalDrivers: string[];
     riskAlerts: string[];
+    shortTermMicro?: DailyShortTermMicroView | null;
   };
   xwlbDivergence: {
     direction: DivergenceDirection;
@@ -680,31 +698,42 @@ export async function streamAnalyzeTelegraphClient(
   }
   const decoder = new TextDecoder();
   let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      try {
-        const evt = JSON.parse(trimmed.slice(5).trim()) as {
-          type?: string;
-          message?: string;
-          delta?: string;
-          summary?: string;
-          analysis?: string;
-        };
-        if (evt.type === "progress" && evt.message) callbacks.onProgress?.(evt.message);
-        else if (evt.type === "chunk" && evt.delta) callbacks.onChunk?.(evt.delta);
-        else if (evt.type === "done") callbacks.onDone?.({ summary: evt.summary ?? "", analysis: evt.analysis ?? "" });
-        else if (evt.type === "error") callbacks.onError?.(evt.message ?? "解读失败");
-      } catch {
-        // 忽略分片中的半截事件
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        try {
+          const evt = JSON.parse(trimmed.slice(5).trim()) as {
+            type?: string;
+            message?: string;
+            delta?: string;
+            summary?: string;
+            analysis?: string;
+          };
+          if (evt.type === "progress" && evt.message) callbacks.onProgress?.(evt.message);
+          else if (evt.type === "chunk" && evt.delta) callbacks.onChunk?.(evt.delta);
+          else if (evt.type === "done") {
+            callbacks.onDone?.({ summary: evt.summary ?? "", analysis: evt.analysis ?? "" });
+            return;
+          } else if (evt.type === "error") {
+            callbacks.onError?.(evt.message ?? "解读失败");
+            return;
+          }
+        } catch {
+          // 忽略分片中的半截事件
+        }
       }
     }
+    if (!signal?.aborted) callbacks.onError?.("解读流提前结束，请重试");
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 
@@ -754,7 +783,7 @@ export interface BacktestRunView {
   rankIc: number;
   avgHoldingDays: number;
   summary: Record<string, unknown>;
-  equityCurve: Array<{ date: string; equity: number; realizedGrossEquity: number; realizedNetEquity: number; positions: number }>;
+  equityCurve: Array<{ date: string; equity: number; grossEquity?: number; realizedGrossEquity: number; realizedNetEquity: number; positions: number }>;
   createdAt: string;
 }
 
@@ -814,7 +843,7 @@ export interface TradePlanItemView {
   stockName: string;
   sectorName: string;
   action: "BUY" | "SELL" | "HOLD";
-  executionWindow: "MORNING_SELL" | "AFTERNOON_BUY";
+  executionWindow: "MORNING_SELL" | "AFTERNOON_BUY" | "HOLD_WATCH";
   targetWeightPct: number;
   priceBand: string;
   rank: number | null;
@@ -891,6 +920,7 @@ export interface TrackingWatchView {
 export interface TradePlanView {
   planId: string;
   businessDate: string;
+  targetExecutionDate?: string | null;
   executionMode: string;
   status: string;
   evidenceHash: string;
@@ -1209,48 +1239,13 @@ export interface InvestmentJournalResponse {
   decisions: DecisionLogView[];
 }
 
-export async function openGeneratePlanClient(date?: string): Promise<Record<string, unknown>> {
-  const res = await fetch("/api/stock/open/plan", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(date ? { date } : {}),
-  });
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
-  if (!res.ok) throw new Error(json.message ?? `计划生成失败 (HTTP ${res.status})`);
-  return json;
-}
-
-export async function openExecutePlanClient(
-  planId: string | undefined,
-  side: "BUY" | "SELL",
-): Promise<Record<string, unknown>> {
-  const res = await fetch("/api/stock/open/execute", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ planId, side }),
-  });
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
-  if (!res.ok) throw new Error(json.message ?? `模拟执行失败 (HTTP ${res.status})`);
-  return json;
-}
-
-export async function openGenerateReviewClient(date?: string): Promise<Record<string, unknown>> {
-  const res = await fetch("/api/stock/open/review", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(date ? { date } : {}),
-  });
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
-  if (!res.ok) throw new Error(json.message ?? `复盘生成失败 (HTTP ${res.status})`);
-  return json;
-}
-
 export async function openRunQuantClient(
+  csrf: string,
   body: { mode: "sentiment" | "train-rank" | "daily-pipeline"; forceTrain?: boolean },
 ): Promise<Record<string, unknown>> {
   const res = await fetch("/api/stock/open/quant", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-csrf-token": csrf },
     body: JSON.stringify(body),
   });
   const json = (await res.json().catch(() => ({}))) as Record<string, unknown> & { message?: string };
@@ -1264,16 +1259,18 @@ export async function fetchDecisionLogsClient(params: {
   outcome?: string;
   date?: string;
   limit?: number;
-}): Promise<DecisionLogView[]> {
+}, signal?: AbortSignal): Promise<DecisionLogView[]> {
   const sp = new URLSearchParams();
   if (params.q) sp.set("q", params.q);
   if (params.action) sp.set("action", params.action);
   if (params.outcome) sp.set("outcome", params.outcome);
   if (params.date) sp.set("date", params.date);
   if (params.limit) sp.set("limit", String(params.limit));
-  const res = await fetch(`/api/stock/decisions?${sp.toString()}`);
-  const json = (await res.json().catch(() => ({ items: [] }))) as { items?: DecisionLogView[] };
-  return Array.isArray(json.items) ? json.items : [];
+  const res = await fetch(`/api/stock/decisions?${sp.toString()}`, { signal });
+  if (!res.ok) throw new Error(`决策记录查询失败（HTTP ${res.status}）`);
+  const json = (await res.json()) as { items?: DecisionLogView[] };
+  if (!Array.isArray(json.items)) throw new Error("决策记录响应格式异常");
+  return json.items;
 }
 
 // ── Batch 1-3: 宏观前瞻 / 短线排雷雷达 / 个股基本面与筹码 CYQ ──────────────

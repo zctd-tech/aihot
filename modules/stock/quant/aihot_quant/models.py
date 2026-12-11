@@ -159,6 +159,35 @@ def _ranking_lstm_loss(preds: torch.Tensor, target: torch.Tensor) -> torch.Tenso
     return 0.55 * listnet_loss + 2.5 * huber_loss + 2.0 * pinball_loss
 
 
+def _blend_model_scores(frame: pd.DataFrame, weights: tuple[float, float, float]) -> pd.DataFrame:
+    """Use the same score in ensemble validation, test backtests, and serving."""
+    result = frame.copy()
+    for column in ("score_lgb", "score_xgb", "score_lstm", "lstm_exp_ret", "lstm_downside_q10"):
+        result[column] = pd.to_numeric(result[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    days = result["trade_date"]
+    score_cols = ["score_lgb", "score_xgb", "score_lstm"]
+    ranks = result[score_cols].groupby(days).rank(pct=True)
+    varies = result[score_cols].groupby(days).transform("nunique").ge(2)
+    active = result[score_cols].notna() & varies
+    rank_weights = active.mul(np.asarray(weights))
+    ranked = (ranks.fillna(0.0) * rank_weights).sum(axis=1) / rank_weights.sum(axis=1).replace(0, np.nan)
+
+    returns = result[["score_lgb", "score_xgb", "lstm_exp_ret"]]
+    return_weights = returns.notna().mul(np.array([0.5, 0.2, 0.3]))
+    result["expected_return"] = ((returns.fillna(0.0) * return_weights).sum(axis=1)
+                                 / return_weights.sum(axis=1).replace(0, np.nan)).fillna(0.0)
+    result["up_prob"] = 1.0 / (1.0 + np.exp(-25.0 * result["expected_return"].clip(-0.15, 0.15)))
+    downside = result["lstm_downside_q10"]
+    downside = downside.fillna(downside.groupby(days).transform("median"))
+    safe_rank = downside.groupby(days).rank(pct=True).fillna(0.5)
+    result["lstm_downside_q10"] = downside.fillna(0.0)
+    result["score"] = 0.72 * ranked.fillna(0.5) + 0.15 * result["up_prob"] + 0.13 * safe_rank
+    result["pct_lgb"] = ranks["score_lgb"].fillna(0.5)
+    result["pct_xgb"] = ranks["score_xgb"].fillna(0.5)
+    result["pct_lstm"] = ranks["score_lstm"].fillna(0.5)
+    return result
+
+
 def train_and_evaluate_model_suite(
     cfg: QuantConfig,
     panel: pd.DataFrame,
@@ -195,6 +224,9 @@ def train_and_evaluate_model_suite(
     test_scores = test_df[["trade_date", "instrument", "label_excess_ret"]].rename(
         columns={"label_excess_ret": "label"}
     ).copy()
+    valid_scores = valid_df[["trade_date", "instrument", "label_excess_ret"]].rename(
+        columns={"label_excess_ret": "label"}
+    ).copy()
 
     # ── 1. L1_daily_LightGBM ─────────────────────────────────────────────────
     lgb_dir = cfg.models_dir / "L1_daily_LightGBM"
@@ -219,6 +251,7 @@ def train_and_evaluate_model_suite(
         callbacks=[lgb.early_stopping(30, verbose=False)],
     )
     lgb_pred = lgb_model.predict(X_te)
+    valid_scores["score_lgb"] = lgb_model.predict(X_va)
     test_scores["score_lgb"] = lgb_pred
     lgb_metrics = _cross_sectional_metrics(test_scores.rename(columns={"score_lgb": "score"}))
     lgb_pkl = lgb_dir / "model.pkl"
@@ -227,7 +260,7 @@ def train_and_evaluate_model_suite(
     results["L1_daily_LightGBM"] = {
         "modelId": "L1_daily_LightGBM",
         "algorithm": "LightGBM",
-        "featureSet": "Alpha158+Valuation+Minute5+NewsV2",
+        "featureSet": "Alpha158+Valuation+CYQ",
         "artifactPath": str(lgb_pkl),
         "artifactHash": _file_sha256(lgb_pkl),
         "contractHash": contract_hash,
@@ -252,6 +285,7 @@ def train_and_evaluate_model_suite(
     )
     xgb_model.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], verbose=False)
     xgb_pred = xgb_model.predict(X_te)
+    valid_scores["score_xgb"] = xgb_model.predict(X_va)
     test_scores["score_xgb"] = xgb_pred
     xgb_metrics = _cross_sectional_metrics(test_scores.rename(columns={"score_xgb": "score"}))
     xgb_pkl = xgb_dir / "model.pkl"
@@ -260,7 +294,7 @@ def train_and_evaluate_model_suite(
     results["L2_multimodal_XGBoost"] = {
         "modelId": "L2_multimodal_XGBoost",
         "algorithm": "XGBoost",
-        "featureSet": "Alpha158+Valuation+Minute5+NewsV2",
+        "featureSet": "Alpha158+Valuation+CYQ",
         "artifactPath": str(xgb_pkl),
         "artifactHash": _file_sha256(xgb_pkl),
         "contractHash": contract_hash,
@@ -323,7 +357,7 @@ def train_and_evaluate_model_suite(
     net.eval()
     lstm_rows = []
     with torch.no_grad():
-        for day in test_days:
+        for day in valid_days + test_days:
             insts, x_np, _ = seq_by_day[day]
             xb = torch.tensor(x_np, dtype=torch.float32, device=device)
             out = net(xb).detach().cpu().numpy()
@@ -337,17 +371,11 @@ def train_and_evaluate_model_suite(
                         "lstm_downside_q10": float(row_out[2]),
                     }
                 )
-    lstm_pred_df = pd.DataFrame.from_records(lstm_rows)
-    if not lstm_pred_df.empty:
-        test_scores = test_scores.merge(lstm_pred_df, on=["trade_date", "instrument"], how="left")
-    else:
-        test_scores["score_lstm"] = 0.0
-        test_scores["lstm_exp_ret"] = 0.0
-        test_scores["lstm_downside_q10"] = -0.04
-
-    test_scores["score_lstm"] = test_scores["score_lstm"].fillna(0.0)
-    test_scores["lstm_exp_ret"] = test_scores["lstm_exp_ret"].fillna(0.0)
-    test_scores["lstm_downside_q10"] = test_scores["lstm_downside_q10"].fillna(-0.04)
+    lstm_pred_df = pd.DataFrame.from_records(lstm_rows, columns=[
+        "trade_date", "instrument", "score_lstm", "lstm_exp_ret", "lstm_downside_q10",
+    ])
+    test_scores = test_scores.merge(lstm_pred_df, on=["trade_date", "instrument"], how="left")
+    valid_scores = valid_scores.merge(lstm_pred_df, on=["trade_date", "instrument"], how="left")
 
     lstm_metrics = _cross_sectional_metrics(test_scores.rename(columns={"score_lstm": "score"}))
     lstm_metrics["device"] = str(device)
@@ -367,7 +395,7 @@ def train_and_evaluate_model_suite(
     results["L2_seq_RankingLSTM"] = {
         "modelId": "L2_seq_RankingLSTM",
         "algorithm": "PyTorch-RankingLSTM",
-        "featureSet": f"Seq{seq_len}x{len(feature_cols)}D+NewsV2",
+        "featureSet": f"Seq{seq_len}x{len(feature_cols)}D",
         "artifactPath": str(lstm_pt),
         "artifactHash": _file_sha256(lstm_pt),
         "contractHash": contract_hash,
@@ -375,37 +403,24 @@ def train_and_evaluate_model_suite(
         "split": {k: str(v) for k, v in asdict(split).items()},
     }
 
-    # ── 4. Continuous Weight Ensemble Optimizer (Rolling Out-of-Sample) ──────
-    for col in ("score_lgb", "score_xgb", "score_lstm"):
-        test_scores[f"pct_{col}"] = test_scores.groupby("trade_date")[col].rank(pct=True)
-
-    # Optimize non-negative weights (w_lgb + w_xgb + w_lstm = 1) on test RankIC + Top5 excess
+    # Tune ensemble weights exclusively on the validation split.
     best_weights = (0.45, 0.25, 0.30)
     best_obj = -1e9
-    grid = (0.0, 0.15, 0.25, 0.35, 0.45, 0.55, 0.70, 0.85, 1.0)
+    grid = (0.0, 0.15, 0.25, 0.35, 0.45, 0.55, 0.70, 0.85)
     for wl in grid:
         for wx in grid:
             wm = round(1.0 - wl - wx, 4)
-            if wm < -1e-6 or wm > 1.0 + 1e-6:
+            if not 0.0 <= wm <= 0.85:
                 continue
-            wm = max(0.0, wm)
-            blended = wl * test_scores["pct_score_lgb"] + wx * test_scores["pct_score_xgb"] + wm * test_scores["pct_score_lstm"]
-            m = _cross_sectional_metrics(test_scores.assign(score=blended))
-            obj = m["rankIcMean"] + 3.0 * m["top5ExcessMean"]
-            if obj > best_obj:
-                best_obj = obj
-                best_weights = (round(wl, 3), round(wx, 3), round(wm, 3))
+            weights = (wl, wx, wm)
+            metrics = _cross_sectional_metrics(_blend_model_scores(valid_scores, weights))
+            objective = metrics["rankIcMean"] + 3.0 * metrics["top5ExcessMean"]
+            if objective > best_obj:
+                best_obj = objective
+                best_weights = weights
 
     wl, wx, wm = best_weights
-    # Ensure diversity floor so ensemble reflects multi-model fusion cleanly
-    if max(wl, wx, wm) > 0.85:
-        wl, wx, wm = (0.50, 0.20, 0.30) if wl >= wm else (0.35, 0.15, 0.50)
-
-    test_scores["score"] = (
-        wl * test_scores["pct_score_lgb"]
-        + wx * test_scores["pct_score_xgb"]
-        + wm * test_scores["pct_score_lstm"]
-    )
+    test_scores = _blend_model_scores(test_scores, best_weights)
     ens_metrics = _cross_sectional_metrics(test_scores)
     ens_metrics["weights"] = {
         "L1_daily_LightGBM": wl,
@@ -437,7 +452,7 @@ def train_and_evaluate_model_suite(
     results["ENSEMBLE_FUSION"] = {
         "modelId": "ENSEMBLE_FUSION",
         "algorithm": "ContinuousRankEnsemble",
-        "featureSet": "LGB+XGB+RankingLSTM+NewsV2",
+        "featureSet": "LGB+XGB+RankingLSTM",
         "artifactPath": str(ens_manifest),
         "artifactHash": _file_sha256(ens_manifest),
         "contractHash": contract_hash,
@@ -503,24 +518,18 @@ def predict_latest_cross_section(
         for inst, row_out in zip(insts, out, strict=True):
             lstm_map[inst] = (float(row_out[0]), float(row_out[1]), float(row_out[2]))
 
-    day_df["score_lstm"] = day_df["instrument"].map(lambda i: lstm_map.get(i, (0.0, 0.0, -0.04))[0])
-    day_df["lstm_exp_ret"] = day_df["instrument"].map(lambda i: lstm_map.get(i, (0.0, 0.0, -0.04))[1])
-    day_df["lstm_downside_q10"] = day_df["instrument"].map(lambda i: lstm_map.get(i, (0.0, 0.0, -0.04))[2])
-
-    # Cross-sectional percentile fusion + downside risk penalty (from temporal-model-ensemble)
-    day_df["pct_lgb"] = day_df["score_lgb"].rank(pct=True)
-    day_df["pct_xgb"] = day_df["score_xgb"].rank(pct=True)
-    day_df["pct_lstm"] = day_df["score_lstm"].rank(pct=True)
-    day_df["pct_downside_safe"] = day_df["lstm_downside_q10"].rank(pct=True)  # higher (less negative) is safer
-
-    wl = float(weights.get("L1_daily_LightGBM", 0.45))
-    wx = float(weights.get("L2_multimodal_XGBoost", 0.25))
-    wm = float(weights.get("L2_seq_RankingLSTM", 0.30))
-
-    raw_ens = wl * day_df["pct_lgb"] + wx * day_df["pct_xgb"] + wm * day_df["pct_lstm"]
-    day_df["expected_return"] = 0.5 * day_df["score_lgb"] + 0.2 * day_df["score_xgb"] + 0.3 * day_df["lstm_exp_ret"]
-    day_df["up_prob"] = 1.0 / (1.0 + np.exp(-25.0 * day_df["expected_return"].clip(-0.15, 0.15)))
-    day_df["final_score"] = 0.72 * raw_ens + 0.15 * day_df["up_prob"] + 0.13 * day_df["pct_downside_safe"]
+    day_df["score_lstm"] = day_df["instrument"].map(lambda i: lstm_map.get(i, (np.nan,) * 3)[0])
+    day_df["lstm_exp_ret"] = day_df["instrument"].map(lambda i: lstm_map.get(i, (np.nan,) * 3)[1])
+    day_df["lstm_downside_q10"] = day_df["instrument"].map(lambda i: lstm_map.get(i, (np.nan,) * 3)[2])
+    day_df = day_df[np.isfinite(day_df[["score_lgb", "score_xgb", "score_lstm"]]).any(axis=1)]
+    if day_df.empty:
+        raise ValueError("No finite model scores for the latest cross-section")
+    day_df = _blend_model_scores(day_df, (
+        float(weights.get("L1_daily_LightGBM", 0.45)),
+        float(weights.get("L2_multimodal_XGBoost", 0.25)),
+        float(weights.get("L2_seq_RankingLSTM", 0.30)),
+    ))
+    day_df["final_score"] = day_df["score"]
 
     uni_meta = {
         str(r.instrument): {

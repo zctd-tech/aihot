@@ -293,7 +293,7 @@ export default function StockTradingPage() {
             {account.killSwitchActive && <Badge tone="hot">回撤熔断已激活</Badge>}
           </div>
           <p className="mt-1.5 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">
-            仅在检测到强烈买入/卖出信号（≥{buyThreshold}/{sellThreshold}分）时由 AI 自动决策执行，人工不干预；买入后与卖出后自动融合「投资洞察、每日复盘、投资板块、新闻联播」进行长期持续跟踪分析（交易日 11:35 / 15:45 / 21:40 自动更新）。
+            仅在检测到强烈买入/卖出信号（≥{buyThreshold}/{sellThreshold}分）时由 AI 自动决策执行，人工不干预；买入后与卖出后自动融合「投资洞察、每日复盘、投资板块、新闻联播」进行长期持续跟踪分析（交易日 11:35 / 21:40 自动更新）。
           </p>
         </div>
 
@@ -514,7 +514,7 @@ export default function StockTradingPage() {
                       <Badge tone="neutral">{plan.marketRegime} · 宏观仓位上限 {plan.maxExposurePct}%</Badge>
                       <span className="font-mono text-ui-caption text-ink-4">证据指纹 #{plan.evidenceHash}</span>
                     </div>
-                    <span className="text-ui-caption text-ink-4">计划日 {plan.businessDate}</span>
+                    <span className="text-ui-caption text-ink-4">计划日 {plan.businessDate}{plan.targetExecutionDate ? ` → ${plan.targetExecutionDate} 执行` : ""}</span>
                   </div>
 
                   <p className="mt-3 text-ui-body-sm leading-[1.7] text-ink-2">{plan.summary}</p>

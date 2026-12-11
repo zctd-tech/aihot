@@ -1,3 +1,4 @@
+import { getPaperLedgerSummary } from "./paper-ledger-summary.ts";
 import { sql } from "@aihot/backend/db";
 import { getTrackingDashboardData } from "./position-tracking-service.ts";
 import { listDistilledInsights, type DistilledInsightView } from "./review-insights-service.ts";
@@ -28,13 +29,23 @@ export async function getQuantDashboardData() {
              id, model_id, algorithm, feature_set, role_mode, ensemble_weight,
              contract_hash, metrics_json, updated_at
       FROM stock_model_versions
-      ORDER BY model_id, created_at DESC
+      ORDER BY model_id, created_at DESC, id DESC
     `,
-    sql<{ d: string | null; exec_d: string | null }[]>`
-      SELECT to_char(max(prediction_date), 'YYYY-MM-DD') AS d,
-             to_char(max(execution_date), 'YYYY-MM-DD') AS exec_d
-      FROM stock_prediction_ranks
-      WHERE model_id = 'ENSEMBLE_FUSION'
+    sql<{ d: string | null; exec_d: string | null; model_version_id: string | null }[]>`
+      WITH target_date AS (
+        SELECT max(prediction_date) AS d
+        FROM stock_prediction_ranks
+        WHERE model_id = 'ENSEMBLE_FUSION'
+      )
+      SELECT to_char(r.prediction_date, 'YYYY-MM-DD') AS d,
+             to_char(r.execution_date, 'YYYY-MM-DD') AS exec_d,
+             r.model_version_id::text AS model_version_id
+      FROM stock_prediction_ranks r
+      JOIN stock_model_versions mv ON mv.id = r.model_version_id
+      JOIN target_date td ON r.prediction_date = td.d
+      WHERE r.model_id = 'ENSEMBLE_FUSION'
+      ORDER BY mv.created_at DESC, mv.id DESC
+      LIMIT 1
     `,
     sql<{
       backtest_id: string;
@@ -64,7 +75,7 @@ export async function getQuantDashboardData() {
              max_drawdown, win_rate, rank_ic, avg_holding_days,
              summary_json, equity_curve_json, created_at
       FROM stock_backtest_runs
-      ORDER BY created_at DESC
+      ORDER BY (backtest_id = 'aihot_reports_t1_audit_latest') DESC, created_at DESC, backtest_id
       LIMIT 12
     `,
     sql<{
@@ -139,7 +150,8 @@ export async function getQuantDashboardData() {
   ]);
 
   const latestPredDate = latestDateRow[0]?.d ?? null;
-  const rankings = latestPredDate
+  const latestModelVersionId = latestDateRow[0]?.model_version_id ?? null;
+  const rankings = latestPredDate && latestModelVersionId
     ? await sql<{
         rank: number;
         instrument: string;
@@ -155,7 +167,9 @@ export async function getQuantDashboardData() {
         SELECT rank, instrument, stock_name, sector_name, score, expected_return,
                up_prob, downside_quantile, sentiment_score, meta_json
         FROM stock_prediction_ranks
-        WHERE model_id = 'ENSEMBLE_FUSION' AND prediction_date = ${latestPredDate}::date
+        WHERE model_id = 'ENSEMBLE_FUSION'
+          AND prediction_date = ${latestPredDate}::date
+          AND model_version_id = ${latestModelVersionId}::bigint
         ORDER BY rank ASC
         LIMIT 30
       `
@@ -248,7 +262,7 @@ export async function getTradingConsoleData() {
   const executionMode = (process.env.STOCK_EXECUTION_MODE || "paper").toLowerCase();
   const accountKey = "paper:default";
 
-  const [acctRows, positions, plans, riskEvents, orderAttempts, realizedTrades, tracking, distilledInsights] = await Promise.all([
+  const [acctRows, positions, plans, riskEvents, orderAttempts, realizedTrades, tracking, distilledInsights, ledgerSummary] = await Promise.all([
     sql<{
       account_key: string;
       execution_mode: string;
@@ -295,6 +309,7 @@ export async function getTradingConsoleData() {
     sql<{
       plan_id: string;
       business_date: string;
+      target_execution_date: string | null;
       execution_mode: string;
       status: string;
       evidence_hash: string;
@@ -310,7 +325,7 @@ export async function getTradingConsoleData() {
       created_at: Date;
     }[]>`
       SELECT plan_id, to_char(business_date, 'YYYY-MM-DD') AS business_date,
-             execution_mode, status, evidence_hash, summary, market_regime,
+             to_char(target_execution_date, 'YYYY-MM-DD') AS target_execution_date, execution_mode, status, evidence_hash, summary, market_regime,
              max_exposure_pct, items_json, risk_audit_json, generated_by,
              reviewed_by, review_note, reviewed_at, created_at
       FROM stock_trade_plans
@@ -361,7 +376,7 @@ export async function getTradingConsoleData() {
              average_fill_price, urgency_stage, price_level, status,
              broker_order_id, fee_total, error_message, created_at
       FROM stock_order_attempts
-      WHERE execution_mode = 'paper'
+      WHERE account_key = ${accountKey}
       ORDER BY created_at DESC
       LIMIT 30
     `,
@@ -397,7 +412,7 @@ export async function getTradingConsoleData() {
       FROM stock_realized_trades rt
       LEFT JOIN stock_order_attempts bo ON bo.client_order_id = rt.buy_order_id
       LEFT JOIN stock_order_attempts so ON so.client_order_id = rt.sell_order_id
-      WHERE rt.execution_mode = 'paper'
+      WHERE rt.account_key = ${accountKey}
       ORDER BY rt.sell_date DESC, rt.created_at DESC
       LIMIT 30
     `,
@@ -407,15 +422,11 @@ export async function getTradingConsoleData() {
       stats: { holdingCount: 0, postSellCount: 0, strongSellAlerts: 0, validatedExits: 0, missedExits: 0 },
     })),
     listDistilledInsights({ status: "ACTIVE", limit: 10 }).catch(() => [] as DistilledInsightView[]),
+    getPaperLedgerSummary(),
   ]);
 
   const acct = acctRows[0];
   const marketValue = positions.reduce((acc, p) => acc + (p.last_price || p.avg_cost) * p.quantity, 0);
-  const realizedGross = realizedTrades.reduce((acc, t) => acc + t.gross_profit, 0);
-  const realizedNet = realizedTrades.reduce((acc, t) => acc + t.net_profit, 0);
-  const totalFees = realizedTrades.reduce((acc, t) => acc + t.buy_fee + t.sell_fee, 0);
-  const wins = realizedTrades.filter((t) => t.gross_profit > 0).length;
-
   return {
     systemExecutionMode: executionMode,
     signalThresholds: {
@@ -450,11 +461,11 @@ export async function getTradingConsoleData() {
           updatedAt: new Date().toISOString(),
         },
     realizedSummary: {
-      closedTrades: realizedTrades.length,
-      winRate: realizedTrades.length > 0 ? Number((wins / realizedTrades.length).toFixed(4)) : 0,
-      grossProfit: Number(realizedGross.toFixed(2)),
-      netProfit: Number(realizedNet.toFixed(2)),
-      totalFees: Number(totalFees.toFixed(2)),
+      closedTrades: ledgerSummary.closedTrades,
+      winRate: Number(ledgerSummary.winRate.toFixed(4)),
+      grossProfit: Number(ledgerSummary.grossProfit.toFixed(2)),
+      netProfit: Number(ledgerSummary.netProfit.toFixed(2)),
+      totalFees: Number(ledgerSummary.totalFees.toFixed(2)),
     },
     positions: positions.map((p) => ({
       instrument: p.instrument,
@@ -474,6 +485,7 @@ export async function getTradingConsoleData() {
     plans: plans.map((p) => ({
       planId: p.plan_id,
       businessDate: p.business_date,
+      targetExecutionDate: p.target_execution_date,
       executionMode: p.execution_mode,
       status: p.status,
       evidenceHash: p.evidence_hash,

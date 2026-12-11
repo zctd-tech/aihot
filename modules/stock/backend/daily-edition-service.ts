@@ -1,10 +1,12 @@
+import { isConfirmedTradingDay } from "./trading-calendar.ts";
+import { acquireStockTaskLock } from "./stock-task-lock.ts";
 import { sql } from "@aihot/backend/db";
-import { beijingAt, beijingDate, beijingTime, isValidDate } from "@aihot/contracts/time";
+import { addDays, beijingAt, beijingDate, beijingTime, isValidDate } from "@aihot/contracts/time";
 import { computeDailyQuantBaseline } from "./daily-divergence.ts";
 import { fetchIndices } from "./indices-fetcher.ts";
 import { runStockChatJson } from "./llm.ts";
 import { fetchMacroRadar } from "./macro-fetcher.ts";
-import { fetchMarketSignals } from "./market-signals-fetcher.ts";
+import { getReportMarketSignals } from "./market-signals-fetcher.ts";
 import { buildDailyEditionPrompt, DAILY_EDITION_PROMPT_VERSION, DailyEditionSchema } from "./prompts.ts";
 import { enrichMarketSignalsWithXwlb } from "./resonance-matcher.ts";
 import { fetchRiskRadar } from "./risk-radar-fetcher.ts";
@@ -22,7 +24,6 @@ import type {
   WindDirection,
 } from "./types.ts";
 
-const generatingDates = new Set<string>();
 
 export class DailyEditionConflictError extends Error {
   readonly code = "conflict";
@@ -60,20 +61,18 @@ export async function generateDailyEdition(
   opts: { generatedBy?: "schedule" | "admin"; attemptTag?: string } = {},
 ): Promise<StockDailyEditionDetail> {
   if (!isValidDate(reportDate)) throw new Error(`Invalid reportDate: ${reportDate}`);
-  if (generatingDates.has(reportDate)) {
-    throw new DailyEditionConflictError(`${reportDate} 股市复盘日报正在生成中，请勿重复提交`);
-  }
-  generatingDates.add(reportDate);
+  if (!(await isConfirmedTradingDay(reportDate))) throw new Error("股市日报只为已确认的交易日出刊");
+  const release = await acquireStockTaskLock(`daily:${reportDate}`, () => new DailyEditionConflictError(`${reportDate} 股市复盘日报正在生成中，请勿重复提交`));
 
   try {
     await ensureStandardSectors();
     const todayStr = beijingDate(Date.now());
     const isLiveDate = reportDate === todayStr;
     const startSec = Math.floor(beijingAt(reportDate, "00:00").getTime() / 1000);
-    const endSec = Math.floor(beijingAt(reportDate, "23:59").getTime() / 1000);
+    const endSec = beijingAt(addDays(reportDate, 1), "00:00").getTime() / 1000 - 1;
 
     const [
-      indices,
+      liveIndices,
       rawSignals,
       macroRadar,
       riskRadar,
@@ -86,9 +85,10 @@ export async function generateDailyEdition(
       fallbackXwlbRows,
       fallbackReportRows,
       abTeles,
+      savedSnapshotRows,
     ] = await Promise.all([
       isLiveDate ? fetchIndices().catch(() => []) : Promise.resolve([]),
-      isLiveDate ? fetchMarketSignals().catch(() => null) : Promise.resolve(null),
+      getReportMarketSignals(reportDate, "daily"),
       isLiveDate ? fetchMacroRadar({ waitForFresh: false }).catch(() => null) : Promise.resolve(null),
       isLiveDate ? fetchRiskRadar({ waitForFresh: false }).catch(() => null) : Promise.resolve(null),
       sql<{ slot: ReportSlot; market_mood: string; summary: string; stocks_json: StockPick[] }[]>`
@@ -104,9 +104,9 @@ export async function generateDailyEdition(
         ORDER BY report_date DESC
         LIMIT 1
       `,
-      getSectorRanking("1d"),
-      getSectorRanking("7d"),
-      getSectorRanking("30d"),
+      getSectorRanking("1d", reportDate),
+      getSectorRanking("7d", reportDate),
+      getSectorRanking("30d", reportDate),
       sql<{
         report_date: string;
         issue_number: number;
@@ -121,7 +121,7 @@ export async function generateDailyEdition(
         SELECT to_char(report_date, 'YYYY-MM-DD') AS report_date, issue_number, title, lead_paragraph,
                wind_direction, risk_appetite_score, xwlb_divergence_direction, xwlb_divergence_score, content_json
         FROM stock_daily_editions
-        WHERE report_date < ${reportDate}::date
+        WHERE is_trading_day AND report_date < ${reportDate}::date
         ORDER BY report_date DESC
         LIMIT 7
       `,
@@ -146,8 +146,16 @@ export async function generateDailyEdition(
         ORDER BY CASE level WHEN 'A' THEN 0 ELSE 1 END, ctime DESC
         LIMIT 30
       `,
+      sql<{ market_snapshot_json: DailyMarketSnapshot }[]>`
+        SELECT market_snapshot_json FROM stock_daily_editions WHERE is_trading_day AND report_date = ${reportDate}::date
+      `,
     ]);
 
+    const savedSnapshot = savedSnapshotRows[0]?.market_snapshot_json;
+    const archivedIndices = savedSnapshot?.indices ?? [];
+    const indices = liveIndices.some((index) => index.value !== "--")
+      ? liveIndices.map((index) => index.value === "--" ? archivedIndices.find((old) => old.key === index.key) ?? index : index)
+      : archivedIndices.length ? archivedIndices : liveIndices;
     let telegraphs = abTeles;
     if (telegraphs.length < 8) {
       const more = await sql<{ ctime: string; level: string; title: string | null; content: string }[]>`
@@ -165,7 +173,7 @@ export async function generateDailyEdition(
         .reverse()
         .find((r) => Array.isArray(r.stocks_json) && r.stocks_json.length > 0)?.stocks_json ?? [];
 
-    const validSignals = rawSignals && rawSignals.date === reportDate ? rawSignals : null;
+    const validSignals = rawSignals && !rawSignals.degraded && rawSignals.date === reportDate ? rawSignals : null;
     const enrichedSignals = validSignals
       ? enrichMarketSignalsWithXwlb({
           signals: validSignals,
@@ -186,7 +194,7 @@ export async function generateDailyEdition(
         }
       : null;
 
-    const { baseline, sectorBaselineMatrix } = computeDailyQuantBaseline({
+    const { baseline: computedBaseline, sectorBaselineMatrix } = computeDailyQuantBaseline({
       indices,
       signals: enrichedSignals,
       slotMoods: slotRows.map((r) => ({ slot: r.slot, mood: r.market_mood })),
@@ -194,6 +202,8 @@ export async function generateDailyEdition(
       rank1d: rank1d.items,
       rank7d: rank7d.items,
     });
+
+    const baseline = !validSignals && savedSnapshot?.quantBaseline ? savedSnapshot.quantBaseline : computedBaseline;
 
     const fallbackReportByDate = new Map(fallbackReportRows.map((r) => [r.report_date, r]));
     const fallbackHistory = fallbackXwlbRows.map((x) => {
@@ -224,7 +234,7 @@ export async function generateDailyEdition(
       date: reportDate,
       indices,
       signals: enrichedSignals,
-      macroRadar,
+      macroRadar: macroRadar ?? savedSnapshot?.macro ?? null,
       riskRadar,
       slotReports: slotRows.map((r) => ({ slot: r.slot, mood: r.market_mood, summary: r.summary })),
       xwlbDay,
@@ -312,10 +322,28 @@ export async function generateDailyEdition(
       slotRows[slotRows.length - 1]?.market_mood ??
       (riskScore >= 60 ? "偏多" : riskScore <= 40 ? "偏空" : "震荡");
 
+    const styleHeadline = res.data.style_verdict?.headline?.trim() || "";
+    const styleTaboo = res.data.style_verdict?.taboo?.trim() || "";
+    const rawMicro = res.data.market_wind.short_term_micro;
+    const microLadder = rawMicro?.ladder_summary?.trim() || "";
+    const microMainVsBranch = rawMicro?.main_vs_branch?.trim() || "";
+    const microTargets = (rawMicro?.high_targets ?? [])
+      .slice(0, 6)
+      .map((t) => ({
+        name: t.name.trim(),
+        code: t.code ? t.code.trim() : null,
+        status: t.status.trim(),
+        note: t.note.trim(),
+      }))
+      .filter((t) => t.name.length > 0);
+
     const content: DailyEditionContent = {
       title: res.data.title.trim(),
       subtitle: res.data.subtitle.trim(),
       leadParagraph: res.data.lead_paragraph.trim(),
+      ...(styleHeadline || styleTaboo
+        ? { styleVerdict: { headline: styleHeadline, taboo: styleTaboo } }
+        : {}),
       highlights: res.data.highlights.slice(0, 3).map((h) => ({
         title: h.title.trim(),
         tag: h.tag.trim() || "焦点",
@@ -354,6 +382,15 @@ export async function generateDailyEdition(
         analysis: res.data.market_wind.analysis.trim(),
         capitalDrivers: res.data.market_wind.capital_drivers.map((s) => s.trim()).filter(Boolean).slice(0, 5),
         riskAlerts: res.data.market_wind.risk_alerts.map((s) => s.trim()).filter(Boolean).slice(0, 4),
+        ...(microLadder || microMainVsBranch || microTargets.length > 0
+          ? {
+              shortTermMicro: {
+                ladderSummary: microLadder,
+                mainVsBranch: microMainVsBranch,
+                highTargets: microTargets,
+              },
+            }
+          : {}),
       },
       xwlbDivergence: {
         direction: res.data.xwlb_divergence.direction,
@@ -406,12 +443,12 @@ export async function generateDailyEdition(
 
     const marketSnapshot: DailyMarketSnapshot = {
       indices,
-      sentiment: enrichedSignals?.sentiment ?? null,
-      topIndustryFlows: (enrichedSignals?.industryFlows ?? []).slice(0, 5),
-      topConceptFlows: (enrichedSignals?.conceptFlows ?? []).slice(0, 5),
-      hotThemes: (enrichedSignals?.hotThemes ?? []).slice(0, 8),
-      resonances: (enrichedSignals?.resonances ?? []).slice(0, 6),
-      macro: macroRadar,
+      sentiment: enrichedSignals?.sentiment ?? savedSnapshot?.sentiment ?? null,
+      topIndustryFlows: enrichedSignals?.industryFlows?.slice(0, 5) ?? savedSnapshot?.topIndustryFlows ?? [],
+      topConceptFlows: enrichedSignals?.conceptFlows?.slice(0, 5) ?? savedSnapshot?.topConceptFlows ?? [],
+      hotThemes: enrichedSignals?.hotThemes?.slice(0, 8) ?? savedSnapshot?.hotThemes ?? [],
+      resonances: enrichedSignals?.resonances?.slice(0, 6) ?? savedSnapshot?.resonances ?? [],
+      macro: macroRadar ?? savedSnapshot?.macro ?? null,
       riskSummary: riskRadar && !riskRadar.degraded
         ? {
             monitorCount: riskRadar.monitorPool.length,
@@ -423,7 +460,7 @@ export async function generateDailyEdition(
               netBuyWan: x.netBuyWan,
             })),
           }
-        : null,
+        : savedSnapshot?.riskSummary ?? null,
       quantBaseline: baseline,
       readingMinutes: estimateReadingMinutes(content),
       telegraphCount: telegraphs.length,
@@ -433,7 +470,7 @@ export async function generateDailyEdition(
     const saved = await sql.begin(async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(hashtext('stock_daily_issue_number'))`;
       const [existing] = await tx<{ issue_number: number }[]>`
-        SELECT issue_number FROM stock_daily_editions WHERE report_date = ${reportDate}::date
+        SELECT issue_number FROM stock_daily_editions WHERE is_trading_day AND report_date = ${reportDate}::date
       `;
       let issueNumber = existing?.issue_number;
       if (!issueNumber) {
@@ -481,6 +518,7 @@ export async function generateDailyEdition(
           xwlb_divergence_score = EXCLUDED.xwlb_divergence_score,
           prev_date = EXCLUDED.prev_date,
           market_snapshot_json = EXCLUDED.market_snapshot_json,
+          is_trading_day = true,
           content_json = EXCLUDED.content_json,
           generated_by = EXCLUDED.generated_by,
           updated_at = now()
@@ -513,7 +551,7 @@ export async function generateDailyEdition(
       updatedAt: saved.updated_at.toISOString(),
     };
   } finally {
-    generatingDates.delete(reportDate);
+    await release();
   }
 }
 
@@ -531,6 +569,7 @@ export async function listDailyEditions(limit = 90): Promise<DailyEditionNavItem
     SELECT to_char(report_date, 'YYYY-MM-DD') AS report_date, issue_number, title,
            wind_direction, risk_appetite_score, xwlb_divergence_direction, xwlb_divergence_score
     FROM stock_daily_editions
+    WHERE is_trading_day
     ORDER BY report_date DESC
     LIMIT ${safeLimit}
   `;
@@ -548,7 +587,7 @@ export async function listDailyEditions(limit = 90): Promise<DailyEditionNavItem
 export async function hasDailyEdition(reportDate: string): Promise<boolean> {
   if (!isValidDate(reportDate)) return false;
   const [row] = await sql<{ ok: number }[]>`
-    SELECT 1 AS ok FROM stock_daily_editions WHERE report_date = ${reportDate}::date LIMIT 1
+    SELECT 1 AS ok FROM stock_daily_editions WHERE is_trading_day AND report_date = ${reportDate}::date LIMIT 1
   `;
   return Boolean(row);
 }
@@ -594,7 +633,7 @@ export async function getDailyEditionPage(dateOrLatest?: string) {
            to_char(prev_date, 'YYYY-MM-DD') AS prev_date,
            market_snapshot_json, content_json, generated_by, created_at, updated_at
     FROM stock_daily_editions
-    WHERE report_date = ${targetDate}::date
+    WHERE is_trading_day AND report_date = ${targetDate}::date
     LIMIT 1
   `;
 
@@ -607,8 +646,8 @@ export async function getDailyEditionPage(dateOrLatest?: string) {
   const [neighbors, stockRows] = await Promise.all([
     sql<{ prev_d: string | null; next_d: string | null }[]>`
       SELECT
-        (SELECT to_char(report_date, 'YYYY-MM-DD') FROM stock_daily_editions WHERE report_date < ${targetDate}::date ORDER BY report_date DESC LIMIT 1) AS prev_d,
-        (SELECT to_char(report_date, 'YYYY-MM-DD') FROM stock_daily_editions WHERE report_date > ${targetDate}::date ORDER BY report_date ASC LIMIT 1) AS next_d
+        (SELECT to_char(report_date, 'YYYY-MM-DD') FROM stock_daily_editions WHERE is_trading_day AND report_date < ${targetDate}::date ORDER BY report_date DESC LIMIT 1) AS prev_d,
+        (SELECT to_char(report_date, 'YYYY-MM-DD') FROM stock_daily_editions WHERE is_trading_day AND report_date > ${targetDate}::date ORDER BY report_date ASC LIMIT 1) AS next_d
     `,
     sql<{ stocks_json: StockPick[] }[]>`
       SELECT stocks_json
@@ -664,6 +703,7 @@ export async function getLatestDailyEditionPublic() {
     title: e.title,
     subtitle: e.content.subtitle,
     leadParagraph: e.leadParagraph,
+    styleVerdict: e.content.styleVerdict ?? null,
     windDirection: e.windDirection,
     riskAppetiteScore: e.riskAppetiteScore,
     xwlbDivergenceDirection: e.xwlbDivergenceDirection,

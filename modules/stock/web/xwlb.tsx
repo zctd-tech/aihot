@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { useLoaderData, useNavigate } from "react-router";
+import { useLoaderData, useNavigate, useNavigation } from "react-router";
 import { beijingDate } from "@aihot/contracts/time";
-import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
+import { apiGet, cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
 import type { Screen } from "@aihot/web/components/shell/screens";
 import { Badge } from "@aihot/web/components/ui/Badge";
@@ -25,10 +25,17 @@ export async function loader({ request }: { request: Request }) {
   const dateParam = url.searchParams.get("date");
   const list = await loadOr404<XwlbListResponse>("/api/stock/xwlb?limit=30&page=1", { signal: request.signal });
   const activeDate = dateParam || list.items[0]?.date || null;
-  const detail = activeDate
-    ? await loadOr404<XwlbDetailResponse>(`/api/stock/xwlb/${encodeURIComponent(activeDate)}`, { signal: request.signal }).catch(() => null)
-    : null;
-  return cachedPage(60, { list, detail, activeDate });
+  let detail: XwlbDetailResponse | null = null;
+  let detailError: string | null = null;
+  if (activeDate) {
+    try {
+      detail = await apiGet<XwlbDetailResponse>(`/api/stock/xwlb/${encodeURIComponent(activeDate)}`, { signal: request.signal });
+    } catch (error) {
+      if (request.signal.aborted) throw error;
+      detailError = (error as { status?: number }).status === 404 ? "暂无该项详情" : "新闻联播详情加载失败，请重试";
+    }
+  }
+  return cachedPage(detailError ? 0 : 60, { list, detail, detailError, activeDate });
 }
 
 export function meta() {
@@ -40,13 +47,12 @@ export function meta() {
 }
 
 export default function StockXwlbPage() {
-  const { list, detail: initialDetail, activeDate: initialDate } = useLoaderData<typeof loader>();
+  const { list, detail, activeDate, detailError } = useLoaderData<typeof loader>();
   const admin = useStockAdmin();
   const navigate = useNavigate();
+  const navigation = useNavigation();
+  const loadingDetail = navigation.location?.pathname === "/stock/xwlb";
 
-  const [detail, setDetail] = useState<XwlbDetailResponse | null>(initialDetail);
-  const [activeDate, setActiveDate] = useState<string | null>(initialDate);
-  const [loadingDetail, setLoadingDetail] = useState(false);
   const [quotes, setQuotes] = useState<Record<string, StockQuoteView>>({});
 
   useEffect(() => {
@@ -67,20 +73,8 @@ export default function StockXwlbPage() {
   const [modalErr, setModalErr] = useState<string | null>(null);
   const [needOverwriteConfirm, setNeedOverwriteConfirm] = useState(false);
 
-  useEffect(() => {
-    setDetail(initialDetail);
-    setActiveDate(initialDate);
-  }, [initialDetail, initialDate]);
-
-  const pickDate = async (d: string) => {
-    setActiveDate(d);
-    setLoadingDetail(true);
-    try {
-      const res = await fetch(`/api/stock/xwlb/${encodeURIComponent(d)}`);
-      if (res.ok) setDetail((await res.json()) as XwlbDetailResponse);
-    } finally {
-      setLoadingDetail(false);
-    }
+  const pickDate = (date: string) => {
+    void navigate(`/stock/xwlb?date=${encodeURIComponent(date)}`, { preventScrollReset: true });
   };
 
   const handleSubmitManual = async (overwrite: boolean) => {
@@ -173,8 +167,12 @@ export default function StockXwlbPage() {
           </aside>
 
           {/* 右：当日逐条正文、板块标注与政策精选 */}
-          <section className={`space-y-4 ${loadingDetail ? "opacity-60" : ""}`}>
-            {!detail ? (
+          <section className="space-y-4">
+            {loadingDetail ? (
+              <p role="status" className="p-4 text-ui-label text-ink-3">正在加载详情…</p>
+            ) : detailError ? (
+              <p role="alert" className="p-4 text-ui-label text-ink">{detailError}</p>
+            ) : !detail ? (
               <div className="rounded-card border border-line bg-surface p-8 shadow-[var(--shadow-card)]">
                 <EmptyState title="请从左侧选择一期《新闻联播》" />
               </div>

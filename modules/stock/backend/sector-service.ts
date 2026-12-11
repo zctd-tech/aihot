@@ -11,19 +11,19 @@ function windowDays(win: SectorWindow): number {
 }
 
 /** 确定当前板块统计窗口的截止日期（取最新 status='done' 的新闻联播日期，无记录则取今日北京时间）。 */
-export async function latestCompletedXwlbDate(): Promise<string> {
+export async function latestCompletedXwlbDate(asOf?: string): Promise<string> {
   const [row] = await sql<{ d: string }[]>`
     SELECT to_char(report_date, 'YYYY-MM-DD') AS d
     FROM stock_xwlb_days
-    WHERE status = 'done'
+    WHERE status = 'done' AND (${asOf ?? null}::date IS NULL OR report_date <= ${asOf ?? null}::date)
     ORDER BY report_date DESC
     LIMIT 1
   `;
-  return row?.d ?? beijingDate(Date.now());
+  return row?.d ?? asOf ?? beijingDate(Date.now());
 }
 
 /** 查询《新闻联播》板块提及次数排行榜（默认近 7 天，支持近 30 天与单日）。 */
-export async function getSectorRanking(win: SectorWindow = "7d"): Promise<{
+export async function getSectorRanking(win: SectorWindow = "7d", asOf?: string): Promise<{
   window: SectorWindow;
   startDate: string;
   endDate: string;
@@ -31,7 +31,7 @@ export async function getSectorRanking(win: SectorWindow = "7d"): Promise<{
 }> {
   await ensureStandardSectors();
   const days = windowDays(win);
-  const endDate = await latestCompletedXwlbDate();
+  const endDate = await latestCompletedXwlbDate(asOf);
   const startDate = addDays(endDate, -(days - 1));
   const prevEnd = addDays(startDate, -1);
   const prevStart = addDays(prevEnd, -(days - 1));

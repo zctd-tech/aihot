@@ -44,6 +44,7 @@ import {
 } from "../backend/telegraph-service.ts";
 import {
   executeTradePlanNow,
+  executeScheduledPlanSide,
   generateEvidenceFrozenTradePlan,
   reviewTradePlan,
   TradePlanStateError,
@@ -476,7 +477,7 @@ export function registerStockRoutes(app: FastifyInstance): void {
     return reply.header("Cache-Control", "no-store").send({ data: items });
   });
 
-  // ── 开放式模拟验证写接口（无需登录，严格限定 paper 模拟盘 + 冷却防刷） ────
+  // ── 管理员触发模拟验证写接口（需管理员登录，严格限定 paper 模拟盘 + 冷却防刷） ────
   const openActionCooldowns = new Map<string, number>();
   const enforceOpenPaperGuard = (action: string, cooldownMs: number, reply: FastifyReply): boolean => {
     reply.header("Cache-Control", "no-store");
@@ -519,18 +520,8 @@ export function registerStockRoutes(app: FastifyInstance): void {
     const body = (req.body ?? {}) as { planId?: string; side?: string };
     const side = body.side === "SELL" ? "SELL" : "BUY";
     try {
-      let planId = body.planId?.trim();
-      if (!planId) {
-        const trading = await getTradingConsoleData();
-        const runnable = trading.plans.find(
-          (p) => p.executionMode === "paper" && (p.status === "AUTO_APPROVED" || p.status === "APPROVED"),
-        );
-        if (!runnable) {
-          return reply.code(409).send({ error: "no_runnable_plan", message: "暂无可执行的模拟交易计划" });
-        }
-        planId = runnable.planId;
-      }
-      const result = await executeTradePlanNow({ planId, side });
+      const planId = body.planId?.trim() || null;
+      const result = planId ? await executeTradePlanNow({ planId, side }) : await executeScheduledPlanSide(side);
       return { ok: true, planId, side, result };
     } catch (error) {
       if (error instanceof TradePlanStateError || error instanceof QuantBridgeBusyError) {
@@ -557,6 +548,8 @@ export function registerStockRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/stock/open/quant", async (req, reply) => {
+    const admin = await requireAdmin(req, reply);
+    if (!admin) return;
     if (!enforceOpenPaperGuard("open:quant", 45_000, reply)) return;
     const body = (req.body ?? {}) as { mode?: string; forceTrain?: boolean };
     const mode = body.mode && ["sentiment", "daily-pipeline", "train-rank"].includes(body.mode)
@@ -573,7 +566,8 @@ export function registerStockRoutes(app: FastifyInstance): void {
       if (error instanceof QuantBridgeBusyError) {
         return reply.code(409).send({ error: "conflict", message: error.message });
       }
-      return reply.code(500).send({ error: "quant_failed", message: error instanceof Error ? error.message : "量化流水线运行失败" });
+      req.log.error({ err: error }, "Stock quant task failed");
+      return reply.code(500).send({ error: "quant_failed", message: "量化流水线运行失败" });
     }
   });
 

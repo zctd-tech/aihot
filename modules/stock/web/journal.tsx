@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { Link, useLoaderData, useNavigate } from "react-router";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useLoaderData, useLocation, useNavigate } from "react-router";
 import { loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
 import type { Screen } from "@aihot/web/components/shell/screens";
@@ -37,7 +37,8 @@ export async function loader({ request }: { request: Request }) {
     `/api/stock/journal${qs ? `?${qs}` : ""}`,
     { signal: request.signal },
   );
-  return { journal, initialDate: url.searchParams.get("date") ?? "" };
+  return { journal, initialDate: sp.get("date") ?? "", initialQuery: sp.get("q") ?? "",
+    initialAction: sp.get("action") ?? "", initialOutcome: sp.get("outcome") ?? "" };
 }
 
 export function meta() {
@@ -49,7 +50,8 @@ export function meta() {
 }
 
 function fmtMoney(v: unknown): string {
-  const n = Number(v ?? 0);
+  if (v === null || v === undefined) return "--";
+  const n = Number(v);
   if (!Number.isFinite(n)) return "--";
   return `¥${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
@@ -65,14 +67,22 @@ function MarkdownBlocks({ text }: { text: string }) {
 }
 
 export default function StockJournalPage() {
-  const { journal, initialDate } = useLoaderData<typeof loader>();
+  const data = useLoaderData<typeof loader>();
+  const { key } = useLocation();
+  return <JournalContent key={key} {...data} />;
+}
+
+function JournalContent({ journal, initialDate, initialQuery, initialAction, initialOutcome }: Awaited<ReturnType<typeof loader>>) {
   const navigate = useNavigate();
 
   const [decisions, setDecisions] = useState<DecisionLogView[]>(journal.decisions);
-  const [searchQ, setSearchQ] = useState("");
-  const [actionFilter, setActionFilter] = useState("");
-  const [outcomeFilter, setOutcomeFilter] = useState("");
+  const [searchQ, setSearchQ] = useState(initialQuery);
+  const [actionFilter, setActionFilter] = useState(initialAction);
+  const [outcomeFilter, setOutcomeFilter] = useState(initialOutcome);
   const [filtering, setFiltering] = useState(false);
+  const [filterError, setFilterError] = useState<string | null>(null);
+  const filterRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => filterRequest.current?.abort(), []);
   const [drawerDecisionKey, setDrawerDecisionKey] = useState<string | null>(null);
   const [insightStageFilter, setInsightStageFilter] = useState<"" | InsightAppliesToView>("");
   const [showAllInsights, setShowAllInsights] = useState(false);
@@ -84,6 +94,19 @@ export default function StockJournalPage() {
 
   const review = journal.review;
   const ds = (review?.dataSummary ?? {}) as Record<string, unknown>;
+  const marketLabel = [
+    typeof ds.windDirection === "string" && ds.windDirection,
+    typeof ds.riskAppetiteScore === "number" && `风险温度 ${ds.riskAppetiteScore}/100`,
+  ].filter(Boolean).join(" · ");
+  const reviewMetrics = [
+    { label: "总权益", value: ds.totalEquity == null ? null : fmtMoney(ds.totalEquity) },
+    { label: "可用资金", value: ds.availableCash == null ? null : fmtMoney(ds.availableCash) },
+    { label: "累计已实现净盈亏", value: ds.netProfit == null ? null : fmtMoney(ds.netProfit) },
+    { label: "累计平仓胜率 / 笔数", value: Number(ds.closedTrades) > 0 && typeof ds.winRate === "number"
+      ? `${(ds.winRate * 100).toFixed(1)}% · ${ds.closedTrades}` : null },
+    { label: "融合模型排名相关性", value: typeof ds.ensembleRankIc === "number" ? ds.ensembleRankIc.toFixed(4) : null },
+    { label: "留档决策 / 拦截", value: review ? `${review.decisionCount} / ${ds.riskBlocksCount ?? 0}` : null },
+  ];
   const distilledInsights: DistilledInsightView[] = journal.distilledInsights ?? [];
   const filteredInsights = insightStageFilter
     ? distilledInsights.filter((ins) => ins.appliesTo === insightStageFilter || ins.appliesTo === "ALL")
@@ -94,7 +117,12 @@ export default function StockJournalPage() {
     const q = next.q !== undefined ? next.q : searchQ;
     const action = next.action !== undefined ? next.action : actionFilter;
     const outcome = next.outcome !== undefined ? next.outcome : outcomeFilter;
+    filterRequest.current?.abort();
+    const request = new AbortController();
+    filterRequest.current = request;
     setFiltering(true);
+    setFilterError(null);
+    setDrawerDecisionKey(null);
     try {
       const items = await fetchDecisionLogsClient({
         q: q || undefined,
@@ -102,10 +130,12 @@ export default function StockJournalPage() {
         outcome: outcome || undefined,
         date: initialDate || undefined,
         limit: 100,
-      });
-      setDecisions(items);
+      }, request.signal);
+      if (!request.signal.aborted) setDecisions(items);
+    } catch {
+      if (!request.signal.aborted) setFilterError("决策记录加载失败，请重试");
     } finally {
-      setFiltering(false);
+      if (!request.signal.aborted) setFiltering(false);
     }
   };
 
@@ -119,7 +149,7 @@ export default function StockJournalPage() {
             {review && <Badge tone="accent">模型：{review.modelUsed}</Badge>}
           </div>
           <p className="mt-1.5 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">
-            每日收盘后（15:45）与晚间计划后（21:40）由 AI 自动总结投资数据、剖析每笔决策对错并沉淀投资心得；二元准入裁决与冻结证据永久留档。
+            每晚（21:40）由 AI 自动总结投资数据、剖析每笔决策对错并沉淀投资心得；二元准入裁决与冻结证据永久留档。
           </p>
         </div>
 
@@ -167,7 +197,7 @@ export default function StockJournalPage() {
       {/* 1. 每日投资复盘与投资心得 */}
       {!review ? (
         <EmptyState title="尚未生成每日投资复盘">
-          每个交易日收盘后（15:45）与晚间计划后（21:40）由 AI 自动定时汇总模拟盘账户、长期跟踪进展与全量决策记录，生成每日复盘与投资心得。
+          每个交易日晚间（21:40）由 AI 自动汇总模拟盘账户、长期跟踪进展与全量决策记录，生成每日复盘与投资心得。
         </EmptyState>
       ) : (
         <section className="space-y-4">
@@ -176,9 +206,7 @@ export default function StockJournalPage() {
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone="accent">{review.reviewDate}</Badge>
-                  <span className="text-ui-caption-lg text-ink-4">
-                    风向：{String(ds.windDirection ?? "--")} · 风险温度 {String(ds.riskAppetiteScore ?? "--")}/100
-                  </span>
+                  {marketLabel && <span className="text-ui-caption-lg text-ink-4">{marketLabel}</span>}
                 </div>
                 <h2 className="mt-2 text-ui-heading font-bold leading-[1.35] text-ink">{review.headline}</h2>
               </div>
@@ -187,39 +215,14 @@ export default function StockJournalPage() {
               </span>
             </div>
 
-            {/* 每日投资数据 KPI */}
-            <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-6">
-              <div className="rounded-control border border-line-soft p-3">
-                <div className="text-ui-caption text-ink-4">总权益</div>
-                <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">{fmtMoney(ds.totalEquity)}</div>
-              </div>
-              <div className="rounded-control border border-line-soft p-3">
-                <div className="text-ui-caption text-ink-4">可用资金</div>
-                <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">{fmtMoney(ds.availableCash)}</div>
-              </div>
-              <div className="rounded-control border border-line-soft p-3">
-                <div className="text-ui-caption text-ink-4">FIFO 已实现净收益</div>
-                <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">{fmtMoney(ds.netProfit)}</div>
-              </div>
-              <div className="rounded-control border border-line-soft p-3">
-                <div className="text-ui-caption text-ink-4">闭环胜率 / 笔数</div>
-                <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">
-                  {(Number(ds.winRate ?? 0) * 100).toFixed(1)}% · {String(ds.closedTrades ?? 0)}
+            <dl className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
+              {reviewMetrics.filter(({ value }) => value !== null).map(({ label, value }) => (
+                <div key={label} className="rounded-control border border-line-soft p-3">
+                  <dt className="text-ui-caption text-ink-4">{label}</dt>
+                  <dd className="num mt-0.5 text-ui-body-lg font-bold text-ink">{value}</dd>
                 </div>
-              </div>
-              <div className="rounded-control border border-line-soft p-3">
-                <div className="text-ui-caption text-ink-4">量化融合 RankIC</div>
-                <div className="num mt-0.5 text-ui-body-lg font-bold text-accent">
-                  {Number(ds.ensembleRankIc ?? 0).toFixed(4)}
-                </div>
-              </div>
-              <div className="rounded-control border border-line-soft p-3">
-                <div className="text-ui-caption text-ink-4">留档决策 / 拦截</div>
-                <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">
-                  {review.decisionCount} / {String(ds.riskBlocksCount ?? 0)}
-                </div>
-              </div>
-            </div>
+              ))}
+            </dl>
 
             {/* 复盘正文 + 投资心得 */}
             <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -381,7 +384,7 @@ export default function StockJournalPage() {
           <div>
             <h2 className="text-ui-heading-sm font-semibold text-ink">全量投资决策学习档案</h2>
             <p className="mt-0.5 text-ui-caption-lg text-ink-4">
-              累计 {journal.decisionStats.total} 条决策（买入 {journal.decisionStats.buyCount} · 卖出 {journal.decisionStats.sellCount} · 风控拦截 {journal.decisionStats.blocked} · 已验真胜 {journal.decisionStats.wins} / 负 {journal.decisionStats.losses}）
+              {initialDate ? "当日" : "累计"} {journal.decisionStats.total} 条决策（成交买单 {journal.decisionStats.buyCount} · 成交卖单 {journal.decisionStats.sellCount} · 风控拦截 {journal.decisionStats.blocked} · 平仓净盈 {journal.decisionStats.wins} / 净亏 {journal.decisionStats.losses}）
             </p>
           </div>
 
@@ -434,7 +437,11 @@ export default function StockJournalPage() {
           </div>
         </div>
 
-        {decisions.length === 0 ? (
+        {filterError ? (
+          <p role="alert" className="text-ui-label text-ink">{filterError}</p>
+        ) : filtering ? (
+          <p role="status" className="text-ui-label text-ink-3">正在加载决策记录…</p>
+        ) : decisions.length === 0 ? (
           <EmptyState title="暂无符合条件的投资决策记录">
             在「开放验证」页面生成交易计划或执行模拟盘后，每一笔买/卖/持有/风控拦截决策都将自动永久记录于此。
           </EmptyState>

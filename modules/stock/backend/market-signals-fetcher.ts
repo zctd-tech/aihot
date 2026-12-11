@@ -1,3 +1,4 @@
+import { sql } from "@aihot/backend/db";
 import { addDays, beijingDate, beijingTime } from "@aihot/contracts/time";
 import { emFetchJson } from "./em-client.ts";
 import { isMarketClosed } from "./indices-fetcher.ts";
@@ -101,7 +102,7 @@ function toYmd(date: string): string {
   return date.replace(/-/g, "");
 }
 
-async function fetchEmPool(endpoint: string, sort: string, ymd: string): Promise<EmPoolRow[]> {
+async function fetchEmPool(endpoint: string, sort: string, ymd: string): Promise<EmPoolRow[] | null> {
   const url =
     `https://push2ex.eastmoney.com/${endpoint}?ut=${ZTB_UT}&dpt=wz.ztzt` +
     `&Pageindex=0&pagesize=10000&sort=${encodeURIComponent(sort)}&date=${ymd}`;
@@ -112,9 +113,9 @@ async function fetchEmPool(endpoint: string, sort: string, ymd: string): Promise
       referer: "https://quote.eastmoney.com/",
       timeoutMs: 10_000,
     });
-    return Array.isArray(json.data?.pool) ? json.data!.pool! : [];
+    return Array.isArray(json.data?.pool) ? json.data!.pool! : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -318,38 +319,19 @@ async function resolveSignalDate(): Promise<string> {
 }
 
 async function buildMarketSignals(): Promise<MarketSignalsSnapshot> {
-  let signalDate = await resolveSignalDate();
-  let ymd = toYmd(signalDate);
-
-  // 先并行拉取同花顺（不封 IP）+ 串行触发东财涨停池（emFetchJson 内部自动串行限流）
-  const [thsLimitUpInitial, thsHotInitial, ztPoolInitial] = await Promise.all([
+  const signalDate = await resolveSignalDate();
+  const ymd = toYmd(signalDate);
+  const [thsLimitUp, thsHot, ztData] = await Promise.all([
     fetchThsLimitUp(ymd),
     fetchThsHot(signalDate),
     fetchEmPool("getTopicZTPool", "fbt:asc", ymd),
   ]);
-
-  let ztPool = ztPoolInitial;
-  let thsLimitUp = thsLimitUpInitial;
-  let thsHot = thsHotInitial;
-
-  // 若当日刚开盘尚无涨停数据，再回退一天拿到最近有效盘面
-  if (ztPool.length === 0 && !(thsLimitUp?.info?.length)) {
-    const prevDate = await getLatestTradingDate(addDays(signalDate, -1));
-    if (prevDate !== signalDate) {
-      signalDate = prevDate;
-      ymd = toYmd(prevDate);
-      [thsLimitUp, thsHot, ztPool] = await Promise.all([
-        fetchThsLimitUp(ymd),
-        fetchThsHot(signalDate),
-        fetchEmPool("getTopicZTPool", "fbt:asc", ymd),
-      ]);
-    }
-  }
-
-  // 东财后续池严格串行通过 emFetchJson，单次总耗时 ~4s，仅在缓存失效（3-15分钟）时触发
-  const zbPool = await fetchEmPool("getTopicZBPool", "fbt:asc", ymd);
-  const dtPool = await fetchEmPool("getTopicDTPool", "fund:asc", ymd);
-  const yztPool = await fetchEmPool("getYesterdayZTPool", "zs:desc", ymd);
+  const zbData = await fetchEmPool("getTopicZBPool", "fbt:asc", ymd);
+  const dtData = await fetchEmPool("getTopicDTPool", "fund:asc", ymd);
+  const yztPool = await fetchEmPool("getYesterdayZTPool", "zs:desc", ymd) ?? [];
+  const ztPool = ztData ?? [];
+  const zbPool = zbData ?? [];
+  const dtPool = dtData ?? [];
   const industryFlows = await fetchBoardFlow("industry");
   const conceptFlows = await fetchBoardFlow("concept");
 
@@ -486,7 +468,7 @@ async function buildMarketSignals(): Promise<MarketSignalsSnapshot> {
   return {
     date: signalDate,
     updatedAt: new Date().toISOString(),
-    degraded: ztPool.length === 0 && industryFlows.length === 0 && conceptFlows.length === 0,
+    degraded: (ztData === null && !thsLimitUp?.info?.length) || zbData === null || dtData === null,
     sentiment: {
       ztCount,
       zbCount,
@@ -541,4 +523,27 @@ export async function fetchMarketSignals(): Promise<MarketSignalsSnapshot> {
     return snapshotCache.data;
   }
   return triggerRefresh();
+}
+
+
+/** Reports freeze a date- and window-specific observation so historical reruns reuse it. */
+export async function getReportMarketSignals(date: string, scope: "pre" | "mid" | "post" | "evening" | "daily") {
+  const [archived] = await sql<{ snapshot_json: MarketSignalsSnapshot }[]>`
+    SELECT snapshot_json FROM stock_market_signal_snapshots
+    WHERE signal_date = ${date}::date AND scope = ${scope}
+  `;
+  if (archived) return archived.snapshot_json;
+  if (date !== beijingDate(Date.now())) return null;
+  const snapshot = await fetchMarketSignals().catch(() => null);
+  if (!snapshot || snapshot.date !== date || snapshot.degraded) return null;
+  await sql`
+    INSERT INTO stock_market_signal_snapshots (signal_date, scope, snapshot_json, captured_at)
+    VALUES (${date}::date, ${scope}, ${sql.json(snapshot as never)}, ${snapshot.updatedAt}::timestamptz)
+    ON CONFLICT (signal_date, scope) DO NOTHING
+  `;
+  const [saved] = await sql<{ snapshot_json: MarketSignalsSnapshot }[]>`
+    SELECT snapshot_json FROM stock_market_signal_snapshots
+    WHERE signal_date = ${date}::date AND scope = ${scope}
+  `;
+  return saved?.snapshot_json ?? snapshot;
 }

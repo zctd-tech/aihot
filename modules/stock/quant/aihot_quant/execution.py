@@ -4,17 +4,18 @@ import logging
 import os
 from collections import deque
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from math import isfinite, prod
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Protocol
 
 from aihot_quant.backtest import calc_trade_fee
-from aihot_quant.config import QuantConfig, SHANGHAI_TZ, normalize_instrument
+from aihot_quant.config import QuantConfig, SHANGHAI_TZ, buy_lot_rule, normalize_instrument
 from aihot_quant.db import QuantDatabase
+from aihot_quant.corporate_actions import sync_paper_distributions
 from aihot_quant.market import FiveLevelQuote, fetch_tencent_five_level_quotes
 
 LOGGER = logging.getLogger(__name__)
-LOT_SIZE = 100
 
 
 @dataclass(frozen=True)
@@ -65,16 +66,16 @@ def select_execution_price(
     )
 
 
-def affordable_quantity(cash: float, price: float, cfg: QuantConfig) -> int:
+def affordable_quantity(cash: float, price: float, cfg: QuantConfig, instrument: str = "") -> int:
     if cash <= 0 or price <= 0:
         return 0
-    qty = int(cash // (price * LOT_SIZE)) * LOT_SIZE
-    while qty > 0:
+    minimum, step = buy_lot_rule(instrument)
+    qty = (int(cash / price) // step) * step
+    while qty >= minimum:
         notional = price * qty
-        fee = calc_trade_fee(notional, "BUY", cfg)
-        if notional + fee <= cash:
+        if notional + calc_trade_fee(notional, "BUY", cfg) <= cash:
             return qty
-        qty -= LOT_SIZE
+        qty -= step
     return 0
 
 
@@ -134,7 +135,6 @@ class PaperBrokerClient:
         quote = self.get_five_level_quote(inst)
         stock_name = quote.name if quote else inst
 
-        # Step 1: Persist PREPARED -> SUBMITTING intent before matching (crash-safe audit)
         base_order = {
             "client_order_id": client_order_id,
             "plan_id": plan_id,
@@ -158,44 +158,6 @@ class PaperBrokerClient:
             "error_message": None,
             "audit": {"quotePrice": quote.price if quote else None, "bids": quote.bids if quote else None, "asks": quote.asks if quote else None},
         }
-        self._db.upsert_order_attempt(base_order)
-
-        if quote is None or quote.price <= 0:
-            base_order["status"] = "REJECTED"
-            base_order["error_message"] = "NO_LIVE_QUOTE"
-            self._db.upsert_order_attempt(base_order)
-            return base_order
-
-        if quote.is_stale:
-            base_order["status"] = "REJECTED"
-            base_order["error_message"] = "STALE_OR_SUSPENDED"
-            self._db.upsert_order_attempt(base_order)
-            return base_order
-
-        # Limit-up / Limit-down lock check
-        if side == "BUY" and quote.limit_up > 0 and quote.asks[0] <= 0 and quote.price >= quote.limit_up - 0.01:
-            base_order["status"] = "REJECTED"
-            base_order["error_message"] = "LIMIT_UP_LOCKED"
-            self._db.upsert_order_attempt(base_order)
-            return base_order
-        if side == "SELL" and quote.limit_down > 0 and quote.bids[0] <= 0 and quote.price <= quote.limit_down + 0.01:
-            base_order["status"] = "REJECTED"
-            base_order["error_message"] = "LIMIT_DOWN_LOCKED"
-            self._db.upsert_order_attempt(base_order)
-            return base_order
-
-        # Simulate execution fill price against real orderbook with conservative slippage
-        fill_px = price
-        if side == "BUY":
-            ask1 = quote.asks[0] if quote.asks[0] > 0 else quote.price
-            fill_px = round(min(max(price, ask1), quote.limit_up if quote.limit_up > 0 else max(price, ask1)), 2)
-        else:
-            bid1 = quote.bids[0] if quote.bids[0] > 0 else quote.price
-            fill_px = round(max(min(price, bid1), quote.limit_down if quote.limit_down > 0 else min(price, bid1)), 2)
-
-        notional = fill_px * quantity
-        fee = calc_trade_fee(notional, side, self._cfg)
-        broker_oid = f"PAPER-{business_date.strftime('%Y%m%d')}-{abs(hash(client_order_id)) % 1000000:06d}"
 
         with self._db.connect() as conn:
             acct = conn.execute(
@@ -204,26 +166,78 @@ class PaperBrokerClient:
             ).fetchone()
             if not acct:
                 raise RuntimeError("Trading account not initialized")
+            previous = conn.execute(
+                "SELECT * FROM stock_order_attempts WHERE client_order_id = %s FOR UPDATE",
+                (client_order_id,),
+            ).fetchone()
+            if previous:
+                if previous["account_key"] != self._cfg.account_key:
+                    raise RuntimeError("Order ID belongs to a different account")
+                if previous["status"] == "FILLED":
+                    return previous
+
+            if quote is None or quote.price <= 0:
+                base_order["status"] = "REJECTED"
+                base_order["error_message"] = "NO_LIVE_QUOTE"
+                self._db.upsert_order_attempt(conn, base_order)
+                return base_order
+
+            if quote.is_stale:
+                base_order["status"] = "REJECTED"
+                base_order["error_message"] = "STALE_OR_SUSPENDED"
+                self._db.upsert_order_attempt(conn, base_order)
+                return base_order
+
+            # Limit-up / Limit-down lock check
+            if side == "BUY" and quote.limit_up > 0 and quote.asks[0] <= 0 and quote.price >= quote.limit_up - 0.01:
+                base_order["status"] = "REJECTED"
+                base_order["error_message"] = "LIMIT_UP_LOCKED"
+                self._db.upsert_order_attempt(conn, base_order)
+                return base_order
+            if side == "SELL" and quote.limit_down > 0 and quote.bids[0] <= 0 and quote.price <= quote.limit_down + 0.01:
+                base_order["status"] = "REJECTED"
+                base_order["error_message"] = "LIMIT_DOWN_LOCKED"
+                self._db.upsert_order_attempt(conn, base_order)
+                return base_order
+
+            # There is no resting order book in the simulator. Match only executable limits.
+            fill_px = quote.asks[0] if side == "BUY" else quote.bids[0]
+            if fill_px <= 0 or (side == "BUY" and fill_px > price) or (side == "SELL" and fill_px < price):
+                base_order["status"] = "REJECTED"
+                base_order["error_message"] = "LIMIT_NOT_MARKETABLE"
+                self._db.upsert_order_attempt(conn, base_order)
+                return base_order
+            minimum, step = buy_lot_rule(inst)
+            if quantity <= 0 or (side == "BUY" and (quantity < minimum or (quantity - minimum) % step)):
+                base_order["status"] = "REJECTED"
+                base_order["error_message"] = "INVALID_LOT_SIZE"
+                self._db.upsert_order_attempt(conn, base_order)
+                return base_order
+
+            notional = fill_px * quantity
+            fee = calc_trade_fee(notional, side, self._cfg)
+            broker_oid = f"PAPER-{business_date.strftime('%Y%m%d')}-{abs(hash(client_order_id)) % 1000000:06d}"
+
             if side == "BUY" and acct["kill_switch_active"]:
                 base_order["status"] = "REJECTED"
                 base_order["error_message"] = "KILL_SWITCH_ACTIVE"
-                self._db.upsert_order_attempt(base_order)
+                self._db.upsert_order_attempt(conn, base_order)
                 return base_order
 
             if side == "BUY":
                 total_cost = notional + fee
-                if float(acct["available_cash"]) < total_cost:
+                if float(acct["available_cash"]) + 1e-6 < total_cost:
                     base_order["status"] = "REJECTED"
                     base_order["error_message"] = "INSUFFICIENT_CASH"
-                    self._db.upsert_order_attempt(base_order)
+                    self._db.upsert_order_attempt(conn, base_order)
                     return base_order
                 conn.execute(
-                    "UPDATE stock_trading_accounts SET available_cash = available_cash - %s, updated_at = now() WHERE account_key = %s",
+                    "UPDATE stock_trading_accounts SET available_cash = GREATEST(0, round((available_cash - %s)::numeric, 6)::double precision), updated_at = now() WHERE account_key = %s",
                     (total_cost, self._cfg.account_key),
                 )
                 # Insert/update position with available_quantity = 0 for newly bought T+1 locked shares
                 existing = conn.execute(
-                    "SELECT quantity, available_quantity, avg_cost FROM stock_trading_positions WHERE account_key = %s AND instrument = %s",
+                    "SELECT quantity, available_quantity, avg_cost FROM stock_trading_positions WHERE account_key = %s AND instrument = %s FOR UPDATE",
                     (self._cfg.account_key, inst),
                 ).fetchone()
                 if existing and int(existing["quantity"]) > 0:
@@ -267,13 +281,13 @@ class PaperBrokerClient:
                 if not pos or int(pos["available_quantity"]) < quantity:
                     base_order["status"] = "REJECTED"
                     base_order["error_message"] = "NO_T1_AVAILABLE_QUANTITY"
-                    self._db.upsert_order_attempt(base_order)
+                    self._db.upsert_order_attempt(conn, base_order)
                     return base_order
                 rem_qty = int(pos["quantity"]) - quantity
                 rem_avail = int(pos["available_quantity"]) - quantity
                 proceeds = notional - fee
                 conn.execute(
-                    "UPDATE stock_trading_accounts SET available_cash = available_cash + %s, updated_at = now() WHERE account_key = %s",
+                    "UPDATE stock_trading_accounts SET available_cash = round((available_cash + %s)::numeric, 6)::double precision, updated_at = now() WHERE account_key = %s",
                     (proceeds, self._cfg.account_key),
                 )
                 if rem_qty <= 0:
@@ -286,16 +300,15 @@ class PaperBrokerClient:
                         "UPDATE stock_trading_positions SET quantity = %s, available_quantity = %s, last_price = %s, updated_at = now() WHERE account_key = %s AND instrument = %s",
                         (rem_qty, rem_avail, fill_px, self._cfg.account_key, inst),
                     )
-            conn.commit()
 
-        base_order["status"] = "FILLED"
-        base_order["filled_quantity"] = quantity
-        base_order["average_fill_price"] = fill_px
-        base_order["broker_order_id"] = broker_oid
-        base_order["fee_total"] = fee
-        self._db.upsert_order_attempt(base_order)
-        return base_order
 
+            base_order["status"] = "FILLED"
+            base_order["filled_quantity"] = quantity
+            base_order["average_fill_price"] = fill_px
+            base_order["broker_order_id"] = broker_oid
+            base_order["fee_total"] = fee
+            self._db.upsert_order_attempt(conn, base_order)
+            return base_order
 
 class ZXBrokerAdapter:
     """
@@ -330,7 +343,8 @@ def settle_fifo_realized_trades(db: QuantDatabase, account_key: str) -> dict[str
     Strict FIFO closed-loop realized P&L settlement (ported from mwangli/stock-trading post_trade.py).
     Only closed BUY -> SELL pairs (sell_date > buy_date, T+1) count as realized profit/loss.
     """
-    orders = db.fetch_filled_orders(account_key)
+    orders = db.fetch_filled_orders(account_key) + db.fetch_corporate_share_lots(account_key)
+    orders.sort(key=lambda order: (order["business_date"], not order.get("corporate_shares")))
     open_lots: dict[str, deque[dict[str, Any]]] = {}
     realized: list[dict[str, Any]] = []
     unmatched_sell = 0
@@ -353,7 +367,7 @@ def settle_fifo_realized_trades(db: QuantDatabase, account_key: str) -> dict[str
         while rem_sell > 0 and lots:
             lot = lots[0]
             buy = lot["order"]
-            if str(buy["business_date"]) >= str(order["business_date"]):
+            if str(buy["business_date"]) >= str(order["business_date"]) and not buy.get("corporate_shares"):
                 break
             matched = min(rem_sell, int(lot["remaining"]))
             buy_px = Decimal(str(buy["average_fill_price"]))
@@ -426,7 +440,7 @@ def evaluate_rolling_model_health(
     latest_rank_ic: float | None = None,
 ) -> dict[str, Any]:
     """Rolling realized performance review outputting WARMUP | KEEP | DEGRADED | RETRAIN."""
-    trades = db.fetch_realized_trades(execution_mode=cfg.execution_mode, limit=500)
+    trades = db.fetch_realized_trades(execution_mode=cfg.execution_mode, limit=500, account_key=cfg.account_key, through_date=business_date)
     by_month: dict[str, list[dict[str, Any]]] = {}
     for t in trades:
         ym = str(t["sell_date"])[:7]
@@ -443,38 +457,34 @@ def evaluate_rolling_model_health(
         np_ = sum(float(r["net_profit"]) for r in rows)
         if cb > 0:
             gross_rets.append(gp / cb)
-            net_rets.append(np_ / cb)
+            net_rets.append(np_ / (cb + sum(float(r["buy_fee"]) for r in rows)))
 
-    pos_ratio = sum(1 for r in gross_rets if r > 0) / obs if obs > 0 else None
+    pos_ratio = sum(1 for r in net_rets if r > 0) / len(net_rets) if net_rets else None
     tot_gross = None
     tot_net = None
     max_dd = None
-    if gross_rets:
-        eq = 1.0
-        peak = 1.0
-        dd = 0.0
-        for r in gross_rets:
-            eq *= 1.0 + r
-            peak = max(peak, eq)
-            dd = max(dd, 1.0 - eq / peak)
-        tot_gross = round(eq - 1.0, 5)
-        max_dd = round(dd, 5)
-        eq_n = 1.0
-        for r in net_rets:
-            eq_n *= 1.0 + r
-        tot_net = round(eq_n - 1.0, 5)
+    if net_rets:
+        tot_gross = round(prod(1.0 + rate for rate in gross_rets) - 1.0, 5)
+        equity = peak = 1.0
+        drawdown = 0.0
+        for rate in net_rets:
+            equity *= 1.0 + rate
+            peak = max(peak, equity)
+            drawdown = max(drawdown, 1.0 - equity / peak)
+        tot_net = round(equity - 1.0, 5)
+        max_dd = round(drawdown, 5)
 
     decision = "WARMUP"
     retrain_status = "NONE"
     reason = f"已实现月度闭环观测 {obs}/{cfg.model_eval_window}，处于冷启动观察期"
-    if obs >= cfg.model_eval_window and tot_gross is not None and pos_ratio is not None and max_dd is not None:
-        if tot_gross > 0 and pos_ratio >= cfg.model_min_positive_ratio and max_dd <= cfg.model_max_drawdown:
+    if obs >= cfg.model_eval_window and tot_net is not None and pos_ratio is not None and max_dd is not None:
+        if tot_net > 0 and pos_ratio >= cfg.model_min_positive_ratio and max_dd <= cfg.model_max_drawdown:
             decision = "KEEP"
-            reason = "月度已实现毛收益、盈利月份占比与最大回撤全部达标"
+            reason = "月度已实现净收益、盈利月份占比与最大回撤全部达标"
         else:
             decision = "RETRAIN"
             retrain_status = "PENDING"
-            reason = "月度已实现毛收益、盈利月份占比或最大回撤触发重训阈值"
+            reason = "月度已实现净收益、盈利月份占比或最大回撤触发重训阈值"
 
     record = {
         "business_key": f"eval:{model_id}:{business_date.isoformat()}",
@@ -496,6 +506,77 @@ def evaluate_rolling_model_health(
     return record
 
 
+def evaluate_buy_account_guardrails(
+    *,
+    available_cash: float,
+    total_market_value: float,
+    recent_trades: list[dict[str, Any]],
+    business_date: date | None = None,
+) -> tuple[str | None, str | None, dict[str, Any]]:
+    """Deterministic pre-buy account guardrails: 15% cash cushion floor and >100% fee/gross-profit throttle."""
+    total_equity = available_cash + total_market_value
+    if total_equity > 0:
+        cash_cushion_pct = available_cash / total_equity
+        if cash_cushion_pct < 0.15:
+            return (
+                "CASH_CUSHION_BELOW_FLOOR",
+                f"可用现金垫仅 {cash_cushion_pct * 100:.1f}%（低于 15% 纪律线），冻结新增开仓",
+                {"cashCushionPct": round(cash_cushion_pct * 100, 2)},
+            )
+    if business_date is not None:
+        oldest = (business_date - timedelta(days=6)).isoformat()
+        recent_trades = [row for row in recent_trades if oldest <= str(row.get("sell_date", "")) <= business_date.isoformat()]
+    if len(recent_trades) >= 3:
+        gross_sum = sum(float(t.get("gross_profit") or 0.0) for t in recent_trades)
+        fee_sum = sum(float(t.get("buy_fee") or 0.0) + float(t.get("sell_fee") or 0.0) for t in recent_trades)
+        if fee_sum > 0 and (gross_sum <= 0 or fee_sum > gross_sum):
+            ratio_pct = 999.0 if gross_sum <= 0 else (fee_sum / gross_sum) * 100.0
+            return (
+                "FEE_TO_GROSS_THROTTLE",
+                f"近 {len(recent_trades)} 笔平仓费用 {fee_sum:.2f} 元超过毛利 {gross_sum:.2f} 元，触发降频冻结开仓",
+                {"feeSum": round(fee_sum, 2), "grossSum": round(gross_sum, 2), "feeToGrossPct": round(ratio_pct, 1)},
+            )
+    return None, None, {}
+
+
+def should_retain_position(
+    *,
+    plan_action: str | None,
+    has_plan_items: bool,
+    hold_days: int,
+    max_holding_days: int,
+    cur_rank: int | None,
+    exit_position: int,
+    pnl_pct: float | None,
+    risk_only_veto: bool,
+) -> tuple[bool, str | None]:
+    """Decide whether a held position should be retained or sold in the SELL window."""
+    if risk_only_veto:
+        return False, "RISK_ONLY_VETO"
+    if pnl_pct is not None and pnl_pct <= -0.07:
+        return False, "HARD_STOP_LOSS"
+    if has_plan_items:
+        if plan_action == "SELL":
+            return False, None
+        if plan_action == "HOLD":
+            return True, "PLAN_HOLD_RETAINED"
+    if hold_days < max_holding_days and cur_rank is not None and cur_rank <= exit_position:
+        return True, f"RANK_RETAINED_#{cur_rank}"
+    return False, None
+
+
+def mark_paper_positions(db: QuantDatabase, account_key: str, positions: list[dict[str, Any]]) -> dict[str, FiveLevelQuote]:
+    if not positions:
+        return {}
+    quotes = fetch_tencent_five_level_quotes([str(position["instrument"]) for position in positions])
+    marks = {instrument: quote.price for instrument, quote in quotes.items() if quote.price > 0 and not quote.is_stale}
+    db.mark_position_prices(account_key, marks)
+    for position in positions:
+        if position["instrument"] in marks:
+            position["last_price"] = marks[position["instrument"]]
+    return quotes
+
+
 def execute_paper_window(
     cfg: QuantConfig,
     db: QuantDatabase,
@@ -504,7 +585,8 @@ def execute_paper_window(
     *,
     plan_id: str | None = None,
     plan_items: list[dict[str, Any]] | None = None,
-    progress: float = 0.65,
+    progress: float = 1.0,
+    plan_cap_pct: float | None = None,
 ) -> dict[str, Any]:
     """
     Execute morning SELL or afternoon BUY window deterministically using PaperBrokerClient (default)
@@ -512,30 +594,51 @@ def execute_paper_window(
     """
     if cfg.execution_mode == "disabled":
         return {"status": "SKIPPED", "reason": "EXECUTION_DISABLED", "orders": []}
+    if side == "BUY" and (not plan_id or not any(
+        str(item.get("action", "")).upper() == "BUY" for item in plan_items or []
+    )):
+        return {"status": "SKIPPED", "reason": "PLAN_NO_BUY_SIGNALS", "orders": [], "skipped": []}
     if cfg.execution_mode == "live":
         broker: BrokerExecutionClient = ZXBrokerAdapter(cfg)
     else:
         broker = PaperBrokerClient(cfg, db)
 
+    db.ensure_trading_account(cfg)
+    pending_actions = sync_paper_distributions(db, cfg.account_key, business_date) if cfg.execution_mode == "paper" else set()
     acct = db.ensure_trading_account(cfg)
     db.unlock_t1_positions(cfg.account_key, business_date)
     positions = db.fetch_positions(cfg.account_key)
-    predictions = db.fetch_latest_predictions("ENSEMBLE_FUSION", limit=80)
+    position_quotes = mark_paper_positions(db, cfg.account_key, positions)
+    risk_vetoes = db.fetch_risk_veto_instruments()
+    predictions = db.fetch_latest_predictions("ENSEMBLE_FUSION", limit=None)
     rank_by_inst = {str(p["instrument"]): int(p["rank"]) for p in predictions}
     pred_by_inst = {str(p["instrument"]): p for p in predictions}
 
     # Check AIHOT macro risk temperature for L1 gate
-    latest_daily = db.fetch_latest_daily_edition()
+    latest_daily = db.fetch_latest_daily_edition(business_date)
     risk_temp = int(latest_daily["risk_appetite_score"]) if latest_daily else 55
-    if risk_temp < 25:
+    sentiment = ((latest_daily or {}).get("market_snapshot_json") or {}).get("sentiment") or {}
+    if risk_temp < 25 or float(sentiment.get("breakRate") or 0) > 45 or int(sentiment.get("dtCount") or 0) > 50:
         max_exposure_ratio = 0.20
     elif risk_temp < 50:
         max_exposure_ratio = 0.50
     else:
-        max_exposure_ratio = 0.90
+        max_exposure_ratio = 0.85
+    if plan_cap_pct is not None and isfinite(plan_cap_pct):
+        max_exposure_ratio = min(max_exposure_ratio, max(0.0, plan_cap_pct / 100.0))
 
     executed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    has_plan_items = plan_items is not None
+    plan_action_by_inst: dict[str, str] = {}
+    for it in plan_items or []:
+        raw_code = str(it.get("instrument") or it.get("code") or "").strip()
+        if not raw_code:
+            continue
+        try:
+            plan_action_by_inst[normalize_instrument(raw_code)] = str(it.get("action", "")).upper()
+        except ValueError:
+            pass
 
     if side == "SELL":
         for pos in positions:
@@ -544,20 +647,34 @@ def execute_paper_window(
             if avail <= 0:
                 skipped.append({"instrument": inst, "reason": "T1_LOCKED"})
                 continue
+            quote = position_quotes.get(inst)
+            if quote is None or quote.is_stale:
+                skipped.append({"instrument": inst, "reason": "NO_QUOTE"})
+                continue
             buy_dt = date.fromisoformat(str(pos["buy_date"]))
             hold_days = (business_date - buy_dt).days
             cur_rank = rank_by_inst.get(inst)
-            explicit_exit = any(
-                str(it.get("action")).upper() == "SELL" and normalize_instrument(str(it.get("code") or it.get("instrument") or "")) == inst
-                for it in (plan_items or [])
-                if it.get("code") or it.get("instrument")
-            )
-            if not explicit_exit and hold_days < cfg.max_holding_days and cur_rank is not None and cur_rank <= cfg.exit_position:
-                skipped.append({"instrument": inst, "reason": f"RANK_RETAINED_#{cur_rank}"})
+            pred = pred_by_inst.get(inst)
+            meta = (pred or {}).get("meta_json") or {}
+            has_risk_veto = inst in risk_vetoes or bool(meta.get("riskOnlyVeto"))
+            if inst in pending_actions and not has_risk_veto:
+                skipped.append({"instrument": inst, "reason": "CORPORATE_ACTION_UNCONFIRMED"})
                 continue
-            quote = broker.get_five_level_quote(inst)
-            if quote is None:
-                skipped.append({"instrument": inst, "reason": "NO_QUOTE"})
+            avg_cost = float(pos.get("avg_cost") or 0.0)
+            live_px = quote.price if quote.price > 0 else float(pos.get("last_price") or 0.0)
+            pnl_pct = ((live_px / avg_cost) - 1.0) if avg_cost > 0 and live_px > 0 else None
+            retain, retain_reason = should_retain_position(
+                plan_action=plan_action_by_inst.get(inst),
+                has_plan_items=has_plan_items,
+                hold_days=hold_days,
+                max_holding_days=cfg.max_holding_days,
+                cur_rank=cur_rank,
+                exit_position=cfg.exit_position,
+                pnl_pct=pnl_pct,
+                risk_only_veto=has_risk_veto,
+            )
+            if retain:
+                skipped.append({"instrument": inst, "reason": retain_reason or "RETAINED"})
                 continue
             px_dec = select_execution_price(quote, "SELL", progress=progress)
             coid = f"{cfg.execution_mode.upper()}:SELL:{business_date.isoformat()}:{inst}:A1"
@@ -590,12 +707,40 @@ def execute_paper_window(
             )
             return {"status": "BLOCKED", "reason": "KILL_SWITCH_ACTIVE", "orders": [], "skipped": skipped}
 
+        if pending_actions or any(position["instrument"] not in position_quotes or
+                                  position_quotes[position["instrument"]].is_stale for position in positions):
+            return {"status": "SKIPPED", "reason": "PORTFOLIO_MARKS_UNCONFIRMED", "orders": [], "skipped": skipped}
         open_slots = cfg.max_positions - len(positions)
         if open_slots <= 0:
             return {"status": "SKIPPED", "reason": "MAX_POSITIONS_REACHED", "orders": [], "skipped": [{"reason": "SLOTS_FULL"}]}
 
         total_mv = sum(float(p["last_price"] or p["avg_cost"]) * int(p["quantity"]) for p in positions)
         total_equity = float(acct["available_cash"]) + total_mv
+        recent_trades = db.fetch_realized_trades(
+            execution_mode=cfg.execution_mode, account_key=cfg.account_key, limit=30,
+            from_date=business_date - timedelta(days=6), through_date=business_date,
+        )
+        guard_code, guard_msg, guard_detail = evaluate_buy_account_guardrails(
+            available_cash=float(acct["available_cash"]),
+            total_market_value=total_mv,
+            recent_trades=recent_trades,
+            business_date=business_date,
+        )
+        if guard_code:
+            db.record_risk_event(
+                {
+                    "business_date": business_date,
+                    "plan_id": plan_id,
+                    "layer": "L3",
+                    "rule_code": guard_code,
+                    "severity": "HIGH",
+                    "action": "BLOCK",
+                    "message": guard_msg,
+                    "detail": guard_detail,
+                }
+            )
+            return {"status": "BLOCKED", "reason": guard_code, "orders": [], "skipped": skipped}
+
         max_buy_budget = max(0.0, total_equity * max_exposure_ratio - total_mv)
         if max_buy_budget < 1000.0:
             db.record_risk_event(
@@ -613,23 +758,30 @@ def execute_paper_window(
             return {"status": "CAPPED", "reason": "MACRO_EXPOSURE_CAP", "orders": [], "skipped": skipped}
 
         held_set = {str(p["instrument"]) for p in positions}
-        # Prefer explicit plan_items BUY targets; otherwise fall back to Ensemble Top candidates
-        candidate_insts: list[str] = []
+        # Only explicit plan BUY targets can open positions.
+        candidate_weights: dict[str, float] = {}
         for it in plan_items or []:
             if str(it.get("action", "")).upper() == "BUY":
                 raw_code = str(it.get("instrument") or it.get("code") or "")
                 try:
-                    candidate_insts.append(normalize_instrument(raw_code))
-                except ValueError:
+                    weight = float(it["targetWeightPct"])
+                    if isfinite(weight) and weight > 0:
+                        candidate_weights.setdefault(normalize_instrument(raw_code), weight / 100.0)
+                except (KeyError, TypeError, ValueError):
                     pass
-        if not candidate_insts:
-            candidate_insts = [str(p["instrument"]) for p in predictions[:15]]
+        if not candidate_weights:
+            return {"status": "SKIPPED", "reason": "PLAN_NO_BUY_SIGNALS", "orders": [], "skipped": skipped}
 
-        remaining_cash = min(float(acct["available_cash"]), max_buy_budget)
+        remaining_cash = min(max(0.0, float(acct["available_cash"]) - 0.15 * total_equity), max_buy_budget)
+        sector_value: dict[str, float] = {}
+        for position in positions:
+            sector = str((pred_by_inst.get(position["instrument"]) or {}).get("sector_name") or "")
+            value = float(position["last_price"] or position["avg_cost"]) * int(position["quantity"])
+            sector_value[sector] = sector_value.get(sector, 0.0) + value
         per_slot_cap = min(total_equity * cfg.single_stock_max_weight, remaining_cash / max(open_slots, 1))
 
-        for inst in candidate_insts:
-            if len(executed) >= open_slots or remaining_cash < 500.0:
+        for inst, weight_limit in candidate_weights.items():
+            if len(held_set) >= cfg.max_positions or remaining_cash < 500.0:
                 break
             if inst in held_set:
                 continue
@@ -638,7 +790,7 @@ def execute_paper_window(
                 continue
             pred = pred_by_inst.get(inst)
             meta = (pred or {}).get("meta_json") or {}
-            if meta.get("riskOnlyVeto"):
+            if inst in risk_vetoes or meta.get("riskOnlyVeto"):
                 db.record_risk_event(
                     {
                         "business_date": business_date,
@@ -666,7 +818,10 @@ def execute_paper_window(
                 continue
 
             px_dec = select_execution_price(quote, "BUY", progress=progress)
-            qty = affordable_quantity(min(per_slot_cap, remaining_cash), px_dec.price, cfg)
+            sector = str((pred or {}).get("sector_name") or "")
+            sector_cap = total_equity * cfg.sector_max_weight - sector_value.get(sector, 0.0)
+            budget = min(per_slot_cap, remaining_cash, total_equity * weight_limit, sector_cap)
+            qty = affordable_quantity(budget, px_dec.price, cfg, instrument=inst)
             if qty <= 0:
                 skipped.append({"instrument": inst, "reason": "INSUFFICIENT_SLOT_CASH"})
                 continue
@@ -688,7 +843,9 @@ def execute_paper_window(
             )
             executed.append(order)
             if order["status"] == "FILLED":
-                remaining_cash -= float(order["average_fill_price"]) * int(order["filled_quantity"]) + float(order["fee_total"])
+                fill_value = float(order["average_fill_price"]) * int(order["filled_quantity"])
+                remaining_cash -= fill_value + float(order["fee_total"])
+                sector_value[sector] = sector_value.get(sector, 0.0) + fill_value
                 held_set.add(inst)
 
     return {

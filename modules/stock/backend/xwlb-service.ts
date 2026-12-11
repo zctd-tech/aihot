@@ -1,3 +1,5 @@
+import { isConfirmedTradingDay } from "./trading-calendar.ts";
+import { acquireStockTaskLock } from "./stock-task-lock.ts";
 import { audit } from "@aihot/backend/audit";
 import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
@@ -13,7 +15,6 @@ import { getSectorRanking } from "./sector-service.ts";
 import type { StockPick } from "./types.ts";
 import { fetchCctvXwlbDay, splitManualXwlbText, type XwlbSegment } from "./xwlb-fetcher.ts";
 
-const analyzingDates = new Set<string>();
 
 export class XwlbConflictError extends Error {
   readonly code = "conflict";
@@ -56,6 +57,12 @@ export function shouldTriggerXwlbAnalysis(opts: {
   return false;
 }
 
+function acquireXwlbLock(date: string) {
+  return acquireStockTaskLock(`xwlb:${date}`, () =>
+    new XwlbConflictError(`${date} 新闻联播正在处理，请稍后重试`),
+  );
+}
+
 /** 每晚 19:45–22:45 定时探测央视官网当日《新闻联播》，满足稳定条件后自动入队分析。 */
 export async function probeXwlbDay(dateStr = beijingDate(Date.now()), opts: { forceAnalyze?: boolean } = {}): Promise<{
   date: string;
@@ -64,12 +71,35 @@ export async function probeXwlbDay(dateStr = beijingDate(Date.now()), opts: { fo
 }> {
   if (!isValidDate(dateStr)) throw new Error(`Invalid date: ${dateStr}`);
 
+  let release: () => Promise<void>;
+  try {
+    release = await acquireXwlbLock(dateStr);
+  } catch (error) {
+    if (error instanceof XwlbConflictError) return { date: dateStr, action: "skipped", segmentCount: 0 };
+    throw error;
+  }
+  try {
+    return await probeXwlbDayWithLock(dateStr, opts);
+  } finally {
+    await release();
+  }
+}
+
+async function probeXwlbDayWithLock(dateStr: string, opts: { forceAnalyze?: boolean }): ReturnType<typeof probeXwlbDay> {
   const [existing] = await sql<{ status: string; content_hash: string; stable_hits: number; source_mode: string }[]>`
     SELECT status, content_hash, stable_hits, source_mode
     FROM stock_xwlb_days
     WHERE report_date = ${dateStr}::date
   `;
-  if (!opts.forceAnalyze && existing && (existing.status === "done" || existing.status === "analyzing" || existing.source_mode === "manual")) {
+  if (existing?.status === "analyzing") {
+    await sql`UPDATE stock_xwlb_days SET status = CASE WHEN analyzed_at IS NOT NULL THEN 'done' ELSE 'failed' END,
+      error_message = '上一次分析中断', updated_at = now() WHERE report_date = ${dateStr}::date`;
+    if (config.modelCallsEnabled) {
+      await enqueueOn(stockXwlbQueue, { reportDate: dateStr }, { singletonKey: `xwlb:${dateStr}` });
+      return { date: dateStr, action: "queued", segmentCount: 0 };
+    }
+  }
+  if (!opts.forceAnalyze && existing && (existing.status === "done" || existing.source_mode === "manual")) {
     return { date: dateStr, action: "skipped", segmentCount: 0 };
   }
 
@@ -127,7 +157,6 @@ export async function probeXwlbDay(dateStr = beijingDate(Date.now()), opts: { fo
   }
 
   if (config.modelCallsEnabled) {
-    await sql`UPDATE stock_xwlb_days SET status = 'analyzing', updated_at = now() WHERE report_date = ${dateStr}::date`;
     await enqueueOn(stockXwlbQueue, { reportDate: dateStr }, { singletonKey: `xwlb:${dateStr}` });
     return { date: dateStr, action: "queued", segmentCount: segments.length };
   }
@@ -140,8 +169,18 @@ export async function analyzeXwlbDay(
   opts: { attemptTag?: string; triggerEveningReport?: boolean } = {},
 ): Promise<{ status: string; mentionsCount: number; stocksCount: number }> {
   if (!isValidDate(reportDate)) throw new Error(`Invalid reportDate: ${reportDate}`);
-  if (analyzingDates.has(reportDate)) throw new XwlbConflictError(`${reportDate} 新闻联播正在分析中，请勿重复提交`);
-  analyzingDates.add(reportDate);
+  const release = await acquireXwlbLock(reportDate);
+  try {
+    return await analyzeXwlbDayWithLock(reportDate, opts);
+  } finally {
+    await release();
+  }
+}
+
+async function analyzeXwlbDayWithLock(
+  reportDate: string,
+  opts: { attemptTag?: string; triggerEveningReport?: boolean },
+): ReturnType<typeof analyzeXwlbDay> {
 
   try {
     await ensureStandardSectors();
@@ -240,7 +279,7 @@ export async function analyzeXwlbDay(
       `;
     });
 
-    if (opts.triggerEveningReport !== false && config.modelCallsEnabled) {
+    if (opts.triggerEveningReport !== false && config.modelCallsEnabled && await isConfirmedTradingDay(reportDate)) {
       await enqueueOn(stockReportQueue, { reportDate, slot: "evening", attemptTag: opts.attemptTag }, { singletonKey: `report:${reportDate}:evening` }).catch(() => {});
     }
 
@@ -255,8 +294,6 @@ export async function analyzeXwlbDay(
       WHERE report_date = ${reportDate}::date
     `;
     throw error;
-  } finally {
-    analyzingDates.delete(reportDate);
   }
 }
 
@@ -270,38 +307,44 @@ export async function upsertManualXwlb(
   const trimmed = input.content.trim();
   if (trimmed.length < 20) throw new Error("请输入完整的新闻联播正文（至少 20 字）");
 
-  const [existing] = await sql<{ status: string; segment_count: number }[]>`
-    SELECT status, segment_count FROM stock_xwlb_days WHERE report_date = ${input.date}::date
-  `;
-  if (existing && !input.overwrite) {
-    throw new XwlbConflictError(`${input.date} 已有新闻联播记录，覆盖将清空旧分析并重新统计板块提及次数，请确认覆盖`);
+  const release = await acquireXwlbLock(input.date);
+  try {
+    const [existing] = await sql<{ status: string; segment_count: number }[]>`
+      SELECT status, segment_count FROM stock_xwlb_days WHERE report_date = ${input.date}::date
+    `;
+    if (existing && !input.overwrite) {
+      throw new XwlbConflictError(`${input.date} 已有新闻联播记录，覆盖将清空旧分析并重新统计板块提及次数，请确认覆盖`);
+    }
+
+    const segments = splitManualXwlbText(trimmed);
+    const hash = hashSegments(segments);
+
+    await sql`
+      INSERT INTO stock_xwlb_days (report_date, source_mode, status, segment_count, content_hash, stable_hits, raw_text, summary, market_mood, insight_md, stocks_json, error_message, updated_at)
+      VALUES (${input.date}::date, 'manual', 'analyzing', ${segments.length}, ${hash}, 2, ${trimmed}, '', '', '', '[]'::jsonb, NULL, now())
+      ON CONFLICT (report_date) DO UPDATE SET
+        source_mode = 'manual',
+        status = 'analyzing',
+        analyzed_at = NULL,
+        segment_count = EXCLUDED.segment_count,
+        content_hash = EXCLUDED.content_hash,
+        stable_hits = 2,
+        raw_text = EXCLUDED.raw_text,
+        summary = '',
+        market_mood = '',
+        insight_md = '',
+        stocks_json = '[]'::jsonb,
+        error_message = NULL,
+        updated_at = now()
+    `;
+    await replaceXwlbItems(input.date, segments);
+    await audit(actor, "stock.xwlb.manual_upsert", `stock_xwlb:${input.date}`, null, existing ?? null, { segmentCount: segments.length }, { requestId });
+
+    const analyzed = await analyzeXwlbDayWithLock(input.date, { attemptTag: `manual:${Date.now()}`, triggerEveningReport: true });
+    return { date: input.date, segmentCount: segments.length, ...analyzed };
+  } finally {
+    await release();
   }
-
-  const segments = splitManualXwlbText(trimmed);
-  const hash = hashSegments(segments);
-
-  await sql`
-    INSERT INTO stock_xwlb_days (report_date, source_mode, status, segment_count, content_hash, stable_hits, raw_text, summary, market_mood, insight_md, stocks_json, error_message, updated_at)
-    VALUES (${input.date}::date, 'manual', 'analyzing', ${segments.length}, ${hash}, 2, ${trimmed}, '', '', '', '[]'::jsonb, NULL, now())
-    ON CONFLICT (report_date) DO UPDATE SET
-      source_mode = 'manual',
-      status = 'analyzing',
-      segment_count = EXCLUDED.segment_count,
-      content_hash = EXCLUDED.content_hash,
-      stable_hits = 2,
-      raw_text = EXCLUDED.raw_text,
-      summary = '',
-      market_mood = '',
-      insight_md = '',
-      stocks_json = '[]'::jsonb,
-      error_message = NULL,
-      updated_at = now()
-  `;
-  await replaceXwlbItems(input.date, segments);
-  await audit(actor, "stock.xwlb.manual_upsert", `stock_xwlb:${input.date}`, null, existing ?? null, { segmentCount: segments.length }, { requestId });
-
-  const analyzed = await analyzeXwlbDay(input.date, { attemptTag: `manual:${Date.now()}`, triggerEveningReport: true });
-  return { date: input.date, segmentCount: segments.length, ...analyzed };
 }
 
 export async function listXwlbDays(limit = 30, page = 1) {

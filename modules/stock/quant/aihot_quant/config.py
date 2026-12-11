@@ -161,3 +161,11 @@ def limit_rate_for(instrument: str) -> float:
     if norm.startswith("BJ"):
         return 0.30
     return 0.10
+
+
+def buy_lot_rule(instrument: str) -> tuple[int, int]:
+    if instrument.startswith(("SH688", "SH689")):
+        return 200, 1
+    if instrument.startswith("BJ"):
+        return 100, 1
+    return 100, 100

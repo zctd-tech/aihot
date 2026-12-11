@@ -1,12 +1,14 @@
+import { acquireStockTaskLock } from "./stock-task-lock.ts";
+import { getNextConfirmedTradingDate, getPreviousConfirmedTradingDate, isConfirmedTradingDay } from "./trading-calendar.ts";
 import crypto from "node:crypto";
 import { z } from "zod";
 import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
-import { beijingDate } from "@aihot/contracts/time";
+import { BEIJING_TIMEZONE, beijingDate } from "@aihot/contracts/time";
 import { recordDecisionLog, syncDecisionOutcomesFromLedger } from "./investment-journal-service.ts";
 import { runStockChatJson } from "./llm.ts";
 import { fetchMacroRadar } from "./macro-fetcher.ts";
-import { fetchMarketSignals } from "./market-signals-fetcher.ts";
+import { getReportMarketSignals } from "./market-signals-fetcher.ts";
 import { getTrackingDashboardData, syncTrackedStocksFromPortfolio, type TrackingWatchView } from "./position-tracking-service.ts";
 import { evaluateCandidatesWithQwenJev, type JevBinaryJudgment, type JevDecisionCandidateInput } from "./qwen-decision-client.ts";
 import { runQuantCli } from "./quant-bridge.ts";
@@ -17,7 +19,6 @@ import {
   recordDistilledInsightsApplied,
   selectRelevantInsights,
   type DistilledInsightView,
-  type InsightAppliesTo,
 } from "./review-insights-service.ts";
 
 export const TRADE_PLAN_PROMPT_VERSION = "stock-trade-plan-v3-distilled-insights";
@@ -32,7 +33,7 @@ export interface TradePlanItem {
   stockName: string;
   sectorName: string;
   action: "BUY" | "SELL" | "HOLD";
-  executionWindow: "MORNING_SELL" | "AFTERNOON_BUY";
+  executionWindow: "MORNING_SELL" | "AFTERNOON_BUY" | "HOLD_WATCH";
   targetWeightPct: number;
   priceBand: string;
   rank: number | null;
@@ -236,6 +237,20 @@ export function evaluateStrongSellSignal(opts: {
     };
   }
 
+  // 长期跟踪已确认逻辑证伪（STRONG_SELL 高分且亏损扩大或 ≥80 分）-> 不允许被短期量化排名掩盖
+  if (
+    opts.tracking?.latestStance === "STRONG_SELL" &&
+    ((opts.tracking.latestSignalScore ?? 0) >= 80 || (opts.pnlPct !== null && opts.pnlPct <= -5))
+  ) {
+    return {
+      instrument: opts.instrument,
+      signalScore: Math.max(85, Math.round(opts.tracking.latestSignalScore ?? 85)),
+      triggered: true,
+      level: "STRONG_SELL",
+      reasons: [`长期跟踪确认 STRONG_SELL(${opts.tracking.latestSignalScore ?? 85}分)：${opts.tracking.latestSummary.slice(0, 32)}`],
+    };
+  }
+
   let pts = 0;
 
   // 1. 长期跟踪分析结论（融合板块、联播、投资洞察、复盘）
@@ -313,6 +328,8 @@ export async function generateEvidenceFrozenTradePlan(opts: {
   attemptTag?: string;
 } = {}) {
   const businessDate = opts.businessDate ?? beijingDate(Date.now());
+  const targetExecutionDate = opts.generatedBy === "schedule" ? await getNextConfirmedTradingDate(businessDate) : null;
+  if (opts.generatedBy === "schedule" && !targetExecutionDate) throw new Error("无法确认计划的下一交易日");
   const executionMode = (process.env.STOCK_EXECUTION_MODE || "paper").toLowerCase();
   const accountKey = process.env.STOCK_TRADING_ACCOUNT_KEY || `${executionMode}:default`;
 
@@ -330,6 +347,8 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     distilledInsights,
     recentReports,
     trackingData,
+    realizedRows,
+    riskVetoRows,
   ] = await Promise.all([
     sql<{
       account_key: string;
@@ -369,15 +388,31 @@ export async function generateEvidenceFrozenTradePlan(opts: {
       sector_name: string;
       meta_json: Record<string, unknown>;
     }[]>`
-      SELECT model_version_id, to_char(prediction_date, 'YYYY-MM-DD') AS prediction_date,
-             to_char(execution_date, 'YYYY-MM-DD') AS execution_date,
-             instrument, stock_name, rank, score, expected_return, up_prob,
-             downside_quantile, sentiment_score, sector_name, meta_json
-      FROM stock_prediction_ranks
-      WHERE model_id = 'ENSEMBLE_FUSION'
-        AND prediction_date = (SELECT max(prediction_date) FROM stock_prediction_ranks WHERE model_id = 'ENSEMBLE_FUSION')
-      ORDER BY rank ASC
-      LIMIT 20
+      WITH target_run AS (
+        SELECT r2.prediction_date, r2.model_version_id
+        FROM stock_prediction_ranks r2
+        JOIN stock_model_versions mv ON mv.id = r2.model_version_id
+        WHERE r2.model_id = 'ENSEMBLE_FUSION'
+          AND r2.prediction_date = (
+            SELECT max(prediction_date)
+            FROM stock_prediction_ranks
+            WHERE model_id = 'ENSEMBLE_FUSION' AND prediction_date <= ${businessDate}::date
+          )
+        ORDER BY mv.created_at DESC, mv.id DESC
+        LIMIT 1
+      )
+      SELECT r.model_version_id, to_char(r.prediction_date, 'YYYY-MM-DD') AS prediction_date,
+             to_char(r.execution_date, 'YYYY-MM-DD') AS execution_date,
+             r.instrument, r.stock_name, r.rank, r.score, r.expected_return, r.up_prob,
+             r.downside_quantile, r.sentiment_score, r.sector_name, r.meta_json
+      FROM stock_prediction_ranks r
+      JOIN target_run tr ON tr.prediction_date = r.prediction_date AND tr.model_version_id = r.model_version_id
+      WHERE r.model_id = 'ENSEMBLE_FUSION'
+        AND (r.rank <= 20 OR EXISTS (
+          SELECT 1 FROM stock_trading_positions p
+          WHERE p.account_key = ${accountKey} AND p.quantity > 0 AND p.instrument = r.instrument
+        ))
+      ORDER BY r.rank ASC
     `,
     sql<{
       report_date: string;
@@ -385,22 +420,24 @@ export async function generateEvidenceFrozenTradePlan(opts: {
       lead_paragraph: string;
       wind_direction: string;
       risk_appetite_score: number;
+      market_snapshot_json: { sentiment?: { breakRate?: number; dtCount?: number } };
       xwlb_divergence_direction: string;
       xwlb_divergence_score: number;
     }[]>`
       SELECT to_char(report_date, 'YYYY-MM-DD') AS report_date, title, lead_paragraph,
-             wind_direction, risk_appetite_score, xwlb_divergence_direction, xwlb_divergence_score
+             wind_direction, risk_appetite_score, market_snapshot_json, xwlb_divergence_direction, xwlb_divergence_score
       FROM stock_daily_editions
+      WHERE is_trading_day AND report_date <= ${businessDate}::date
       ORDER BY report_date DESC
       LIMIT 1
     `,
-    fetchMarketSignals().catch(() => null),
+    getReportMarketSignals(businessDate, "daily"),
     fetchRiskRadar({ waitForFresh: false }).catch(() => null),
     fetchMacroRadar({ waitForFresh: false }).catch(() => null),
     sql<{ report_date: string; summary: string; market_mood: string }[]>`
       SELECT to_char(report_date, 'YYYY-MM-DD') AS report_date, summary, market_mood
       FROM stock_xwlb_days
-      WHERE status = 'done'
+      WHERE status = 'done' AND report_date <= ${businessDate}::date
       ORDER BY report_date DESC
       LIMIT 2
     `,
@@ -409,12 +446,13 @@ export async function generateEvidenceFrozenTradePlan(opts: {
       FROM stock_sector_mentions m
       JOIN stock_sectors s ON s.slug = m.sector_slug
       WHERE m.report_date >= (${businessDate}::date - interval '7 days')
-        AND m.direction <> '利空'
+        AND m.report_date <= ${businessDate}::date AND m.direction <> '利空'
       GROUP BY s.name
     `,
     sql<{ review_date: string; headline: string; insights_md: string; lessons_json: unknown[]; next_day_focus_json: string[] }[]>`
       SELECT to_char(review_date, 'YYYY-MM-DD') AS review_date, headline, insights_md, lessons_json, next_day_focus_json
       FROM stock_investment_reviews
+      WHERE review_date <= ${businessDate}::date
       ORDER BY review_date DESC
       LIMIT 2
     `,
@@ -422,7 +460,7 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     sql<{ report_date: string; slot: string; stocks_json: Array<Record<string, unknown>> }[]>`
       SELECT to_char(report_date, 'YYYY-MM-DD') AS report_date, slot, stocks_json
       FROM stock_reports
-      WHERE report_date >= (${businessDate}::date - interval '3 days')
+      WHERE report_date BETWEEN (${businessDate}::date - 3) AND ${businessDate}::date
       ORDER BY report_date DESC, id DESC
       LIMIT 6
     `,
@@ -431,12 +469,26 @@ export async function generateEvidenceFrozenTradePlan(opts: {
       postSell: [] as TrackingWatchView[],
       stats: { holdingCount: 0, postSellCount: 0, strongSellAlerts: 0, validatedExits: 0, missedExits: 0 },
     })),
+    sql<{ gross_profit: number; buy_fee: number; sell_fee: number }[]>`
+      SELECT gross_profit, buy_fee, sell_fee
+      FROM stock_realized_trades
+      WHERE account_key = ${accountKey} AND sell_date BETWEEN (COALESCE(${targetExecutionDate}::date, ${businessDate}::date) - 6) AND ${businessDate}::date
+      ORDER BY sell_date DESC, created_at DESC
+      LIMIT 30
+    `,
+    sql<{ instrument: string }[]>`
+      SELECT DISTINCT unnest(instruments) AS instrument FROM stock_event_facts
+      WHERE event_role = 'RISK_ONLY'
+        AND published_at > ((${businessDate}::date + 1)::timestamp AT TIME ZONE ${BEIJING_TIMEZONE}) - interval '72 hours'
+        AND published_at <= LEAST(now(), (${businessDate}::date + 1)::timestamp AT TIME ZONE ${BEIJING_TIMEZONE})
+    `,
   ]);
 
   if (rankRows.length === 0) {
     throw new Error("WAITING_DATA：尚未生成横截面量化排名，请先运行量化流水线");
   }
 
+  const activeRiskVetoes = new Set(riskVetoRows.map((row) => row.instrument));
   const account = acctRows[0] ?? {
     account_key: accountKey,
     execution_mode: executionMode,
@@ -445,16 +497,37 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     kill_switch_active: false,
     kill_switch_reason: null,
   };
-  const daily = dailyRows[0];
-  const riskTemp = daily?.risk_appetite_score ?? 55;
-  const breakRate = liveSignals?.sentiment.breakRate ?? 20;
-  const dtCount = liveSignals?.sentiment.dtCount ?? 5;
-
   const trackingByInst = new Map<string, TrackingWatchView>();
   for (const w of trackingData.holding) trackingByInst.set(w.instrument, w);
   for (const w of trackingData.postSell) {
     if (!trackingByInst.has(w.instrument)) trackingByInst.set(w.instrument, w);
   }
+  const positionValue = (p: (typeof posRows)[number]) => {
+    const livePx = trackingByInst.get(p.instrument)?.lastPrice;
+    const px = livePx && livePx > 0 ? livePx : (p.last_price > 0 ? p.last_price : p.avg_cost);
+    return px * p.quantity;
+  };
+  const marketValue = posRows.reduce((total, p) => total + positionValue(p), 0);
+  const totalEquity = Math.max(1, account.available_cash + marketValue);
+  const currentExposurePct = Number(((marketValue / totalEquity) * 100).toFixed(2));
+  const cashCushionPct = Number(((account.available_cash / totalEquity) * 100).toFixed(2));
+  const realizedGross = realizedRows.reduce((acc, r) => acc + Number(r.gross_profit || 0), 0);
+  const realizedFees = realizedRows.reduce((acc, r) => acc + Number(r.buy_fee || 0) + Number(r.sell_fee || 0), 0);
+  const feeToGrossRatio =
+    realizedRows.length >= 3
+      ? realizedGross > 0
+        ? Number((realizedFees / realizedGross).toFixed(4))
+        : realizedFees > 0
+          ? 99
+          : 0
+      : null;
+
+  const daily = dailyRows[0];
+  const riskTemp = daily?.risk_appetite_score ?? 55;
+  const marketSentiment = daily?.report_date === businessDate ? daily.market_snapshot_json?.sentiment : null;
+  const liveSentiment = liveSignals?.date === businessDate && !liveSignals.degraded ? liveSignals.sentiment : null;
+  const breakRate = marketSentiment?.breakRate ?? liveSentiment?.breakRate ?? 20;
+  const dtCount = marketSentiment?.dtCount ?? liveSentiment?.dtCount ?? 5;
 
   // 构建板块政策催化与研报点名索引
   const xwlbHitsBySector = new Map(xwlbMentions.map((x) => [x.sector_name, Number(x.cnt)]));
@@ -493,6 +566,11 @@ export async function generateEvidenceFrozenTradePlan(opts: {
       accountKey: account.account_key,
       executionMode: account.execution_mode,
       availableCash: account.available_cash,
+      marketValue: Number(marketValue.toFixed(2)),
+      totalEquity: Number(totalEquity.toFixed(2)),
+      currentExposurePct,
+      cashCushionPct,
+      feeToGrossRatio,
       killSwitchActive: account.kill_switch_active,
     },
     macro: {
@@ -608,7 +686,7 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     const meta = r?.meta_json ?? {};
     const flags: string[] = [];
     if (meta.isSt) flags.push("ST");
-    if (meta.riskOnlyVeto) flags.push("RISK_ONLY");
+    if (meta.riskOnlyVeto || activeRiskVetoes.has(p.instrument)) flags.push("RISK_ONLY");
     if (Number(meta.recentLimitDowns10d ?? 0) > 2) flags.push("LIMIT_DOWN_FREQ");
     flags.push(...extractRadarFlags(p.instrument));
     flagsByInst.set(p.instrument, flags);
@@ -633,7 +711,7 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     const flags: string[] = [];
     if (meta.isSt) flags.push("ST");
     if (meta.isStale) flags.push("STALE");
-    if (meta.riskOnlyVeto) flags.push("RISK_ONLY");
+    if (meta.riskOnlyVeto || activeRiskVetoes.has(r.instrument)) flags.push("RISK_ONLY");
     if (Number(meta.recentLimitDowns10d ?? 0) > 2) flags.push("LIMIT_DOWN_FREQ");
     flags.push(...extractRadarFlags(r.instrument));
     flagsByInst.set(r.instrument, flags);
@@ -683,7 +761,12 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     const tracking = trackingByInst.get(p.instrument);
     const secName = r?.sector_name ?? tracking?.sectorName ?? "";
     const secSig = lookupSectorSignals(secName);
-    const pnlPct = p.avg_cost > 0 && p.last_price > 0 ? ((p.last_price - p.avg_cost) / p.avg_cost) * 100 : tracking?.sinceEntryPct ?? null;
+    const posPnl = p.avg_cost > 0 && p.last_price > 0 ? ((p.last_price - p.avg_cost) / p.avg_cost) * 100 : null;
+    const trackPnl = tracking?.sinceEntryPct ?? null;
+    const pnlPct =
+      posPnl !== null && trackPnl !== null
+        ? Math.min(posPnl, trackPnl)
+        : (trackPnl ?? posPnl);
     signalEvalByInst.set(
       p.instrument,
       evaluateStrongSellSignal({
@@ -813,6 +896,19 @@ ${JSON.stringify(evidence, null, 2)}`;
         const norm = it.instrument.trim().toUpperCase();
         if (!allowedSet.has(norm) || seenOut.has(norm)) continue;
         if (it.action === "BUY" && !strongBuySet.has(norm)) continue;
+        if (posByInst.has(norm) && strongSellSet.has(norm) && it.action !== "SELL") {
+          const ev = signalEvalByInst.get(norm);
+          seenOut.add(norm);
+          draftItems.push({
+            instrument: norm,
+            action: "SELL",
+            targetWeightPct: 0,
+            priceBand: "09:35 按五档盘口强卖出离场",
+            rationale: `${ev?.reasons.join("；") || "触发强卖出信号"}（系统门禁已将原建议 ${it.action} 强制升级为 SELL）`,
+            invalidationRule: it.invalidation_rule,
+          });
+          continue;
+        }
         if (it.action === "SELL" && posByInst.has(norm) && !strongSellSet.has(norm)) {
           // 未达强卖出门槛的持仓自动降级为 HOLD 继续跟踪
           seenOut.add(norm);
@@ -821,8 +917,8 @@ ${JSON.stringify(evidence, null, 2)}`;
             action: "HOLD",
             targetWeightPct: 25,
             priceBand: "继续持有并长期跟踪",
-            rationale: `${it.rationale}（未触发强卖出阈值 ${STRONG_SELL_SIGNAL_THRESHOLD} 分，维持持有并持续跟踪板块与联播变化）`,
-            invalidationRule: it.invalidation_rule,
+            rationale: "未达到强卖出阈值，继续跟踪板块与联播变化。",
+            invalidationRule: "后续出现独立的强卖出信号、风险否决或硬止损时复核离场。",
           });
           continue;
         }
@@ -919,7 +1015,7 @@ ${JSON.stringify(evidence, null, 2)}`;
       targetWeightPct: it.targetWeightPct,
       isSt: Boolean(meta.isSt),
       isStale: Boolean(meta.isStale),
-      riskOnlyVeto: Boolean(meta.riskOnlyVeto),
+      riskOnlyVeto: Boolean(meta.riskOnlyVeto) || activeRiskVetoes.has(it.instrument),
       recentLimitDowns10d: Number(meta.recentLimitDowns10d ?? 0),
       downsideQuantile: r?.downside_quantile,
       inMonitorPool: badge?.inMonitorPool ?? false,
@@ -941,30 +1037,33 @@ ${JSON.stringify(evidence, null, 2)}`;
       dtCount,
       killSwitchActive: Boolean(account.kill_switch_active),
       killSwitchReason: account.kill_switch_reason,
+      currentExposurePct,
+      cashCushionPct,
+      feeToGrossRatio,
     },
     candidates: riskCandidates,
+    positions: posRows.map((p) => ({
+      instrument: p.instrument,
+      sectorName: rankByInst.get(p.instrument)?.sector_name || trackingByInst.get(p.instrument)?.sectorName || "",
+      weightPct: positionValue(p) / totalEquity * 100,
+      // Allow a conservative fee estimate here. The buy window rechecks settled proceeds.
+      projectedSaleFeePct: Math.max(5, positionValue(p) * 0.002) / totalEquity * 100,
+    })),
     allowedPrefixes: allowedPrefixesFromEnv(),
   });
 
   await persistRiskEvents(riskAudit.events);
 
   const blockedSet = new Set(riskAudit.blockedInstruments);
-  // 匹配本次开放验证实际应用的沉淀复盘心得（优先采用 LLM 显式声明，缺失时按当前动作与风控场景自动对齐）
-  const activeStages: InsightAppliesTo[] = [];
-  if (draftItems.some((i) => i.action === "BUY")) activeStages.push("BUY");
-  if (draftItems.some((i) => i.action === "SELL")) activeStages.push("SELL");
-  if (draftItems.some((i) => i.action === "HOLD")) activeStages.push("HOLD");
-  if (riskTemp < 40 || blockedSet.size > 0 || draftItems.length === 0) activeStages.push("RISK");
-  if (activeStages.length === 0) activeStages.push("BUY", "RISK");
-
   const insightByKey = new Map(distilledInsights.map((ins) => [ins.insightKey, ins]));
-  const matchedByLlm = llmAppliedInsightKeys
-    .map((k) => insightByKey.get(k.trim().toLowerCase()) ?? insightByKey.get(k.trim()))
-    .filter((v): v is DistilledInsightView => Boolean(v));
-  const appliedInsights =
-    matchedByLlm.length > 0
-      ? matchedByLlm.slice(0, 6)
-      : selectRelevantInsights(distilledInsights, activeStages, 4);
+  const activeStages = new Set<string>(draftItems.filter((item) => !blockedSet.has(item.instrument) && item.action !== "HOLD").map((item) => item.action));
+  const appliedInsights = llmSucceeded && activeStages.size > 0
+    ? [...new Set(llmAppliedInsightKeys.map((key) => key.trim().toLowerCase()))]
+      .map((key) => insightByKey.get(key))
+      .filter((ins): ins is DistilledInsightView => Boolean(ins &&
+        (ins.appliesTo === "ALL" || ins.appliesTo === "RISK" || activeStages.has(ins.appliesTo))))
+      .slice(0, 6)
+    : [];
   const appliedInsightsSnapshot = appliedInsights.map((ins) => ({
     insightKey: ins.insightKey,
     category: ins.category,
@@ -973,6 +1072,7 @@ ${JSON.stringify(evidence, null, 2)}`;
     actionRule: ins.actionRule,
     reinforceCount: ins.reinforceCount,
   }));
+  if (appliedInsights.length === 0) reviewInsightNote = "";
   if (!reviewInsightNote && appliedInsights.length > 0) {
     reviewInsightNote = `本次开放验证已对照执行 ${appliedInsights.length} 条沉淀复盘心得：${appliedInsights
       .slice(0, 2)
@@ -991,7 +1091,7 @@ ${JSON.stringify(evidence, null, 2)}`;
       stockName: r?.stock_name ?? p?.stock_name ?? it.instrument,
       sectorName: r?.sector_name ?? trackingByInst.get(it.instrument)?.sectorName ?? "",
       action: it.action,
-      executionWindow: it.action === "SELL" ? "MORNING_SELL" : "AFTERNOON_BUY",
+      executionWindow: it.action === "SELL" ? "MORNING_SELL" : it.action === "BUY" ? "AFTERNOON_BUY" : "HOLD_WATCH",
       targetWeightPct: blocked ? 0 : (riskAudit.cappedWeights[it.instrument] ?? it.targetWeightPct),
       priceBand: it.priceBand,
       rank: r?.rank ?? null,
@@ -1024,12 +1124,12 @@ ${JSON.stringify(evidence, null, 2)}`;
     created_at: Date;
   }[]>`
     INSERT INTO stock_trade_plans (
-      plan_id, business_date, execution_mode, status, model_version_id,
+      plan_id, business_date, target_execution_date, execution_mode, status, model_version_id,
       evidence_hash, evidence_json, summary, market_regime, max_exposure_pct,
       items_json, risk_audit_json, generated_by, reviewed_by, review_note, reviewed_at, expires_at, updated_at
     )
     VALUES (
-      ${planId}, ${businessDate}::date, ${executionMode}, ${initialStatus}, ${evidence.modelVersionId},
+      ${planId}, ${businessDate}::date, ${targetExecutionDate}::date, ${executionMode}, ${initialStatus}, ${evidence.modelVersionId},
       ${evidenceHash}, ${sql.json(evidence as never)}, ${rawSummary.slice(0, 300)}, ${rawRegime},
       ${riskAudit.macroMaxExposurePct}, ${sql.json(finalItems as never)},
       ${sql.json({
@@ -1040,6 +1140,7 @@ ${JSON.stringify(evidence, null, 2)}`;
         signalThresholds: { buy: STRONG_BUY_SIGNAL_THRESHOLD, sell: STRONG_SELL_SIGNAL_THRESHOLD },
         signalEvaluations: Object.fromEntries(signalEvalByInst),
         appliedReviewInsights: appliedInsightsSnapshot,
+        insightApplication: "explicit-model",
         reviewInsightNote,
       } as never)},
       ${opts.generatedBy ?? "schedule"},
@@ -1069,6 +1170,7 @@ ${JSON.stringify(evidence, null, 2)}`;
           THEN EXCLUDED.reviewed_at
         ELSE stock_trade_plans.reviewed_at
       END,
+      target_execution_date = COALESCE(stock_trade_plans.target_execution_date, EXCLUDED.target_execution_date),
       summary = EXCLUDED.summary,
       market_regime = EXCLUDED.market_regime,
       max_exposure_pct = EXCLUDED.max_exposure_pct,
@@ -1092,7 +1194,7 @@ ${JSON.stringify(evidence, null, 2)}`;
           : "HOLD_DECISION";
     await recordDecisionLog({
       decisionKey: `plan:${planId}:${it.instrument}:${it.action}`,
-      businessDate,
+      businessDate: targetExecutionDate ?? businessDate,
       decisionType: dType,
       planId,
       instrument: it.instrument,
@@ -1126,7 +1228,7 @@ ${JSON.stringify(evidence, null, 2)}`;
   if (finalItems.length === 0) {
     await recordDecisionLog({
       decisionKey: `plan:${planId}:NO_STRONG_SIGNAL`,
-      businessDate,
+      businessDate: targetExecutionDate ?? businessDate,
       decisionType: "PLAN_GENERATED",
       planId,
       instrument: null,
@@ -1144,14 +1246,6 @@ ${JSON.stringify(evidence, null, 2)}`;
       reasoningMd: `${rawSummary}${reviewInsightNote ? `\n\n**复盘心得约束**：${reviewInsightNote}` : ""}`,
       riskVerdict: "ALLOW",
     });
-  }
-
-  // 回写开放验证已应用的沉淀复盘心得使用次数与日期，形成「复盘沉淀 → 开放验证」闭环
-  if (appliedInsights.length > 0) {
-    await recordDistilledInsightsApplied(
-      appliedInsights.map((i) => i.insightKey),
-      businessDate,
-    ).catch(() => {});
   }
 
   return saved!;
@@ -1177,9 +1271,10 @@ export async function reviewTradePlan(opts: {
         review_note = ${opts.note ?? null},
         reviewed_at = now(),
         updated_at = now()
-    WHERE plan_id = ${opts.planId}
+    WHERE plan_id = ${opts.planId} AND status = ${existing.status}
     RETURNING plan_id, to_char(business_date, 'YYYY-MM-DD') AS business_date, status, reviewed_by, review_note, reviewed_at
   `;
+  if (!updated) throw new TradePlanStateError("交易计划状态已变化，请刷新后重试");
   return updated;
 }
 
@@ -1187,59 +1282,106 @@ export async function executeTradePlanNow(opts: {
   planId: string;
   side: "BUY" | "SELL";
 }) {
-  const [plan] = await sql<{
-    plan_id: string;
-    status: string;
-    items_json: TradePlanItem[];
-  }[]>`
-    SELECT plan_id, status, items_json FROM stock_trade_plans WHERE plan_id = ${opts.planId} LIMIT 1
-  `;
-  if (!plan) throw new Error("交易计划不存在");
-  if (plan.status !== "APPROVED" && plan.status !== "AUTO_APPROVED" && plan.status !== "EXECUTING") {
-    throw new TradePlanStateError(`仅允许执行已批准 (APPROVED/AUTO_APPROVED) 的交易计划，当前状态：${plan.status}`);
-  }
-
-  const prevStatus = plan.status;
-  const activeItems = (plan.items_json || []).filter((i) => !i.riskBlocked && i.action === opts.side);
-  await sql`UPDATE stock_trade_plans SET status = 'EXECUTING', updated_at = now() WHERE plan_id = ${opts.planId}`;
-
+  const release = await acquireStockTaskLock(`plan-execution:${opts.planId}`, () =>
+    new TradePlanStateError("交易计划正在执行，请稍后重试"),
+  );
   try {
-    const result = await runQuantCli<{ orders?: Array<Record<string, unknown>> }>([
-      "execute",
-      "--side",
-      opts.side,
-      "--plan-id",
-      opts.planId,
-      "--plan-items",
-      JSON.stringify(activeItems),
-    ]);
-    await sql`UPDATE stock_trade_plans SET status = 'COMPLETED', updated_at = now() WHERE plan_id = ${opts.planId}`;
-
-    // Record execution fills/rejections directly into stock_decision_logs for complete auditability
-    for (const o of result.orders ?? []) {
-      const inst = String(o.instrument ?? "");
-      if (!inst) continue;
-      await recordDecisionLog({
-        decisionKey: `exec:${String(o.client_order_id ?? `${opts.planId}:${inst}:${opts.side}`)}`,
-        businessDate: String(o.business_date ?? beijingDate(Date.now())),
-        decisionType: "EXECUTION_RESULT",
-        planId: opts.planId,
-        clientOrderId: String(o.client_order_id ?? ""),
-        instrument: inst,
-        stockName: String(o.stock_name ?? inst),
-        action: opts.side,
-        modelUsed: "paper-five-level-executor",
-        reasoningMd: `执行状态 **${String(o.status)}** · ${String(o.urgency_stage ?? "NORMAL")}/${String(o.price_level ?? "")} · 委托 ${String(o.quantity)} 股 @ ¥${String(o.price)}，成交 ${String(o.filled_quantity ?? 0)} 股 @ ¥${String(o.average_fill_price ?? 0)}（费用 ¥${String(o.fee_total ?? 0)}）${o.error_message ? ` · 原因：${String(o.error_message)}` : ""}`,
-        riskVerdict: o.status === "REJECTED" ? "BLOCK" : "ALLOW",
-        executionResult: o,
-      });
+    const today = beijingDate(Date.now());
+    if (!(await isConfirmedTradingDay(today))) {
+      return { status: "SKIPPED", reason: "TRADING_DAY_NOT_CONFIRMED", orders: [] };
     }
-    await syncDecisionOutcomesFromLedger();
-    // 买入/卖出成交后，立刻将对应股票纳入或切换为长期跟踪档案（HOLDING / POST_SELL）
-    await syncTrackedStocksFromPortfolio().catch(() => {});
-    return result;
-  } catch (err) {
-    await sql`UPDATE stock_trade_plans SET status = ${prevStatus}, updated_at = now() WHERE plan_id = ${opts.planId}`;
-    throw err;
+    const previousDate = await getPreviousConfirmedTradingDate(today);
+    // Holding the plan lock proves any persisted EXECUTING state is from an interrupted run.
+    const [plan] = await sql<{
+      approval_status: string;
+      max_exposure_pct: number;
+      risk_audit_json: { insightApplication?: string; appliedReviewInsights?: Array<{ insightKey: string; appliesTo: string }> };
+      items_json: TradePlanItem[];
+    }[]>`
+      UPDATE stock_trade_plans
+      SET status = 'EXECUTING', updated_at = now()
+      WHERE plan_id = ${opts.planId}
+        AND status IN ('APPROVED', 'AUTO_APPROVED', 'EXECUTING')
+        AND (target_execution_date = ${today}::date OR
+          (target_execution_date IS NULL AND business_date IN (${today}::date, ${previousDate}::date)))
+        AND execution_mode = ${process.env.STOCK_EXECUTION_MODE || "paper"}
+      RETURNING items_json, max_exposure_pct, risk_audit_json,
+        CASE WHEN reviewed_by = 'system:open-paper-auto' THEN 'AUTO_APPROVED' ELSE 'APPROVED' END AS approval_status
+    `;
+    if (!plan) throw new TradePlanStateError("仅允许执行当前交易模式下当日或上一交易日已批准的计划");
+
+    const activeItems = plan.items_json.filter((item) =>
+      !item.riskBlocked && (item.action === opts.side || (opts.side === "SELL" && item.action === "HOLD")),
+    );
+    try {
+      const result = opts.side === "BUY" && activeItems.length === 0
+        ? { status: "SKIPPED", reason: "PLAN_NO_BUY_SIGNALS", orders: [] }
+        : await runQuantCli<{ orders?: Array<Record<string, unknown>> }>([
+          "execute", "--side", opts.side, "--plan-id", opts.planId,
+          "--plan-items", JSON.stringify(activeItems), "--plan-cap", String(plan.max_exposure_pct),
+        ]);
+      // A retry can find the positions already changed. Read all persisted attempts for this window.
+      const orders = await sql<Record<string, unknown>[]>`
+        SELECT *, to_char(business_date, 'YYYY-MM-DD') AS business_date
+        FROM stock_order_attempts
+        WHERE plan_id = ${opts.planId} AND side = ${opts.side} AND business_date = ${today}::date
+      `;
+      for (const o of orders) {
+        const inst = String(o.instrument ?? "");
+        if (!inst) continue;
+        await recordDecisionLog({
+          decisionKey: `exec:${String(o.client_order_id ?? `${opts.planId}:${inst}:${opts.side}`)}`,
+          businessDate: String(o.business_date ?? beijingDate(Date.now())),
+          decisionType: "EXECUTION_RESULT",
+          planId: opts.planId,
+          clientOrderId: String(o.client_order_id ?? ""),
+          instrument: inst,
+          stockName: String(o.stock_name ?? inst),
+          action: opts.side,
+          modelUsed: "paper-five-level-executor",
+          reasoningMd: `执行状态 **${String(o.status)}** · ${String(o.urgency_stage ?? "NORMAL")}/${String(o.price_level ?? "")} · 委托 ${String(o.quantity)} 股 @ ¥${String(o.price)}，成交 ${String(o.filled_quantity ?? 0)} 股 @ ¥${String(o.average_fill_price ?? 0)}（费用 ¥${String(o.fee_total ?? 0)}）${o.error_message ? ` · 原因：${String(o.error_message)}` : ""}`,
+          riskVerdict: o.status === "REJECTED" ? "BLOCK" : "ALLOW",
+          executionResult: o,
+        });
+      }
+      if (plan.risk_audit_json?.insightApplication === "explicit-model" && orders.some((order) => order.status === "FILLED")) {
+        const confirmedRuleKeys = (plan.risk_audit_json?.appliedReviewInsights ?? [])
+          .filter((insight) => ["ALL", "RISK", opts.side].includes(insight.appliesTo))
+          .map((insight) => insight.insightKey);
+        await recordDistilledInsightsApplied(confirmedRuleKeys, today);
+      }
+      await syncDecisionOutcomesFromLedger();
+      const nextStatus = opts.side === "BUY" && !orders.some((order) => order.status === "REJECTED")
+        ? "COMPLETED" : plan.approval_status;
+      await sql`UPDATE stock_trade_plans SET status = ${nextStatus}, updated_at = now() WHERE plan_id = ${opts.planId}`;
+      await syncTrackedStocksFromPortfolio().catch(() => {});
+      return result;
+    } catch (error) {
+      await sql`UPDATE stock_trade_plans SET status = ${plan.approval_status}, updated_at = now() WHERE plan_id = ${opts.planId}`;
+      throw error;
+    }
+  } finally {
+    await release();
   }
+}
+
+/** Scheduled orders can only use the latest plan for this or the previous trading day. */
+export async function executeScheduledPlanSide(side: "BUY" | "SELL", businessDate = beijingDate(Date.now())) {
+  if (businessDate !== beijingDate(Date.now()) || !(await isConfirmedTradingDay(businessDate))) {
+    return { status: "SKIPPED", reason: "TRADING_DAY_NOT_CONFIRMED", orders: [] };
+  }
+  const previousDate = await getPreviousConfirmedTradingDate(businessDate);
+  const [latestPlan] = await sql<{ plan_id: string; status: string }[]>`
+    SELECT plan_id, status
+    FROM stock_trade_plans
+    WHERE (target_execution_date = ${businessDate}::date OR
+      (target_execution_date IS NULL AND business_date IN (${businessDate}::date, ${previousDate}::date)))
+      AND execution_mode = ${process.env.STOCK_EXECUTION_MODE || "paper"}
+    ORDER BY business_date DESC, created_at DESC, plan_id DESC
+    LIMIT 1
+  `;
+  if (!latestPlan || !["APPROVED", "AUTO_APPROVED", "EXECUTING"].includes(latestPlan.status)) {
+    return { status: "SKIPPED", reason: "NO_APPROVED_CURRENT_PLAN", orders: [] };
+  }
+  return executeTradePlanNow({ planId: latestPlan.plan_id, side });
 }

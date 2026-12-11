@@ -1,3 +1,4 @@
+import { acquireStockTaskLock } from "./stock-task-lock.ts";
 import { z } from "zod";
 import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
@@ -21,21 +22,22 @@ export type TrackingStance =
   | "POST_SELL_MISSED"
   | "POST_SELL_TRACKING";
 
-const TrackingNoteSchema = z.object({
-  stance: z.enum([
-    "STRONG_HOLD",
-    "WATCH",
-    "WARN_EXIT",
-    "STRONG_SELL",
-    "POST_SELL_VALIDATED",
-    "POST_SELL_MISSED",
-    "POST_SELL_TRACKING",
-  ]),
-  signal_strength: z.number().min(0).max(100),
-  summary: z.string().min(6),
-  analysis_md: z.string().min(20),
-  action_suggestion: z.string().min(4),
-});
+const HOLDING_STANCES = ["STRONG_HOLD", "WATCH", "WARN_EXIT", "STRONG_SELL"] as const;
+const POST_SELL_STANCES = ["POST_SELL_VALIDATED", "POST_SELL_MISSED", "POST_SELL_TRACKING"] as const;
+
+function trackingNoteSchema(holding: boolean, fallback: TrackingStance) {
+  const allowed: readonly TrackingStance[] = holding ? HOLDING_STANCES : POST_SELL_STANCES;
+  return z.object({
+    stance: z.string().transform((value) => {
+      const canonical = value.trim().toUpperCase().replace(/[\s-]+/g, "_") as TrackingStance;
+      return allowed.includes(canonical) ? canonical : fallback;
+    }),
+    signal_strength: z.coerce.number().finite().transform((value) => Math.max(0, Math.min(100, value))),
+    summary: z.string().trim().min(6),
+    analysis_md: z.string().trim().min(20),
+    action_suggestion: z.string().trim().min(4),
+  });
+}
 
 export interface TrackingNoteView {
   id: number;
@@ -120,9 +122,10 @@ export async function syncTrackedStocksFromPortfolio(accountKey = "paper:default
       avg_cost: number;
       last_price: number;
       buy_date: string;
+      plan_id: string | null;
     }[]>`
       SELECT instrument, stock_name, quantity, avg_cost, last_price,
-             to_char(buy_date, 'YYYY-MM-DD') AS buy_date
+             to_char(buy_date, 'YYYY-MM-DD') AS buy_date, plan_id
       FROM stock_trading_positions
       WHERE account_key = ${accountKey} AND quantity > 0
     `,
@@ -133,49 +136,59 @@ export async function syncTrackedStocksFromPortfolio(accountKey = "paper:default
       sell_date: string;
       buy_price: number;
       sell_price: number;
+      buy_plan_id: string | null;
+      sell_plan_id: string | null;
+      buy_order_id: string;
+      sell_order_id: string;
     }[]>`
-      SELECT DISTINCT ON (instrument)
-             instrument, stock_name,
+      SELECT DISTINCT ON (t.instrument)
+             t.instrument, t.stock_name,
              to_char(buy_date, 'YYYY-MM-DD') AS buy_date,
              to_char(sell_date, 'YYYY-MM-DD') AS sell_date,
-             buy_price, sell_price
-      FROM stock_realized_trades
-      WHERE execution_mode = 'paper'
-      ORDER BY instrument, sell_date DESC, created_at DESC
+             t.buy_price, t.sell_price, t.buy_order_id, t.sell_order_id,
+             bo.plan_id AS buy_plan_id, so.plan_id AS sell_plan_id
+      FROM stock_realized_trades t
+      LEFT JOIN stock_order_attempts bo ON bo.client_order_id = t.buy_order_id
+      LEFT JOIN stock_order_attempts so ON so.client_order_id = t.sell_order_id
+      WHERE t.account_key = ${accountKey}
+      ORDER BY t.instrument, t.sell_date DESC, t.created_at DESC
     `,
     sql<{
       instrument: string;
       action: string;
+      plan_id: string | null;
+      client_order_id: string | null;
+      decision_type: string;
+      business_date: string;
       sector_name: string;
       reasoning_md: string;
       evidence_json: Record<string, unknown>;
     }[]>`
-      SELECT DISTINCT ON (instrument, action)
-             instrument, action, sector_name, reasoning_md, evidence_json
+      SELECT instrument, action, plan_id, client_order_id, decision_type, to_char(business_date, 'YYYY-MM-DD') AS business_date, sector_name, reasoning_md, evidence_json
       FROM stock_decision_logs
-      WHERE instrument IS NOT NULL AND action IN ('BUY', 'SELL')
-      ORDER BY instrument, action, business_date DESC, created_at DESC
+      WHERE instrument IS NOT NULL AND decision_type IN ('BUY_DECISION', 'SELL_DECISION', 'EXECUTION_RESULT') AND risk_verdict <> 'BLOCK'
+      ORDER BY business_date DESC, created_at DESC, id DESC
     `,
     sql<{ instrument: string; sector_name: string; stock_name: string }[]>`
-      SELECT DISTINCT ON (instrument) instrument, sector_name, stock_name
-      FROM stock_prediction_ranks
-      WHERE model_id = 'ENSEMBLE_FUSION'
-      ORDER BY instrument, prediction_date DESC
+      SELECT DISTINCT ON (r.instrument) r.instrument, r.sector_name, r.stock_name
+      FROM stock_prediction_ranks r
+      JOIN stock_model_versions mv ON mv.id = r.model_version_id
+      WHERE r.model_id = 'ENSEMBLE_FUSION'
+      ORDER BY r.instrument, r.prediction_date DESC, mv.created_at DESC, mv.id DESC
     `,
   ]);
 
-  const buyDecisionByInst = new Map<string, (typeof latestDecisions)[number]>();
-  const sellDecisionByInst = new Map<string, (typeof latestDecisions)[number]>();
-  for (const d of latestDecisions) {
-    if (d.action === "BUY") buyDecisionByInst.set(d.instrument, d);
-    if (d.action === "SELL") sellDecisionByInst.set(d.instrument, d);
-  }
+  const buyDecisionByPlan = new Map([...latestDecisions].reverse().filter((d) => d.decision_type === "BUY_DECISION")
+    .map((d) => [`${d.instrument}:${d.plan_id}`, d]));
   const sectorByInst = new Map(rankMeta.map((r) => [r.instrument, r.sector_name]));
   const heldSet = new Set(positions.map((p) => p.instrument));
 
+  const newEntry = sql`(stock_tracking_watches.status <> 'HOLDING' OR
+    stock_tracking_watches.entry_date IS DISTINCT FROM EXCLUDED.entry_date)`;
+
   // 1. 同步所有持有中持仓 -> HOLDING
   for (const p of positions) {
-    const buyDec = buyDecisionByInst.get(p.instrument);
+    const buyDec = p.plan_id ? buyDecisionByPlan.get(`${p.instrument}:${p.plan_id}`) : undefined;
     const sector = buyDec?.sector_name || sectorByInst.get(p.instrument) || "";
     const entryThesis = buyDec?.reasoning_md?.slice(0, 1500) || "由 AI 强买入信号触发建仓，进入持续跟踪观察。";
     const entrySignalScore = Number(buyDec?.evidence_json?.signalScore ?? NaN);
@@ -199,10 +212,18 @@ export async function syncTrackedStocksFromPortfolio(accountKey = "paper:default
         status = 'HOLDING',
         entry_date = COALESCE(EXCLUDED.entry_date, stock_tracking_watches.entry_date),
         entry_price = CASE WHEN EXCLUDED.entry_price > 0 THEN EXCLUDED.entry_price ELSE stock_tracking_watches.entry_price END,
-        entry_signal_score = COALESCE(EXCLUDED.entry_signal_score, stock_tracking_watches.entry_signal_score),
-        entry_thesis = CASE WHEN stock_tracking_watches.entry_thesis = '' THEN EXCLUDED.entry_thesis ELSE stock_tracking_watches.entry_thesis END,
+        entry_signal_score = CASE WHEN ${newEntry} THEN EXCLUDED.entry_signal_score ELSE stock_tracking_watches.entry_signal_score END,
+        entry_thesis = CASE WHEN ${newEntry} OR stock_tracking_watches.entry_thesis = '' THEN EXCLUDED.entry_thesis ELSE stock_tracking_watches.entry_thesis END,
         exit_date = NULL,
         exit_price = NULL,
+        exit_signal_score = NULL,
+        exit_thesis = '',
+        since_exit_pct = NULL,
+        latest_stance = CASE WHEN ${newEntry} THEN 'WATCH' ELSE stock_tracking_watches.latest_stance END,
+        latest_signal_score = CASE WHEN ${newEntry} THEN NULL ELSE stock_tracking_watches.latest_signal_score END,
+        latest_summary = CASE WHEN ${newEntry} THEN '' ELSE stock_tracking_watches.latest_summary END,
+        last_tracked_date = CASE WHEN ${newEntry} THEN NULL ELSE stock_tracking_watches.last_tracked_date END,
+        tracking_days = CASE WHEN ${newEntry} THEN 0 ELSE stock_tracking_watches.tracking_days END,
         track_until_date = NULL,
         last_price = CASE WHEN EXCLUDED.last_price > 0 THEN EXCLUDED.last_price ELSE stock_tracking_watches.last_price END,
         since_entry_pct = COALESCE(EXCLUDED.since_entry_pct, stock_tracking_watches.since_entry_pct),
@@ -210,14 +231,25 @@ export async function syncTrackedStocksFromPortfolio(accountKey = "paper:default
     `;
   }
 
+  function evidenceForFill(instrument: string, action: "BUY" | "SELL", planId: string | null, orderId: string, date: string) {
+    const decisions = latestDecisions.filter((row) => row.instrument === instrument && row.action === action);
+    const exactPlan = planId && decisions.find((row) => row.plan_id === planId && row.decision_type === `${action}_DECISION`);
+    const exactFill = decisions.find((row) => row.client_order_id === orderId && row.decision_type === "EXECUTION_RESULT");
+    const sameDayPlans = decisions.filter((row) => row.business_date === date && row.decision_type === `${action}_DECISION`);
+    return exactPlan || exactFill || (!planId && sameDayPlans.length === 1 ? sameDayPlans[0] : undefined);
+  }
+
+  const newExit = sql`(stock_tracking_watches.status = 'HOLDING' OR
+    stock_tracking_watches.exit_date IS DISTINCT FROM EXCLUDED.exit_date)`;
+
   // 2. 同步已卖出清仓标的 -> POST_SELL（保留 30 自然日卖后跟踪）
   for (const t of realizedTrades) {
     if (heldSet.has(t.instrument)) continue;
-    const buyDec = buyDecisionByInst.get(t.instrument);
-    const sellDec = sellDecisionByInst.get(t.instrument);
+    const buyDec = evidenceForFill(t.instrument, "BUY", t.buy_plan_id, t.buy_order_id, t.buy_date);
+    const sellDec = evidenceForFill(t.instrument, "SELL", t.sell_plan_id, t.sell_order_id, t.sell_date);
     const sector = sellDec?.sector_name || buyDec?.sector_name || sectorByInst.get(t.instrument) || "";
     const entryThesis = buyDec?.reasoning_md?.slice(0, 1500) || "";
-    const exitThesis = sellDec?.reasoning_md?.slice(0, 1500) || "由 AI 强卖出信号触发离场，进入卖后长期跟踪复盘。";
+    const exitThesis = sellDec?.reasoning_md?.slice(0, 1500) || "已核对平仓成交，原卖出依据未留档。";
     const exitSignalScore = Number(sellDec?.evidence_json?.signalScore ?? NaN);
     const trackUntil = addDays(t.sell_date, POST_SELL_TRACK_CALENDAR_DAYS);
     const status: TrackingWatchStatus = today <= trackUntil ? "POST_SELL" : "ARCHIVED";
@@ -238,16 +270,18 @@ export async function syncTrackedStocksFromPortfolio(accountKey = "paper:default
       ON CONFLICT (instrument) DO UPDATE SET
         stock_name = COALESCE(NULLIF(EXCLUDED.stock_name, ''), stock_tracking_watches.stock_name),
         sector_name = COALESCE(NULLIF(EXCLUDED.sector_name, ''), stock_tracking_watches.sector_name),
-        status = CASE
-          WHEN stock_tracking_watches.status = 'HOLDING' THEN ${status}
-          WHEN stock_tracking_watches.track_until_date IS NOT NULL AND ${today}::date > stock_tracking_watches.track_until_date THEN 'ARCHIVED'
-          ELSE ${status}
-        END,
-        exit_date = COALESCE(EXCLUDED.exit_date, stock_tracking_watches.exit_date),
-        exit_price = COALESCE(EXCLUDED.exit_price, stock_tracking_watches.exit_price),
-        exit_signal_score = COALESCE(EXCLUDED.exit_signal_score, stock_tracking_watches.exit_signal_score),
-        exit_thesis = CASE WHEN EXCLUDED.exit_thesis <> '' THEN EXCLUDED.exit_thesis ELSE stock_tracking_watches.exit_thesis END,
-        track_until_date = COALESCE(stock_tracking_watches.track_until_date, EXCLUDED.track_until_date),
+        status = EXCLUDED.status,
+        exit_date = EXCLUDED.exit_date,
+        exit_price = EXCLUDED.exit_price,
+        exit_signal_score = EXCLUDED.exit_signal_score,
+        exit_thesis = EXCLUDED.exit_thesis,
+        track_until_date = EXCLUDED.track_until_date,
+        since_exit_pct = CASE WHEN ${newExit} THEN 0 ELSE stock_tracking_watches.since_exit_pct END,
+        latest_stance = CASE WHEN ${newExit} THEN 'POST_SELL_TRACKING' ELSE stock_tracking_watches.latest_stance END,
+        latest_signal_score = CASE WHEN ${newExit} THEN NULL ELSE stock_tracking_watches.latest_signal_score END,
+        latest_summary = CASE WHEN ${newExit} THEN '' ELSE stock_tracking_watches.latest_summary END,
+        last_tracked_date = CASE WHEN ${newExit} THEN NULL ELSE stock_tracking_watches.last_tracked_date END,
+        tracking_days = CASE WHEN ${newExit} THEN 0 ELSE stock_tracking_watches.tracking_days END,
         updated_at = now()
     `;
   }
@@ -279,7 +313,7 @@ export async function syncTrackedStocksFromPortfolio(accountKey = "paper:default
             exit_price = COALESCE(exit_price, NULLIF(last_price, 0)),
             track_until_date = COALESCE(track_until_date, ${trackUntil}::date),
             updated_at = now()
-        WHERE id = ${w.id}
+        WHERE id = ${w.id} AND status = ${w.status}
       `;
       w.status = "POST_SELL";
     } else if (w.status === "POST_SELL" && w.track_until_date && today > w.track_until_date) {
@@ -296,8 +330,13 @@ export async function syncTrackedStocksFromPortfolio(accountKey = "paper:default
     const quotes = await fetchTencentQuotes(liveTargets.map((w) => w.code || w.instrument.slice(2))).catch(() => ({}));
     for (const w of liveTargets) {
       const code = w.code || w.instrument.slice(2);
-      const q = (quotes as Record<string, { price?: number }>)[code];
-      const px = q?.price && q.price > 0 ? q.price : w.last_price;
+      const q = (quotes as Awaited<ReturnType<typeof fetchTencentQuotes>>)[code];
+      const quotedPrice = q && !q.isStale && q.price > 0 ? q.price : null;
+      const px = quotedPrice ?? w.last_price;
+      if (quotedPrice !== null && w.status === "HOLDING") {
+        await sql`UPDATE stock_trading_positions SET last_price = ${quotedPrice}, updated_at = now()
+          WHERE account_key = ${accountKey} AND instrument = ${w.instrument} AND last_price IS DISTINCT FROM ${quotedPrice}`;
+      }
       if (px > 0) {
         const sinceEntry = calcPct(px, w.entry_price);
         const sinceExit = w.exit_price ? calcPct(px, w.exit_price) : null;
@@ -363,12 +402,14 @@ export async function collectStockIntelligenceContext(opts: {
       sector_name: string;
       meta_json: Record<string, unknown>;
     }[]>`
-      SELECT to_char(prediction_date, 'YYYY-MM-DD') AS prediction_date,
-             rank, score, expected_return, up_prob, downside_quantile,
-             sentiment_score, sector_name, meta_json
-      FROM stock_prediction_ranks
-      WHERE model_id = 'ENSEMBLE_FUSION' AND instrument = ${instrument}
-      ORDER BY prediction_date DESC
+      SELECT DISTINCT ON (r.prediction_date)
+             to_char(r.prediction_date, 'YYYY-MM-DD') AS prediction_date,
+             r.rank, r.score, r.expected_return, r.up_prob, r.downside_quantile,
+             r.sentiment_score, r.sector_name, r.meta_json
+      FROM stock_prediction_ranks r
+      JOIN stock_model_versions mv ON mv.id = r.model_version_id
+      WHERE r.model_id = 'ENSEMBLE_FUSION' AND r.instrument = ${instrument}
+      ORDER BY r.prediction_date DESC, mv.created_at DESC, mv.id DESC
       LIMIT 5
     `,
     sql<{
@@ -650,6 +691,15 @@ export async function runLongTermTrackingUpdate(opts: {
   attemptTag?: string;
   accountKey?: string;
 } = {}): Promise<{ updated: number; holdingCount: number; postSellCount: number }> {
+  const release = await acquireStockTaskLock("position-tracking", () => new Error("持仓跟踪正在运行"));
+  try {
+    return await updateTrackingWatches(opts);
+  } finally {
+    await release();
+  }
+}
+
+async function updateTrackingWatches(opts: { trackDate?: string; attemptTag?: string; accountKey?: string }) {
   const trackDate = opts.trackDate ?? beijingDate(Date.now());
   const syncRes = await syncTrackedStocksFromPortfolio(opts.accountKey ?? "paper:default");
 
@@ -677,7 +727,9 @@ export async function runLongTermTrackingUpdate(opts: {
            last_price, since_entry_pct, since_exit_pct, tracking_days
     FROM stock_tracking_watches
     WHERE status IN ('HOLDING', 'POST_SELL')
-    ORDER BY CASE WHEN status = 'HOLDING' THEN 0 ELSE 1 END, updated_at DESC
+    ORDER BY last_tracked_date ASC NULLS FIRST,
+      (SELECT max(n.updated_at) FROM stock_tracking_notes n WHERE n.watch_id = stock_tracking_watches.id) ASC NULLS FIRST,
+      id ASC
     LIMIT 16
   `;
 
@@ -894,7 +946,7 @@ ${JSON.stringify(
 
 【全维度情报（量化 / 投资板块 / 新闻联播 / 投资洞察与历史复盘 / 电报）】
 ${JSON.stringify(intel, null, 2)}`,
-          schema: TrackingNoteSchema,
+          schema: trackingNoteSchema(isHolding, stance),
           maxTokens: 2600,
           temperature: 0.2,
           attemptTag: opts.attemptTag,
@@ -911,57 +963,69 @@ ${JSON.stringify(intel, null, 2)}`,
       }
     }
 
-    await sql`
-      INSERT INTO stock_tracking_notes (
-        watch_id, instrument, track_date, phase, stance, signal_strength,
-        price_snapshot, pnl_since_entry_pct, change_since_exit_pct,
-        quant_rank, quant_score, sentiment_score,
-        sector_context_json, xwlb_context_json, insight_context_json,
-        analysis_md, action_suggestion, model_used, updated_at
-      )
-      VALUES (
-        ${w.id}, ${w.instrument}, ${trackDate}::date, ${w.status}, ${stance}, ${signalStrength},
-        ${w.last_price}, ${w.since_entry_pct}, ${w.since_exit_pct},
-        ${latestQuant?.rank ?? null}, ${latestQuant ? latestQuant.score / 100 : null}, ${latestQuant?.sentimentScore ?? null},
-        ${sql.json(intel.sectorContext as never)}, ${sql.json(intel.xwlbContext as never)}, ${sql.json(intel.insightContext as never)},
-        ${analysisMd}, ${actionSuggestion}, ${modelUsed}, now()
-      )
-      ON CONFLICT (instrument, track_date) DO UPDATE SET
-        phase = EXCLUDED.phase,
-        stance = EXCLUDED.stance,
-        signal_strength = EXCLUDED.signal_strength,
-        price_snapshot = EXCLUDED.price_snapshot,
-        pnl_since_entry_pct = EXCLUDED.pnl_since_entry_pct,
-        change_since_exit_pct = EXCLUDED.change_since_exit_pct,
-        quant_rank = EXCLUDED.quant_rank,
-        quant_score = EXCLUDED.quant_score,
-        sentiment_score = EXCLUDED.sentiment_score,
-        sector_context_json = EXCLUDED.sector_context_json,
-        xwlb_context_json = EXCLUDED.xwlb_context_json,
-        insight_context_json = EXCLUDED.insight_context_json,
-        analysis_md = EXCLUDED.analysis_md,
-        action_suggestion = EXCLUDED.action_suggestion,
-        model_used = EXCLUDED.model_used,
-        updated_at = now()
-    `;
-
-    const [{ cnt }] = await sql<{ cnt: string }[]>`
-      SELECT count(*)::text AS cnt FROM stock_tracking_notes WHERE watch_id = ${w.id}
-    `;
-
-    await sql`
-      UPDATE stock_tracking_watches
-      SET sector_name = COALESCE(NULLIF(${intel.effectiveSector}, ''), sector_name),
-          latest_stance = ${stance},
-          latest_signal_score = ${signalStrength},
-          latest_summary = ${summary},
-          last_tracked_date = ${trackDate}::date,
-          tracking_days = ${Number(cnt || 1)},
+    const saved = await sql.begin(async (tx) => {
+      const [current] = await tx`
+        SELECT 1 FROM stock_tracking_watches WHERE id = ${w.id} AND status = ${w.status}
+          AND entry_date IS NOT DISTINCT FROM ${w.entry_date}::date
+          AND exit_date IS NOT DISTINCT FROM ${w.exit_date}::date
+          AND (last_tracked_date IS NULL OR last_tracked_date <= ${trackDate}::date)
+        FOR UPDATE
+      `;
+      if (!current) return false;
+      await tx`
+        INSERT INTO stock_tracking_notes (
+          watch_id, instrument, track_date, phase, stance, signal_strength,
+          price_snapshot, pnl_since_entry_pct, change_since_exit_pct,
+          quant_rank, quant_score, sentiment_score,
+          sector_context_json, xwlb_context_json, insight_context_json,
+          analysis_md, action_suggestion, model_used, updated_at
+        )
+        VALUES (
+          ${w.id}, ${w.instrument}, ${trackDate}::date, ${w.status}, ${stance}, ${signalStrength},
+          ${w.last_price}, ${w.since_entry_pct}, ${w.since_exit_pct},
+          ${latestQuant?.rank ?? null}, ${latestQuant ? latestQuant.score / 100 : null}, ${latestQuant?.sentimentScore ?? null},
+          ${tx.json(intel.sectorContext as never)}, ${tx.json(intel.xwlbContext as never)}, ${tx.json(intel.insightContext as never)},
+          ${analysisMd}, ${actionSuggestion}, ${modelUsed}, now()
+        )
+        ON CONFLICT (instrument, track_date) DO UPDATE SET
+          phase = EXCLUDED.phase,
+          stance = EXCLUDED.stance,
+          signal_strength = EXCLUDED.signal_strength,
+          price_snapshot = EXCLUDED.price_snapshot,
+          pnl_since_entry_pct = EXCLUDED.pnl_since_entry_pct,
+          change_since_exit_pct = EXCLUDED.change_since_exit_pct,
+          quant_rank = EXCLUDED.quant_rank,
+          quant_score = EXCLUDED.quant_score,
+          sentiment_score = EXCLUDED.sentiment_score,
+          sector_context_json = EXCLUDED.sector_context_json,
+          xwlb_context_json = EXCLUDED.xwlb_context_json,
+          insight_context_json = EXCLUDED.insight_context_json,
+          analysis_md = EXCLUDED.analysis_md,
+          action_suggestion = EXCLUDED.action_suggestion,
+          model_used = EXCLUDED.model_used,
           updated_at = now()
-      WHERE id = ${w.id}
-    `;
+      `;
 
-    updated++;
+      const [{ cnt }] = await tx<{ cnt: string }[]>`
+        SELECT count(*)::text AS cnt FROM stock_tracking_notes WHERE watch_id = ${w.id}
+          AND phase = ${w.status}
+          AND track_date >= ${w.status === "HOLDING" ? w.entry_date : w.exit_date}::date
+      `;
+
+      await tx`
+        UPDATE stock_tracking_watches
+        SET sector_name = COALESCE(NULLIF(${intel.effectiveSector}, ''), sector_name),
+            latest_stance = ${stance},
+            latest_signal_score = ${signalStrength},
+            latest_summary = ${summary},
+            last_tracked_date = ${trackDate}::date,
+            tracking_days = ${Number(cnt || 1)},
+            updated_at = now()
+        WHERE id = ${w.id}
+      `;
+      return true;
+    });
+    if (saved) updated++;
   }
 
   return { updated, ...syncRes };
@@ -1058,22 +1122,22 @@ export async function getTrackingDashboardData(): Promise<{
         `
       : Promise.resolve([]),
     watchInstruments.length
-      ? sql<{ instrument: string; side: string; created_at: Date }[]>`
-          SELECT DISTINCT ON (instrument, side)
-                 instrument, side, created_at
+      ? sql<{ instrument: string; side: string; business_date: string; created_at: Date }[]>`
+          SELECT DISTINCT ON (instrument, side, business_date)
+                 instrument, side, to_char(business_date, 'YYYY-MM-DD') AS business_date, created_at
           FROM stock_order_attempts
           WHERE execution_mode = 'paper'
             AND status = 'FILLED'
             AND side IN ('BUY', 'SELL')
             AND instrument = ANY(${watchInstruments})
-          ORDER BY instrument, side, created_at DESC
+          ORDER BY instrument, side, business_date, created_at DESC
         `
       : Promise.resolve([]),
   ]);
 
   const fillTimeByKey = new Map<string, string>();
   for (const fo of filledOrders) {
-    fillTimeByKey.set(`${fo.instrument}:${fo.side}`, fo.created_at.toISOString());
+    fillTimeByKey.set(`${fo.instrument}:${fo.side}:${fo.business_date}`, fo.created_at.toISOString());
   }
 
   const notesByWatch = new Map<number, TrackingNoteView[]>();
@@ -1114,12 +1178,12 @@ export async function getTrackingDashboardData(): Promise<{
     sectorName: w.sector_name,
     status: w.status,
     entryDate: w.entry_date,
-    entryTime: fillTimeByKey.get(`${w.instrument}:BUY`) ?? null,
+    entryTime: fillTimeByKey.get(`${w.instrument}:BUY:${w.entry_date}`) ?? null,
     entryPrice: w.entry_price,
     entrySignalScore: w.entry_signal_score,
     entryThesis: w.entry_thesis,
     exitDate: w.exit_date,
-    exitTime: fillTimeByKey.get(`${w.instrument}:SELL`) ?? null,
+    exitTime: w.exit_date ? fillTimeByKey.get(`${w.instrument}:SELL:${w.exit_date}`) ?? null : null,
     exitPrice: w.exit_price,
     exitSignalScore: w.exit_signal_score,
     exitThesis: w.exit_thesis,
@@ -1133,7 +1197,9 @@ export async function getTrackingDashboardData(): Promise<{
     trackingDays: w.tracking_days,
     trackUntilDate: w.track_until_date,
     updatedAt: w.updated_at.toISOString(),
-    notes: notesByWatch.get(Number(w.id)) ?? [],
+    notes: (notesByWatch.get(Number(w.id)) ?? []).filter((note) =>
+      note.phase === w.status && note.trackDate >= ((w.status === "HOLDING" ? w.entry_date : w.exit_date) ?? ""),
+    ),
   }));
 
   const holding = mapped.filter((w) => w.status === "HOLDING");

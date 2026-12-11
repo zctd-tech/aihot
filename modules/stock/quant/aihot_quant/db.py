@@ -69,7 +69,7 @@ class QuantDatabase:
             )
             conn.commit()
 
-    def list_recent_tasks(self, limit: int = 30) -> list[dict[str, Any]]:
+    def list_recent_tasks(self, limit: int | None = 30) -> list[dict[str, Any]]:
         with self.connect() as conn:
             return list(
                 conn.execute(
@@ -130,15 +130,17 @@ class QuantDatabase:
                     """
                     SELECT id, to_char(report_date, 'YYYY-MM-DD') AS report_date,
                            slot, summary, market_mood, stocks_json
-                    FROM stock_reports
-                    ORDER BY report_date ASC, CASE slot WHEN 'pre' THEN 0 WHEN 'mid' THEN 1 WHEN 'post' THEN 2 ELSE 3 END
+                    FROM stock_reports report
+                    WHERE NOT EXISTS (SELECT 1 FROM stock_daily_editions edition
+                      WHERE edition.report_date = report.report_date AND NOT edition.is_trading_day)
+                    ORDER BY report_date DESC, CASE slot WHEN 'evening' THEN 0 WHEN 'post' THEN 1 WHEN 'mid' THEN 2 ELSE 3 END
                     LIMIT %s
                     """,
                     (limit,),
                 ).fetchall()
             )
 
-    def fetch_latest_daily_edition(self) -> dict[str, Any] | None:
+    def fetch_latest_daily_edition(self, as_of: date | None = None) -> dict[str, Any] | None:
         with self.connect() as conn:
             return conn.execute(
                 """
@@ -147,9 +149,11 @@ class QuantDatabase:
                        xwlb_divergence_direction, xwlb_divergence_score,
                        market_snapshot_json
                 FROM stock_daily_editions
+                WHERE is_trading_day AND (%s::date IS NULL OR report_date <= %s::date)
                 ORDER BY report_date DESC
                 LIMIT 1
-                """
+                """,
+                (as_of, as_of),
             ).fetchone()
 
     def fetch_sectors_map(self) -> list[dict[str, Any]]:
@@ -406,8 +410,21 @@ class QuantDatabase:
     def fetch_latest_predictions(self, model_id: str = "ENSEMBLE_FUSION", limit: int = 30) -> list[dict[str, Any]]:
         with self.connect() as conn:
             latest = conn.execute(
-                "SELECT max(prediction_date) AS d FROM stock_prediction_ranks WHERE model_id = %s",
-                (model_id,),
+                """
+                WITH target_date AS (
+                    SELECT max(prediction_date) AS d
+                    FROM stock_prediction_ranks
+                    WHERE model_id = %s
+                )
+                SELECT r.prediction_date AS d, r.model_version_id
+                FROM stock_prediction_ranks r
+                JOIN stock_model_versions mv ON mv.id = r.model_version_id
+                JOIN target_date td ON r.prediction_date = td.d
+                WHERE r.model_id = %s
+                ORDER BY mv.created_at DESC, mv.id DESC
+                LIMIT 1
+                """,
+                (model_id, model_id),
             ).fetchone()
             if not latest or not latest["d"]:
                 return []
@@ -421,11 +438,11 @@ class QuantDatabase:
                            r.expected_return, r.up_prob, r.downside_quantile,
                            r.sentiment_score, r.sector_name, r.meta_json
                     FROM stock_prediction_ranks r
-                    WHERE r.model_id = %s AND r.prediction_date = %s
+                    WHERE r.model_id = %s AND r.prediction_date = %s AND r.model_version_id = %s
                     ORDER BY r.rank ASC
                     LIMIT %s
                     """,
-                    (model_id, latest["d"], limit),
+                    (model_id, latest["d"], latest["model_version_id"], limit),
                 ).fetchall()
             )
 
@@ -444,6 +461,8 @@ class QuantDatabase:
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, now())
                 ON CONFLICT (backtest_id) DO UPDATE SET
+                  test_start = EXCLUDED.test_start,
+                  test_end = EXCLUDED.test_end,
                   closed_trades = EXCLUDED.closed_trades,
                   gross_profit = EXCLUDED.gross_profit,
                   gross_return = EXCLUDED.gross_return,
@@ -611,53 +630,61 @@ class QuantDatabase:
             )
             conn.commit()
 
-    def upsert_order_attempt(self, order: dict[str, Any]) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO stock_order_attempts (
-                  client_order_id, plan_id, account_key, execution_mode, business_date,
-                  instrument, stock_name, side, quantity, filled_quantity, price,
-                  average_fill_price, urgency_stage, price_level, model_version_id,
-                  prediction_date, status, broker_order_id, fee_total, error_message,
-                  audit_json, updated_at
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, now())
-                ON CONFLICT (client_order_id) DO UPDATE SET
-                  filled_quantity = EXCLUDED.filled_quantity,
-                  average_fill_price = EXCLUDED.average_fill_price,
-                  status = EXCLUDED.status,
-                  broker_order_id = COALESCE(EXCLUDED.broker_order_id, stock_order_attempts.broker_order_id),
-                  fee_total = EXCLUDED.fee_total,
-                  error_message = EXCLUDED.error_message,
-                  audit_json = EXCLUDED.audit_json,
-                  updated_at = now()
-                """,
-                (
-                    order["client_order_id"],
-                    order.get("plan_id"),
-                    order.get("account_key", "paper:default"),
-                    order.get("execution_mode", "paper"),
-                    order["business_date"],
-                    order["instrument"],
-                    order.get("stock_name", ""),
-                    order["side"],
-                    int(order["quantity"]),
-                    int(order.get("filled_quantity", 0)),
-                    float(order["price"]),
-                    float(order.get("average_fill_price", 0.0)),
-                    order.get("urgency_stage", "NORMAL"),
-                    order.get("price_level", "BID1"),
-                    order.get("model_version_id"),
-                    order.get("prediction_date"),
-                    order["status"],
-                    order.get("broker_order_id"),
-                    float(order.get("fee_total", 0.0)),
-                    order.get("error_message"),
-                    json.dumps(order.get("audit", {}), ensure_ascii=False, default=str),
-                ),
+    def upsert_order_attempt(self, conn: psycopg.Connection, order: dict[str, Any]) -> None:
+        conn.execute(
+            """
+            INSERT INTO stock_order_attempts (
+              client_order_id, plan_id, account_key, execution_mode, business_date,
+              instrument, stock_name, side, quantity, filled_quantity, price,
+              average_fill_price, urgency_stage, price_level, model_version_id,
+              prediction_date, status, broker_order_id, fee_total, error_message,
+              audit_json, updated_at
             )
-            conn.commit()
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, now())
+            ON CONFLICT (client_order_id) DO UPDATE SET
+              plan_id = COALESCE(EXCLUDED.plan_id, stock_order_attempts.plan_id),
+              business_date = EXCLUDED.business_date,
+              stock_name = COALESCE(NULLIF(EXCLUDED.stock_name, ''), stock_order_attempts.stock_name),
+              quantity = EXCLUDED.quantity,
+              filled_quantity = EXCLUDED.filled_quantity,
+              price = EXCLUDED.price,
+              average_fill_price = EXCLUDED.average_fill_price,
+              urgency_stage = EXCLUDED.urgency_stage,
+              price_level = EXCLUDED.price_level,
+              model_version_id = COALESCE(EXCLUDED.model_version_id, stock_order_attempts.model_version_id),
+              prediction_date = COALESCE(EXCLUDED.prediction_date, stock_order_attempts.prediction_date),
+              status = EXCLUDED.status,
+              broker_order_id = COALESCE(EXCLUDED.broker_order_id, stock_order_attempts.broker_order_id),
+              fee_total = EXCLUDED.fee_total,
+              error_message = EXCLUDED.error_message,
+              audit_json = EXCLUDED.audit_json,
+              updated_at = now()
+            """,
+            (
+                order["client_order_id"],
+                order.get("plan_id"),
+                order.get("account_key", "paper:default"),
+                order.get("execution_mode", "paper"),
+                order["business_date"],
+                order["instrument"],
+                order.get("stock_name", ""),
+                order["side"],
+                int(order["quantity"]),
+                int(order.get("filled_quantity", 0)),
+                float(order["price"]),
+                float(order.get("average_fill_price", 0.0)),
+                order.get("urgency_stage", "NORMAL"),
+                order.get("price_level", "BID1"),
+                order.get("model_version_id"),
+                order.get("prediction_date"),
+                order["status"],
+                order.get("broker_order_id"),
+                float(order.get("fee_total", 0.0)),
+                order.get("error_message"),
+                json.dumps(order.get("audit", {}), ensure_ascii=False, default=str),
+            ),
+        )
+
 
     def fetch_filled_orders(self, account_key: str) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -675,6 +702,18 @@ class QuantDatabase:
                     (account_key,),
                 ).fetchall()
             )
+
+    def fetch_corporate_share_lots(self, account_key: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            return list(conn.execute(
+                """SELECT 'CORP:' || instrument || ':' || ex_date::text AS client_order_id, instrument,
+                          share_date::text AS business_date, bonus_quantity AS filled_quantity,
+                          0 AS average_fill_price, 0 AS fee_total, 'BUY' AS side,
+                          true AS corporate_shares
+                   FROM stock_paper_corporate_actions
+                   WHERE account_key = %s AND shares_credited""",
+                (account_key,),
+            ).fetchall())
 
     def save_realized_trades(self, trades: list[dict[str, Any]]) -> int:
         if not trades:
@@ -726,7 +765,29 @@ class QuantDatabase:
             conn.commit()
         return inserted
 
-    def fetch_realized_trades(self, execution_mode: str = "paper", limit: int = 200) -> list[dict[str, Any]]:
+    def mark_position_prices(self, account_key: str, prices: dict[str, float]) -> None:
+        if not prices:
+            return
+        with self.connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.executemany(
+                    """UPDATE stock_trading_positions SET last_price = %s, updated_at = now()
+                       WHERE account_key = %s AND instrument = %s AND last_price IS DISTINCT FROM %s""",
+                    [(price, account_key, instrument, price) for instrument, price in prices.items()],
+                )
+
+    def fetch_risk_veto_instruments(self) -> set[str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """SELECT DISTINCT unnest(instruments) AS instrument FROM stock_event_facts
+                   WHERE event_role = 'RISK_ONLY' AND published_at BETWEEN now() - interval '72 hours' AND now()"""
+            ).fetchall()
+        return {row["instrument"] for row in rows}
+
+    def fetch_realized_trades(
+        self, execution_mode: str = "paper", limit: int = 200, *,
+        account_key: str | None = None, from_date: date | None = None, through_date: date | None = None,
+    ) -> list[dict[str, Any]]:
         with self.connect() as conn:
             return list(
                 conn.execute(
@@ -739,9 +800,12 @@ class QuantDatabase:
                            gross_return, net_return, holding_days, model_version_id
                     FROM stock_realized_trades
                     WHERE execution_mode = %s
+                      AND (%s::text IS NULL OR account_key = %s)
+                      AND (%s::date IS NULL OR sell_date >= %s)
+                      AND (%s::date IS NULL OR sell_date <= %s)
                     ORDER BY sell_date DESC, created_at DESC
                     LIMIT %s
                     """,
-                    (execution_mode, limit),
+                    (execution_mode, account_key, account_key, from_date, from_date, through_date, through_date, limit),
                 ).fetchall()
             )

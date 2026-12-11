@@ -1,5 +1,6 @@
+import { useStockAdmin } from "./layout";
 import { useState } from "react";
-import { useLoaderData, useRevalidator } from "react-router";
+import { useLoaderData, useNavigate } from "react-router";
 import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
 import type { Screen } from "@aihot/web/components/shell/screens";
@@ -16,8 +17,9 @@ export const handle: Screen = { tab: "stock", name: "量化回测" };
 export { pageHeaders as headers } from "@aihot/web/lib/api.server";
 
 export async function loader({ request }: { request: Request }) {
+  const { searchParams } = new URL(request.url);
   const quant = await loadOr404<QuantDashboardResponse>("/api/stock/quant", { signal: request.signal });
-  return cachedPage(30, { quant });
+  return cachedPage(searchParams.has("rev") ? 0 : 30, { quant });
 }
 
 export function meta() {
@@ -180,12 +182,12 @@ function getModelInfo(modelId: string): ModelInfo {
   );
 }
 
-function EquitySparkline({ curve }: { curve: BacktestRunView["equityCurve"] }) {
+function EquitySparkline({ curve, markToMarket = false }: { curve: BacktestRunView["equityCurve"]; markToMarket?: boolean }) {
   if (!curve || curve.length < 2) {
     return <div className="py-4 text-center text-ui-caption text-ink-4">暂无净值曲线点</div>;
   }
-  const gross = curve.map((p) => Number(p.realizedGrossEquity ?? p.equity ?? 0));
-  const net = curve.map((p) => Number(p.realizedNetEquity ?? p.equity ?? 0));
+  const gross = curve.map((p) => Number((markToMarket ? p.grossEquity : p.realizedGrossEquity) ?? p.equity ?? 0));
+  const net = curve.map((p) => Number((markToMarket ? p.equity : p.realizedNetEquity) ?? p.equity ?? 0));
   const all = [...gross, ...net];
   const min = Math.min(...all);
   const max = Math.max(...all);
@@ -220,7 +222,8 @@ function EquitySparkline({ curve }: { curve: BacktestRunView["equityCurve"] }) {
 
 export default function StockQuantPage() {
   const { quant } = useLoaderData<typeof loader>();
-  const revalidator = useRevalidator();
+  const navigate = useNavigate();
+  const admin = useStockAdmin();
   const [runningMode, setRunningMode] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -237,14 +240,14 @@ export default function StockQuantPage() {
     : null;
 
   const triggerPipeline = async (mode: "daily-pipeline" | "train-rank" | "sentiment", forceTrain = false) => {
-    if (runningMode) return;
+    if (runningMode || !admin.isAdmin || !admin.csrf) return;
     setRunningMode(mode);
     setNotice(null);
     setErrMsg(null);
     try {
-      await openRunQuantClient({ mode, forceTrain });
+      await openRunQuantClient(admin.csrf, { mode, forceTrain });
       setNotice(`「${PIPELINE_MODE_LABELS[mode] ?? mode}」执行完成，页面已刷新最新数据`);
-      revalidator.revalidate();
+      void navigate(`/stock/quant?rev=${Date.now()}`, { replace: true });
     } catch (e) {
       setErrMsg(e instanceof Error ? e.message : "任务执行失败");
     } finally {
@@ -299,24 +302,26 @@ export default function StockQuantPage() {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={Boolean(runningMode)}
-            onClick={() => void triggerPipeline("sentiment")}
-            className="rounded-control border border-line bg-surface px-3.5 py-1.5 text-ui-label font-medium text-ink-2 hover:text-ink disabled:opacity-50"
-          >
-            {runningMode === "sentiment" ? "打分中..." : "刷新情绪快照"}
-          </button>
-          <button
-            type="button"
-            disabled={Boolean(runningMode)}
-            onClick={() => void triggerPipeline("daily-pipeline", true)}
-            className="rounded-control bg-accent px-3.5 py-1.5 text-ui-label font-medium text-accent-contrast disabled:opacity-50"
-          >
-            {runningMode === "daily-pipeline" ? "训练与排名中..." : "运行全量量化流水线"}
-          </button>
-        </div>
+        {admin.isAdmin && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={Boolean(runningMode)}
+              onClick={() => void triggerPipeline("sentiment")}
+              className="rounded-control border border-line bg-surface px-3.5 py-1.5 text-ui-label font-medium text-ink-2 hover:text-ink disabled:opacity-50"
+            >
+              {runningMode === "sentiment" ? "打分中..." : "刷新情绪快照"}
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(runningMode)}
+              onClick={() => void triggerPipeline("daily-pipeline", true)}
+              className="rounded-control bg-accent px-3.5 py-1.5 text-ui-label font-medium text-accent-contrast disabled:opacity-50"
+            >
+              {runningMode === "daily-pipeline" ? "训练与排名中..." : "运行全量量化流水线"}
+            </button>
+          </div>
+        )}
       </header>
 
       {notice && (
@@ -511,11 +516,11 @@ export default function StockQuantPage() {
               />
             </h2>
             <span className="inline-flex items-center">
-              <Badge tone="neutral">次日均价实测</Badge>
+              <Badge tone="neutral">开收盘价回测</Badge>
               <HelpTip
-                title="次日成交均价实测口径"
-                term="T+1 VWAP"
-                desc="按研报发布后下一个交易日的成交量加权均价（VWAP）模拟买入，避免拿全天最低价买、最高价卖来美化战绩。"
+                title="开收盘价回测口径"
+                term="T+1 Open/Close"
+                desc="研报发布后第一个交易日收盘模拟买入，下一交易日起按首个可成交开盘价退出，计入滑点。等待退出期间逐日估值。"
               />
             </span>
           </div>
@@ -532,22 +537,22 @@ export default function StockQuantPage() {
                 </div>
                 <div>
                   <div className="flex items-center text-ui-caption text-ink-4">
-                    次日实证胜率
+                    已退出样本胜率
                     <HelpTip
-                      title="次日实证胜率"
+                      title="已退出样本胜率"
                       term="T+1 Win Rate"
-                      desc="已走完次日行情的推荐标的中，实现正收益的占比。"
+                      desc="已完成模拟退出的推荐样本中，实现正收益的占比。"
                     />
                   </div>
                   <div className="num mt-0.5 text-ui-heading font-bold text-ink">{(aihotAudit.winRate * 100).toFixed(1)}%</div>
                 </div>
                 <div>
                   <div className="flex items-center text-ui-caption text-ink-4">
-                    次日均超额
+                    已退出样本均收益
                     <HelpTip
-                      title="次日平均收益"
+                      title="已退出样本平均收益"
                       term="Avg T+1 Return"
-                      desc="所有已兑现推荐标的在次日兑现窗口的平均涨跌幅。"
+                      desc="按实际模拟退出价计算平均收益。停牌或封死跌停时顺延退出。"
                     />
                   </div>
                   <div className="num mt-0.5 text-ui-heading font-bold text-ink">
@@ -556,6 +561,14 @@ export default function StockQuantPage() {
                 </div>
               </div>
 
+              {aihotAudit.equityCurve.length > 0 && (
+                <div className="rounded-control border border-line-soft p-3">
+                  <div className="text-ui-caption text-ink-4">组合最大回撤</div>
+                  <div className="num mt-0.5 text-ui-heading font-bold text-ink">{(aihotAudit.maxDrawdown * 100).toFixed(1)}%</div>
+                  <EquitySparkline curve={aihotAudit.equityCurve} markToMarket />
+                </div>
+              )}
+
               {Array.isArray(aihotAudit.summary?.picks) && (aihotAudit.summary.picks as Array<Record<string, unknown>>).length > 0 && (
                 <div className="max-h-[210px] overflow-y-auto">
                   <table className="w-full text-left text-ui-label">
@@ -563,7 +576,7 @@ export default function StockQuantPage() {
                       <tr className="border-b border-line text-ui-caption text-ink-4">
                         <th className="py-1.5 pr-2 font-medium">日期/标的</th>
                         <th className="py-1.5 px-2 font-medium">信号来源</th>
-                        <th className="py-1.5 pl-2 text-right font-medium">次日实测</th>
+                        <th className="py-1.5 pl-2 text-right font-medium">退出收益</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -578,7 +591,7 @@ export default function StockQuantPage() {
                             </td>
                             <td className="py-2 px-2 text-ink-3">{sourceLabel}</td>
                             <td className="num py-2 pl-2 text-right font-medium text-ink">
-                              {p.status === "REALIZED" ? fmtPct(Number(p.t1Return)) : "待次日兑现"}
+                              {p.status === "REALIZED" ? fmtPct(Number(p.t1Return)) : "持仓待退出"}
                             </td>
                           </tr>
                         );
@@ -647,8 +660,8 @@ export default function StockQuantPage() {
                     极端跌幅风险
                     <HelpTip
                       title="10% 极端跌幅风险"
-                      term="10% Downside CVaR"
-                      desc="衡量“尾部风险”：假设遇到最倒霉的 10% 糟糕行情，这只股票平均可能会跌多少。"
+                      term="10% Downside Quantile"
+                      desc="预测收益分布的 10% 分位数，反映偏弱情景下的收益水平。"
                       guide="通常为负数，例如 -3.5% 比 -8.0% 更抗跌；绝对值越小越安全。"
                     />
                   </th>
@@ -657,7 +670,7 @@ export default function StockQuantPage() {
                     <HelpTip
                       title="点时新闻情绪分"
                       term="Point-in-Time Sentiment"
-                      desc="汇总该股近期公告、快讯和板块新闻算出的舆情得分，并按时间衰减（越新的消息权重越高），范围 -1 到 +1。"
+                      desc="汇总近期公告和快讯，按时间衰减。缺少个股直连新闻时，板块情绪按 0.6 折算。分值范围为 -1 到 +1。"
                       guide="正数代表偏利好，0 附近为中性，负数代表偏利空。"
                     />
                   </th>

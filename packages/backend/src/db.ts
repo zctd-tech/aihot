@@ -25,6 +25,17 @@ export const sql = postgres(config.databaseUrl, {
   },
 });
 
+// Long-running task locks must leave the query pool available to the tasks themselves.
+const taskConnections = postgres(config.databaseUrl, {
+  max: 10,
+  idle_timeout: 5,
+  connect_timeout: 10,
+});
+
+export function reserveTaskConnection() {
+  return taskConnections.reserve();
+}
+
 export type Sql = typeof sql;
 export type Tx = postgres.TransactionSql;
 export type Db = Sql | Tx;
@@ -42,7 +53,7 @@ export function withCustomPlans<T>(fn: (db: Tx) => Promise<T>): Promise<T> {
 }
 
 export async function closeDb(): Promise<void> {
-  await sql.end({ timeout: 5 });
+  await Promise.all([sql.end({ timeout: 5 }), taskConnections.end({ timeout: 5 })]);
 }
 
 /** First row of a query that always returns one (aggregates). */

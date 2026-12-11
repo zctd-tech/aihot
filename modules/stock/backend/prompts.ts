@@ -69,6 +69,10 @@ export const DailyEditionSchema = z.object({
   title: z.string().min(4),
   subtitle: z.string().default(""),
   lead_paragraph: z.string().min(20),
+  style_verdict: z.object({
+    headline: z.string().default(""),
+    taboo: z.string().default(""),
+  }).optional(),
   highlights: z.array(z.object({
     title: z.string().min(2),
     tag: z.string().default("焦点"),
@@ -100,6 +104,16 @@ export const DailyEditionSchema = z.object({
     analysis: z.string().default(""),
     capital_drivers: z.array(z.string()).default([]),
     risk_alerts: z.array(z.string()).default([]),
+    short_term_micro: z.object({
+      ladder_summary: z.string().default(""),
+      main_vs_branch: z.string().default(""),
+      high_targets: z.array(z.object({
+        name: z.string().min(1),
+        code: z.string().nullable().optional(),
+        status: z.string().default(""),
+        note: z.string().default(""),
+      })).default([]),
+    }).optional(),
   }),
   xwlb_divergence: z.object({
     direction: DivergenceDirectionEnum.catch("结构分化"),
@@ -491,6 +505,11 @@ export function buildDailyEditionPrompt(opts: {
         `同花顺强势题材归因 Top8：${ms.hotThemes.slice(0, 8).map((t) => `${t.theme}(${t.count}只${t.xwlb7dCount ? `·联播7d${t.xwlb7dCount}次` : ""})`).join("、")}`,
       );
     }
+    if (ms.leaders.length > 0) {
+      marketLines.push(
+        `连板/高标梯队 Top8：${ms.leaders.slice(0, 8).map((l) => `${l.name}(${l.code}) ${l.limitDays}板${l.boardType ? `·${l.boardType}` : ""}${l.sealFundYi > 0 ? `·封单${l.sealFundYi}亿` : ""}${l.firstSeal ? `·首封${l.firstSeal.slice(0, 5)}` : ""}｜${l.reason || l.industry || "无归因"}`).join("；")}`,
+      );
+    }
     if (ms.resonances && ms.resonances.length > 0) {
       marketLines.push(
         `政策×盘面共振板块：${ms.resonances.slice(0, 6).map((r) => `${r.name}[${r.level}·联播7d${r.xwlb7dCount}次·主力${r.mainNetYi !== null ? `${r.mainNetYi >= 0 ? "+" : ""}${r.mainNetYi}亿` : "未知"}·强势${r.hotStockCount}只]`).join("、")}`,
@@ -571,11 +590,15 @@ ${historyBlock}
 ${teleLines}
 
 【严格输出 JSON 结构与要求】
-（注意：严禁与历史日报标题雷同或照搬措辞，必须提炼 ${opts.date} 当日独有的边际变化、资金切换与增量矛盾！）
+（注意：严禁与历史日报标题雷同或照搬措辞，必须提炼 ${opts.date} 当日独有的边际变化、资金切换与增量矛盾！严禁只盯局部涨停高标而忽视指数/下跌家数/板块净流向的幸存者偏差。）
 {
   "title": "头版主标题（18-28字，有报刊质感，点明今日核心矛盾或主线）",
   "subtitle": "一句话副标题（35字内，补充风向与联播偏离核心结论）",
   "lead_paragraph": "头版导语（120-200字，浓缩今日市场定性、核心资金去向、与联播是共振还是背离，以及后市最关键的观察点）",
+  "style_verdict": {
+    "headline": "22字内大白话今日风格定调（如：白马防御接盘，高位科技与容量标兑现退潮）",
+    "taboo": "20字内明确操作禁忌（如：炸板率超40%，严禁追高连板与后排跟风股）"
+  },
   "highlights": [
     {
       "title": "看点标题（16-24字）",
@@ -612,7 +635,19 @@ ${teleLines}
     "summary": "股市风向一句话总定调（50字内）",
     "analysis": "2-3段深度盘面剖析（用换行分隔段落，结合指数、涨停/炸板、主力净流入与盘中演变讲清市场底层博弈逻辑，220-340字）",
     "capital_drivers": ["主力资金驱动要点1（35字内）", "要点2", "要点3"],
-    "risk_alerts": ["盘面核心风险提示1（35字内）", "风险提示2"]
+    "risk_alerts": ["盘面核心风险提示1（35字内）", "风险提示2"],
+    "short_term_micro": {
+      "ladder_summary": "连板高度、晋级率、炸板率及高标同身位PK/卡位拆解（60-110字，严格依据连板梯队与异动监控数据）",
+      "main_vs_branch": "明确区分当日主线与伴生支线/轮动防御线及上限约束（45-90字，如某题材是主线还是分歧伴生支线）",
+      "high_targets": [
+        {
+          "name": "高标或核心辨识度股票简称（3-5只，严格来自输入梯队/异动池/电报）",
+          "code": "6位代码或null",
+          "status": "如：5天4板一字 / 异动偏离承压 / 断板分歧",
+          "note": "卡位、封单、澄清风险或对板块的带动/压制意义（30字内）"
+        }
+      ]
+    }
   },
   "xwlb_divergence": {
     "direction": "正向共振|正向超预期|结构分化|反向背离|负向共振",

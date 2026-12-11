@@ -24,11 +24,19 @@ import {
   pollClsMinuteWindow,
   retainTelegraphs,
 } from "./backend/telegraph-service.ts";
-import { generateDailyInvestmentReview } from "./backend/investment-journal-service.ts";
-import { runLongTermTrackingUpdate, syncTrackedStocksFromPortfolio } from "./backend/position-tracking-service.ts";
-import { generateEvidenceFrozenTradePlan } from "./backend/trade-plan-service.ts";
-import { isTradingDay } from "./backend/trading-calendar.ts";
+import { generateScheduledInvestmentReview } from "./backend/investment-journal-service.ts";
+import { runLongTermTrackingUpdate } from "./backend/position-tracking-service.ts";
+import { executeScheduledPlanSide, generateEvidenceFrozenTradePlan } from "./backend/trade-plan-service.ts";
+import { isConfirmedTradingDay } from "./backend/trading-calendar.ts";
 import { analyzeXwlbDay, probeXwlbDay } from "./backend/xwlb-service.ts";
+
+async function refreshScheduledInvestmentReview(date: string) {
+  if (!config.modelCallsEnabled) return null;
+  return generateScheduledInvestmentReview(date).catch((error: unknown) => {
+    console.warn("[stock] investment review failed:", error instanceof Error ? error.message : String(error));
+    return null;
+  });
+}
 
 bindStockQueueRunners({
   telegraph: async (items) => {
@@ -44,6 +52,7 @@ bindStockQueueRunners({
   report: async (items) => {
     const results = [];
     for (const item of items) {
+      if (!(await isConfirmedTradingDay(item.reportDate))) continue;
       const report = await generateSlotReport(item.reportDate, item.slot, { generatedBy: "schedule", attemptTag: item.attemptTag });
       results.push(report);
       // 晚间融合报告（新闻联播解析后）完成后，自动串联生成当日完整《股市日报》
@@ -60,7 +69,12 @@ bindStockQueueRunners({
   daily: async (items) => {
     const results = [];
     for (const item of items) {
+      if (!(await isConfirmedTradingDay(item.reportDate))) continue;
       results.push(await generateDailyEdition(item.reportDate, { generatedBy: "schedule", attemptTag: item.attemptTag }));
+      await refreshScheduledInvestmentReview(item.reportDate);
+      await composeDueStockPeriodEdition("weekly").catch((error: unknown) =>
+        console.warn("[stock] weekly catch-up failed:", error instanceof Error ? error.message : String(error)),
+      );
     }
     return results;
   },
@@ -71,7 +85,14 @@ bindStockQueueRunners({
       if (item.forceTrain && (item.mode === "train-rank" || item.mode === "daily-pipeline")) {
         cliArgs.push("--force-train");
       }
-      results.push(await runQuantCli(cliArgs, { lockKey: item.mode }));
+      const result = await runQuantCli<{ predictionDate?: string; trainAndRank?: { predictionDate?: string } }>(
+        cliArgs, { lockKey: item.mode },
+      );
+      results.push(result);
+      const predictionDate = result.predictionDate ?? result.trainAndRank?.predictionDate;
+      if ((item.mode === "train-rank" || item.mode === "daily-pipeline") && predictionDate) {
+        await refreshScheduledInvestmentReview(predictionDate);
+      }
     }
     return results;
   },
@@ -176,7 +197,7 @@ export const stockServerModule = defineServerModule({
       when: () => collecting() && config.modelCallsEnabled,
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
+        if (!(await isConfirmedTradingDay(today))) return;
         return generateSlotReport(today, "pre", { generatedBy: "schedule" });
       },
     },
@@ -190,7 +211,7 @@ export const stockServerModule = defineServerModule({
       when: () => collecting() && config.modelCallsEnabled,
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
+        if (!(await isConfirmedTradingDay(today))) return;
         return generateSlotReport(today, "mid", { generatedBy: "schedule" });
       },
     },
@@ -204,7 +225,7 @@ export const stockServerModule = defineServerModule({
       when: () => collecting() && config.modelCallsEnabled,
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
+        if (!(await isConfirmedTradingDay(today))) return;
         return generateSlotReport(today, "post", { generatedBy: "schedule" });
       },
     },
@@ -218,7 +239,7 @@ export const stockServerModule = defineServerModule({
       when: () => collecting() && config.modelCallsEnabled,
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
+        if (!(await isConfirmedTradingDay(today))) return;
         if (await hasDailyEdition(today)) return;
         return generateDailyEdition(today, { generatedBy: "schedule" });
       },
@@ -250,7 +271,7 @@ export const stockServerModule = defineServerModule({
       when: collecting,
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
+        if (!(await isConfirmedTradingDay(today))) return;
         return runQuantCli(["sentiment"], { lockKey: "sentiment" });
       },
     },
@@ -261,10 +282,8 @@ export const stockServerModule = defineServerModule({
       when: () => collecting() && (process.env.STOCK_EXECUTION_MODE || "paper") === "paper",
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
-        const res = await runQuantCli(["execute", "--side", "SELL"], { lockKey: "exec-sell" });
-        await syncTrackedStocksFromPortfolio().catch(() => {});
-        return res;
+        if (!(await isConfirmedTradingDay(today))) return;
+        return executeScheduledPlanSide("SELL", today);
       },
     },
     {
@@ -274,7 +293,7 @@ export const stockServerModule = defineServerModule({
       when: collecting,
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
+        if (!(await isConfirmedTradingDay(today))) return;
         return runLongTermTrackingUpdate({ trackDate: today, attemptTag: `midday:${today}` });
       },
     },
@@ -285,10 +304,8 @@ export const stockServerModule = defineServerModule({
       when: () => collecting() && (process.env.STOCK_EXECUTION_MODE || "paper") === "paper",
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
-        const res = await runQuantCli(["execute", "--side", "BUY"], { lockKey: "exec-buy" });
-        await syncTrackedStocksFromPortfolio().catch(() => {});
-        return res;
+        if (!(await isConfirmedTradingDay(today))) return;
+        return executeScheduledPlanSide("BUY", today);
       },
     },
     {
@@ -298,23 +315,8 @@ export const stockServerModule = defineServerModule({
       when: collecting,
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
+        if (!(await isConfirmedTradingDay(today))) return;
         return runQuantCli(["settle-review"], { lockKey: "settle-review" });
-      },
-    },
-    {
-      name: "stock.daily-investment-review-post",
-      cron: "45 15 * * 1-5",
-      missed: "skip",
-      retryLimit: 3,
-      retryDelay: 60,
-      expireInSeconds: 900,
-      when: collecting,
-      run: async () => {
-        const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
-        await runLongTermTrackingUpdate({ trackDate: today, attemptTag: `post:${today}` }).catch(() => {});
-        return generateDailyInvestmentReview({ reviewDate: today });
       },
     },
     {
@@ -324,8 +326,10 @@ export const stockServerModule = defineServerModule({
       when: collecting,
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
-        return runQuantCli(["daily-pipeline"], { lockKey: "daily-pipeline", timeoutMs: 900_000 });
+        if (!(await isConfirmedTradingDay(today))) return;
+        const result = await runQuantCli(["daily-pipeline"], { lockKey: "daily-pipeline", timeoutMs: 900_000 });
+        await refreshScheduledInvestmentReview(today);
+        return result;
       },
     },
     {
@@ -338,12 +342,11 @@ export const stockServerModule = defineServerModule({
       when: collecting,
       run: async () => {
         const today = beijingDate(Date.now());
-        if (!(await isTradingDay(today))) return;
+        if (!(await isConfirmedTradingDay(today))) return;
         // 晚间《新闻联播》+ 股市日报出刊后，先刷新持有中 & 卖后标的长期跟踪分析，再基于强信号门槛生成次日交易计划
         await runLongTermTrackingUpdate({ trackDate: today, attemptTag: `evening:${today}` }).catch(() => {});
-        const plan = await generateEvidenceFrozenTradePlan({ businessDate: today, generatedBy: "schedule" });
-        await generateDailyInvestmentReview({ reviewDate: today }).catch(() => {});
-        return plan;
+        await refreshScheduledInvestmentReview(today);
+        return generateEvidenceFrozenTradePlan({ businessDate: today, generatedBy: "schedule" });
       },
     },
     {

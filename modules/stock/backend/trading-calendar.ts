@@ -56,7 +56,7 @@ async function loadMonthCalendar(year: number, month: number): Promise<MonthCale
       for (const row of rows) {
         const d = String(row.jyrq ?? "").slice(0, 10);
         const flag = String(row.jybz ?? "");
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || (flag !== "0" && flag !== "1")) continue;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || !d.startsWith(`${key}-`) || (flag !== "0" && flag !== "1")) continue;
         allDays.add(d);
         if (flag === "1") openDays.add(d);
       }
@@ -86,14 +86,34 @@ export function isTradingDayCached(date: string): boolean {
   return isWeekdayFallback(date);
 }
 
-/** 异步判断指定 YYYY-MM-DD 是否为官方 A 股交易日（带法定节假日识别）。 */
-export async function isTradingDay(date: string = beijingDate(Date.now())): Promise<boolean> {
+/** 交易执行只使用已确认的交易日，日历源不可用时不下单。 */
+export async function isConfirmedTradingDay(date: string): Promise<boolean | null> {
   const { year, month } = monthKeyOf(date);
   const cal = await loadMonthCalendar(year, month);
-  if (cal && cal.allDays.has(date)) {
-    return cal.openDays.has(date);
+  return cal?.allDays.has(date) ? cal.openDays.has(date) : null;
+}
+
+async function adjacentTradingDate(date: string, direction: -1 | 1): Promise<string | null> {
+  for (let offset = 1; offset <= 15; offset++) {
+    const candidate = addDays(date, direction * offset);
+    const open = await isConfirmedTradingDay(candidate);
+    if (open === null) return null;
+    if (open) return candidate;
   }
-  return isWeekdayFallback(date);
+  return null;
+}
+
+export function getPreviousConfirmedTradingDate(date: string) {
+  return adjacentTradingDate(date, -1);
+}
+
+export function getNextConfirmedTradingDate(date: string) {
+  return adjacentTradingDate(date, 1);
+}
+
+/** 异步判断指定 YYYY-MM-DD 是否为官方 A 股交易日（带法定节假日识别）。 */
+export async function isTradingDay(date: string = beijingDate(Date.now())): Promise<boolean> {
+  return (await isConfirmedTradingDay(date)) ?? isWeekdayFallback(date);
 }
 
 /** 获取不超过指定日期的最近一个 A 股交易日（最多回溯 15 天，适配国庆/春节长假）。 */

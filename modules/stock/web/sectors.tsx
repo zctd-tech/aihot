@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
-import { useLoaderData, useNavigate } from "react-router";
+import { useState } from "react";
+import { useLoaderData, useNavigate, useNavigation } from "react-router";
 import { beijingStamp } from "@aihot/contracts/time";
-import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
+import { apiGet, cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
 import type { Screen } from "@aihot/web/components/shell/screens";
 import { Badge } from "@aihot/web/components/ui/Badge";
@@ -24,10 +24,17 @@ export async function loader({ request }: { request: Request }) {
   const activeSlug = requestedSlug && ranking.items.some((i) => i.slug === requestedSlug)
     ? requestedSlug
     : ranking.items[0]?.slug ?? null;
-  const detail = activeSlug
-    ? await loadOr404<SectorDetailResponse>(`/api/stock/sectors/${encodeURIComponent(activeSlug)}?window=${win}`, { signal: request.signal }).catch(() => null)
-    : null;
-  return cachedPage(60, { ranking, detail, activeSlug, signals });
+  let detail: SectorDetailResponse | null = null;
+  let detailError: string | null = null;
+  if (activeSlug) {
+    try {
+      detail = await apiGet<SectorDetailResponse>(`/api/stock/sectors/${encodeURIComponent(activeSlug)}?window=${win}`, { signal: request.signal });
+    } catch (error) {
+      if (request.signal.aborted) throw error;
+      detailError = (error as { status?: number }).status === 404 ? "暂无该项详情" : "板块详情加载失败，请重试";
+    }
+  }
+  return cachedPage(detailError ? 0 : 60, { ranking, detail, detailError, activeSlug, signals });
 }
 
 export function meta() {
@@ -41,19 +48,13 @@ export function meta() {
 const RANK_COLOR = ["text-rank-1", "text-rank-2", "text-rank-3"];
 
 export default function StockSectorsPage() {
-  const { ranking, detail: initialDetail, activeSlug: initialSlug, signals } = useLoaderData<typeof loader>();
+  const { ranking, detail, activeSlug: selectedSlug, signals, detailError } = useLoaderData<typeof loader>();
   const navigate = useNavigate();
+  const navigation = useNavigation();
+  const loadingDetail = navigation.location?.pathname === "/stock/sectors";
 
-  const [selectedSlug, setSelectedSlug] = useState<string | null>(initialSlug);
-  const [detail, setDetail] = useState<SectorDetailResponse | null>(initialDetail);
-  const [loadingDetail, setLoadingDetail] = useState(false);
   const [groupFilter, setGroupFilter] = useState<"all" | "同花顺行业" | "同花顺概念">("all");
   const [onlyResonance, setOnlyResonance] = useState(false);
-
-  useEffect(() => {
-    setSelectedSlug(initialSlug);
-    setDetail(initialDetail);
-  }, [initialSlug, initialDetail]);
 
   const resonanceCount = ranking.items.filter((i) => {
     const sig = signals?.sectorSignalsBySlug?.[i.slug];
@@ -78,15 +79,9 @@ export default function StockSectorsPage() {
     void navigate(`/stock/sectors?${qs.toString()}`);
   };
 
-  const selectSector = async (slug: string) => {
-    setSelectedSlug(slug);
-    setLoadingDetail(true);
-    try {
-      const res = await fetch(`/api/stock/sectors/${encodeURIComponent(slug)}?window=${ranking.window}`);
-      if (res.ok) setDetail((await res.json()) as SectorDetailResponse);
-    } finally {
-      setLoadingDetail(false);
-    }
+  const selectSector = (slug: string) => {
+    const qs = new URLSearchParams({ window: ranking.window, slug });
+    void navigate(`/stock/sectors?${qs}`, { preventScrollReset: true });
   };
 
   const winLabel = ranking.window === "7d" ? "近 7 天" : ranking.window === "30d" ? "近 30 天" : "今日";
@@ -222,7 +217,11 @@ export default function StockSectorsPage() {
 
           {/* 右：板块原文摘录证据 + 关联电报 + 关联个股 */}
           <aside className="rounded-card border border-line bg-surface shadow-[var(--shadow-card)] side:sticky side:top-6">
-            {!detail ? (
+            {loadingDetail ? (
+              <p role="status" className="p-4 text-ui-label text-ink-3">正在加载详情…</p>
+            ) : detailError ? (
+              <p role="alert" className="p-4 text-ui-label text-ink">{detailError}</p>
+            ) : !detail ? (
               <div className="p-8">
                 <EmptyState title="点击左侧板块查看溯源证据" />
               </div>
@@ -238,7 +237,7 @@ export default function StockSectorsPage() {
                   <Badge tone="accent">{winLabel} {detail.mentionCount} 次</Badge>
                 </div>
 
-                <div className={`space-y-4 p-4 ${loadingDetail ? "opacity-60" : ""}`}>
+                <div className="space-y-4 p-4">
                   {(() => {
                     const liveSig = detail.liveSignal ?? signals?.sectorSignalsBySlug?.[detail.sector.slug] ?? null;
                     if (!liveSig || (liveSig.mainNetYi === null && liveSig.hotStockCount === 0)) return null;

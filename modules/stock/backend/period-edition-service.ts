@@ -1,3 +1,4 @@
+import { acquireStockTaskLock } from "./stock-task-lock.ts";
 import { sql } from "@aihot/backend/db";
 import { addDays, beijingDate, beijingTime, isoWeekLabel, isoWeekRange, isValidDate, monthRange } from "@aihot/contracts/time";
 import { runStockChatJson } from "./llm.ts";
@@ -17,7 +18,6 @@ import type {
   WindDirection,
 } from "./types.ts";
 
-const generatingPeriods = new Set<string>();
 
 export class PeriodEditionConflictError extends Error {
   readonly code = "conflict";
@@ -89,10 +89,7 @@ export async function generatePeriodEdition(
   const range = periodRange(kind, periodKey);
   if (!range) throw new Error(`Invalid ${kind} key: ${periodKey}`);
   const lockId = `${kind}:${periodKey}`;
-  if (generatingPeriods.has(lockId)) {
-    throw new PeriodEditionConflictError(`${periodKey} 股市复盘${kind === "weekly" ? "周报" : "月报"}正在生成中，请勿重复提交`);
-  }
-  generatingPeriods.add(lockId);
+  const release = await acquireStockTaskLock(`period:${lockId}`, () => new PeriodEditionConflictError(`${periodKey} 股市复盘${kind === "weekly" ? "周报" : "月报"}正在生成中，请勿重复提交`));
 
   try {
     await ensureStandardSectors();
@@ -115,7 +112,7 @@ export async function generatePeriodEdition(
                wind_direction, risk_appetite_score, xwlb_divergence_direction, xwlb_divergence_score,
                market_snapshot_json, content_json
         FROM stock_daily_editions
-        WHERE report_date BETWEEN ${periodStart}::date AND ${periodEnd}::date
+        WHERE is_trading_day AND report_date BETWEEN ${periodStart}::date AND ${periodEnd}::date
         ORDER BY report_date ASC
       `,
       sql<{ report_date: string; market_mood: string; summary: string }[]>`
@@ -607,7 +604,7 @@ export async function generatePeriodEdition(
       updatedAt: saved.updated_at.toISOString(),
     };
   } finally {
-    generatingPeriods.delete(lockId);
+    await release();
   }
 }
 
@@ -752,15 +749,16 @@ export async function getPeriodEditionPage(kind: StockPeriodKind, keyOrLatest?: 
       SELECT to_char(report_date, 'YYYY-MM-DD') AS report_date, issue_number, title,
              wind_direction, risk_appetite_score, xwlb_divergence_direction, xwlb_divergence_score
       FROM stock_daily_editions
-      WHERE report_date BETWEEN ${row.period_start}::date AND ${row.period_end}::date
+      WHERE is_trading_day AND report_date BETWEEN ${row.period_start}::date AND ${row.period_end}::date
       ORDER BY report_date ASC
     `,
     sql<{ stocks_json: StockPick[] }[]>`
-      SELECT stocks_json
-      FROM stock_reports
-      WHERE report_date BETWEEN ${row.period_start}::date AND ${row.period_end}::date
+      SELECT report.stocks_json
+      FROM stock_reports report
+      WHERE report.report_date BETWEEN ${row.period_start}::date AND ${row.period_end}::date
+        AND NOT EXISTS (SELECT 1 FROM stock_daily_editions edition
+          WHERE edition.report_date = report.report_date AND NOT edition.is_trading_day)
       ORDER BY report_date DESC, CASE slot WHEN 'evening' THEN 0 WHEN 'post' THEN 1 WHEN 'mid' THEN 2 ELSE 3 END
-      LIMIT 12
     `,
   ]);
 
@@ -853,17 +851,21 @@ export async function getPeriodEditionPage(kind: StockPeriodKind, keyOrLatest?: 
 
 /** 定时任务自动补刊到期的股市复盘周报/月报（无数据则静默跳过，不报错刷告警）。 */
 export async function composeDueStockPeriodEdition(kind: StockPeriodKind, now = new Date()) {
-  const key = kind === "weekly" ? dueStockWeekly(now) : dueStockMonthly(now);
-  if (await hasPeriodEdition(kind, key)) return null;
-  const range = periodRange(kind, key);
-  if (!range) return null;
-  const [hasData] = await sql<{ cnt: number }[]>`
-    SELECT count(*)::int AS cnt
-    FROM stock_daily_editions
-    WHERE report_date BETWEEN ${range.start}::date AND ${range.end}::date
+  const due = kind === "weekly" ? dueStockWeekly(now) : dueStockMonthly(now);
+  const keyFormat = kind === "weekly" ? 'IYYY-"W"IW' : "YYYY-MM";
+  const [candidate] = await sql<{ period_key: string }[]>`
+    SELECT periods.period_key
+    FROM (
+      SELECT DISTINCT to_char(report_date, ${keyFormat}) AS period_key
+      FROM stock_daily_editions
+      WHERE is_trading_day AND report_date BETWEEN (${beijingDate(now)}::date - 90) AND ${beijingDate(now)}::date
+    ) periods
+    WHERE periods.period_key <= ${due}
+      AND NOT EXISTS (SELECT 1 FROM stock_period_editions e WHERE e.kind = ${kind} AND e.period_key = periods.period_key)
+    ORDER BY periods.period_key DESC
+    LIMIT 1
   `;
-  if (!hasData || hasData.cnt === 0) return null;
-  return generatePeriodEdition(kind, key, { generatedBy: "schedule" });
+  return candidate ? generatePeriodEdition(kind, candidate.period_key, { generatedBy: "schedule" }) : null;
 }
 
 /** 供外部消费的公开只读最新一期股市复盘周报/月报摘要。 */

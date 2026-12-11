@@ -997,7 +997,7 @@ export function TrackingDrawer({
 
               {shown.notes.length === 0 ? (
                 <div className="rounded-card border border-line bg-surface p-5 text-ui-label text-ink-4">
-                  已纳入长期跟踪池，等待下一交易时段（11:35 / 15:45 / 21:40）自动生成首条多维深度跟踪复盘。
+                  已纳入长期跟踪池，等待下一交易时段（11:35 / 21:40）自动生成首条多维深度跟踪复盘。
                 </div>
               ) : (
                 <div className="space-y-3.5">

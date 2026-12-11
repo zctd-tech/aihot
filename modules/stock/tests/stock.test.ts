@@ -6,6 +6,7 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { installModules } from "@aihot/backend/modules";
 import { buildApp } from "../../../apps/api/src/app.ts";
 import { stockServerModule } from "../server.ts";
+import { stub } from "../../../tests/setup.ts";
 import { makeClsSign } from "../backend/cls-fetcher.ts";
 import { isLegacyBseCode, marketFromCode, sanitizeStocks } from "../backend/code-validator.ts";
 import { computeDailyQuantBaseline } from "../backend/daily-divergence.ts";
@@ -32,16 +33,37 @@ import {
   listDistilledInsights,
   normalizeInsightConfidence,
   queryDecisionLogs,
+  recordDecisionLog,
+  syncDecisionOutcomesFromLedger,
 } from "../backend/investment-journal-service.ts";
+import { persistDistilledReviewInsights } from "../backend/review-insights-service.ts";
+import { acquireStockTaskLock } from "../backend/stock-task-lock.ts";
 import { getTrackingDashboardData, runLongTermTrackingUpdate } from "../backend/position-tracking-service.ts";
 import { dueStockMonthly, dueStockWeekly } from "../backend/period-edition-service.ts";
-import { generateEvidenceFrozenTradePlan, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
+import { evaluateStrongSellSignal, executeScheduledPlanSide, generateEvidenceFrozenTradePlan, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
+import { DailyEditionSchema } from "../backend/prompts.ts";
 import { evaluateCandidatesWithQwenJev, parseNoulBool, resolveSystemOneUrl } from "../backend/qwen-decision-client.ts";
 import { splitManualXwlbText } from "../backend/xwlb-fetcher.ts";
 import { shouldTriggerXwlbAnalysis } from "../backend/xwlb-service.ts";
+import { getQuantDashboardData } from "../backend/quant-console-service.ts";
 import { parseMarkdownBlocks, parseTableSeparator, splitTableRow, visibleCellLength } from "../web/components/markdown-parser.ts";
 
 before(async () => {
+  const dbPath = new URL(config.databaseUrl).pathname;
+  assert.match(dbPath, /_(test|ci)$/, `Refusing to run destructive test setup on non-test DB: ${dbPath}`);
+  await sql`TRUNCATE TABLE
+    stock_realized_trades,
+    stock_order_attempts,
+    stock_trading_positions,
+    stock_tracking_notes,
+    stock_tracking_watches,
+    stock_decision_logs,
+    stock_trade_plans,
+    stock_investment_reviews,
+    stock_prediction_ranks,
+    stock_model_versions,
+    stock_reports
+    RESTART IDENTITY CASCADE`;
   installModules([stockServerModule]);
   resetSectorSeedCache();
   await ensureStandardSectors();
@@ -504,7 +526,8 @@ test("quant and trading API endpoints enforce public read-only vs admin auth and
   const review = await generateDailyInvestmentReview({ reviewDate: "2026-11-25" });
   assert.equal(review.review_date, "2026-11-25");
   assert.ok(String(review.daily_review_md).length > 20);
-  assert.ok(String(review.insights_md).length > 20);
+  assert.equal(review.model_used, "deterministic-review-v1");
+  assert.deepEqual(review.lessons_json, []);
 
   const approved = await reviewTradePlan({ planId: plan.plan_id, decision: "APPROVED", reviewedBy: "admin:test", note: "ok" });
   assert.equal(approved?.status, "APPROVED");
@@ -544,6 +567,9 @@ test("quant and trading API endpoints enforce public read-only vs admin auth and
   assert.equal(openPlanRes.statusCode, 401);
   const openExecRes = await app.inject({ method: "POST", url: "/api/stock/open/execute", payload: { side: "BUY" } });
   assert.equal(openExecRes.statusCode, 401);
+
+  const openQuantRes = await app.inject({ method: "POST", url: "/api/stock/open/quant", payload: { mode: "sentiment" } });
+  assert.equal(openQuantRes.statusCode, 401);
 
   // Unauthenticated admin write endpoints MUST still return 401
   const unauthQuant = await app.inject({ method: "POST", url: "/api/stock/admin/quant/run", payload: { mode: "sentiment" } });
@@ -828,46 +854,49 @@ test("daily investment review distills & reinforces insights across days and fee
   await sql`DELETE FROM stock_review_insights`;
   await sql`DELETE FROM stock_investment_reviews WHERE review_date IN ('2026-11-26', '2026-11-27')`;
 
-  // Lazy backfill automatically distills existing historical reviews (2026-11-25) when library is empty
-  const backfilled = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
-  assert.ok(backfilled.length >= 2, `expected >= 2 backfilled insights from 2026-11-25, got ${backfilled.length}`);
-  assert.ok(backfilled.every((i) => i.reinforceCount === 1));
-  assert.ok(backfilled.every((i) => i.sourceDates.includes("2026-11-25")));
+  // A deterministic review does not seed investment rules.
+  assert.deepEqual(await listDistilledInsights({ status: "ACTIVE" }), []);
+  const historical = await generateDailyInvestmentReview({ reviewDate: "2026-11-26" });
+  assert.equal(historical.data_summary_json.totalEquity, null);
+  assert.equal(historical.data_summary_json.openPositionsCount, null);
+  assert.deepEqual(await listDistilledInsights({ status: "ACTIVE" }), []);
 
-  // Day 1 review (2026-11-26) reinforces existing insights across days
-  await generateDailyInvestmentReview({ reviewDate: "2026-11-26" });
-  const day1 = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
-  const l1AfterDay1 = day1.find((i) => i.title.includes("L1 仓位阀门"));
-  assert.ok(l1AfterDay1, "expected persisted L1 insight");
-  assert.equal(l1AfterDay1.reinforceCount, 2);
+  // A failed rerun cannot replace a prior model review.
+  await sql`UPDATE stock_investment_reviews
+    SET model_used = 'fixture-model', headline = '已归档的有效复盘正文'
+    WHERE review_date = '2026-11-26'`;
+  const retry = await generateDailyInvestmentReview({ reviewDate: "2026-11-26" });
+  assert.equal(retry.headline, "已归档的有效复盘正文");
 
-  // Same-day regeneration must be idempotent on reinforceCount
-  await generateDailyInvestmentReview({ reviewDate: "2026-11-26" });
-  const day1Repeat = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
-  const l1Repeat = day1Repeat.find((i) => i.insightKey === l1AfterDay1.insightKey);
-  assert.equal(l1Repeat?.reinforceCount, 2);
-
-  // Day 2 review (2026-11-27) reinforces matching insights again and increments reinforceCount + confidence
-  await generateDailyInvestmentReview({ reviewDate: "2026-11-27" });
+  const rules = [
+    { category: "仓位管理", title: "低温控制仓位", summary: "核对组合风险温度", actionRule: "使用盘面更新仓位上限" },
+    { category: "风控纪律", title: "核对风控拦截", summary: "按成交核对决策记录", actionRule: "保留订单与计划关联" },
+  ];
+  for (const reviewDate of ["2026-11-25", "2026-11-26", "2026-11-26", "2026-11-27"]) {
+    await persistDistilledReviewInsights({ reviewDate, insights: rules });
+  }
   const day2 = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
-  const reinforced = day2.find((i) => i.insightKey === l1AfterDay1.insightKey);
-  assert.ok(reinforced, "expected reinforced L1 insight");
-  assert.equal(reinforced.reinforceCount, 3);
-  assert.deepEqual(reinforced.sourceDates, ["2026-11-25", "2026-11-26", "2026-11-27"]);
-  assert.ok(reinforced.confidence > l1AfterDay1.confidence, "expected confidence to grow with new review date");
+  const reinforced = day2.find((i) => i.title === rules[0]!.title);
+  assert.equal(reinforced?.reinforceCount, 3);
+  assert.deepEqual(reinforced?.sourceDates, ["2026-11-25", "2026-11-26", "2026-11-27"]);
 
-  // Open verification trade plan must consume persisted review insights and update appliedCount
+  const [archived] = await persistDistilledReviewInsights({ reviewDate: "2026-11-25", insights: [
+    { category: "风控纪律", title: "已停用规则", summary: "历史材料", actionRule: "保留历史材料" },
+  ] });
+  await sql`UPDATE stock_review_insights SET status = 'ARCHIVED' WHERE insight_key = ${archived!.insightKey}`;
+  await persistDistilledReviewInsights({ reviewDate: "2026-11-29", insights: [
+    { insightKey: archived!.insightKey, category: "风控纪律", title: "已停用规则", summary: "候选更新", actionRule: "重新启用" },
+  ] });
+  const stayedArchived = (await listDistilledInsights({ status: "ALL" })).find((i) => i.insightKey === archived!.insightKey);
+  assert.equal(stayedArchived?.status, "ARCHIVED");
+  assert.equal(stayedArchived?.reinforceCount, 1);
+
+  // A fallback plan can read the library without claiming that a rule was executed.
   const plan = await generateEvidenceFrozenTradePlan({ businessDate: "2026-11-27", generatedBy: "open-arena" });
-  const audit = plan.risk_audit_json as {
-    appliedReviewInsights?: Array<{ insightKey: string; title: string }>;
-    reviewInsightNote?: string;
-  };
-  assert.ok(Array.isArray(audit.appliedReviewInsights) && audit.appliedReviewInsights.length >= 1, "expected open verification plan to apply distilled review insights");
-  assert.ok((audit.reviewInsightNote ?? "").length > 0, "expected reviewInsightNote on open verification plan");
-
+  const audit = plan.risk_audit_json as { appliedReviewInsights?: Array<{ insightKey: string }> };
+  assert.deepEqual(audit.appliedReviewInsights, []);
   const afterPlan = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
-  const applied = afterPlan.filter((i) => i.appliedCount >= 1 && i.lastAppliedDate === "2026-11-27");
-  assert.ok(applied.length >= 1, "expected appliedCount and lastAppliedDate recorded after open verification");
+  assert.ok(afterPlan.every((insight) => insight.appliedCount === 0));
 
   // Long-term tracking also captures distilledInsights in insightContext
   await runLongTermTrackingUpdate({ trackDate: "2026-11-27", attemptTag: "test:tracking-insights" });
@@ -1193,4 +1222,528 @@ test("stock markdown parser handles GFM tables, nested lists, blockquotes, and c
   assert.equal(parseTableSeparator("|---|---|---|", 2), null);
   assert.equal(visibleCellLength("**宝钢股份**"), 4);
   assert.equal(visibleCellLength("[详情](https://example.com)"), 2);
+});
+
+test("risk firewall hard-blocks new BUYs on low cash cushion, fee throttle, or existing exposure at macro cap", () => {
+  const lowCushion = evaluateTradePlanRisk({
+    businessDate: "2026-12-04",
+    macro: {
+      riskAppetiteScore: 60,
+      breakRate: 18,
+      dtCount: 2,
+      killSwitchActive: false,
+      currentExposurePct: 40,
+      cashCushionPct: 11.6,
+      feeToGrossRatio: 0.2,
+    },
+    candidates: [
+      { instrument: "SH600585", stockName: "海螺水泥", sectorName: "水泥", action: "BUY", targetWeightPct: 25 },
+      { instrument: "SZ002872", stockName: "天圣制药", sectorName: "医药", action: "SELL", targetWeightPct: 0 },
+      { instrument: "SH601800", stockName: "中国交建", sectorName: "基建", action: "HOLD", targetWeightPct: 25 },
+    ],
+  });
+  assert.ok(lowCushion.blockedInstruments.includes("SH600585"));
+  assert.ok(!lowCushion.blockedInstruments.includes("SH601800"));
+  assert.ok(lowCushion.events.some((e) => e.ruleCode === "CASH_CUSHION_BELOW_FLOOR"));
+
+  const feeThrottled = evaluateTradePlanRisk({
+    businessDate: "2026-12-04",
+    macro: {
+      riskAppetiteScore: 60,
+      breakRate: 18,
+      dtCount: 2,
+      killSwitchActive: false,
+      currentExposurePct: 20,
+      cashCushionPct: 80,
+      feeToGrossRatio: 13.2,
+    },
+    candidates: [
+      { instrument: "SH600585", stockName: "海螺水泥", sectorName: "水泥", action: "BUY", targetWeightPct: 25 },
+    ],
+  });
+  assert.ok(feeThrottled.blockedInstruments.includes("SH600585"));
+  assert.ok(feeThrottled.events.some((e) => e.ruleCode === "FEE_TO_GROSS_THROTTLE"));
+
+  const iceCapReached = evaluateTradePlanRisk({
+    businessDate: "2026-12-04",
+    macro: {
+      riskAppetiteScore: 10,
+      breakRate: 42.2,
+      dtCount: 57,
+      killSwitchActive: false,
+      currentExposurePct: 58,
+      cashCushionPct: 42,
+      feeToGrossRatio: 0.3,
+    },
+    candidates: [
+      { instrument: "SH600585", stockName: "海螺水泥", sectorName: "水泥", action: "BUY", targetWeightPct: 20 },
+    ],
+  });
+  assert.ok(iceCapReached.blockedInstruments.includes("SH600585"));
+  assert.ok(iceCapReached.events.some((e) => e.ruleCode === "EXISTING_EXPOSURE_AT_CAP"));
+});
+
+test("strong sell gate honors verified STRONG_SELL tracking despite top-5 quant rank and DailyEditionSchema accepts micro slice", () => {
+  const sellEval = evaluateStrongSellSignal({
+    instrument: "SZ002872",
+    rank: 5,
+    sentimentScore: -0.07,
+    pnlPct: -5.8,
+    riskFlags: [],
+    sectorMainNetYi: -2.5,
+    tracking: {
+      id: 1,
+      instrument: "SZ002872",
+      code: "002872",
+      stockName: "天圣制药",
+      sectorName: "医药生物",
+      status: "HOLDING",
+      entryDate: "2026-12-02",
+      entryTime: null,
+      entryPrice: 8.19,
+      entrySignalScore: 73,
+      entryThesis: "",
+      exitDate: null,
+      exitTime: null,
+      exitPrice: null,
+      exitSignalScore: null,
+      exitThesis: "",
+      lastPrice: 7.71,
+      sinceEntryPct: -5.86,
+      sinceExitPct: null,
+      latestStance: "STRONG_SELL",
+      latestSignalScore: 88,
+      latestSummary: "逻辑证伪且板块领跌",
+      lastTrackedDate: "2026-12-04",
+      trackingDays: 3,
+      trackUntilDate: null,
+      updatedAt: "2026-12-04T12:00:00Z",
+      notes: [],
+    },
+  });
+  assert.equal(sellEval.triggered, true);
+  assert.equal(sellEval.level, "STRONG_SELL");
+  assert.ok(sellEval.signalScore >= 85);
+
+  const parsed = DailyEditionSchema.parse({
+    title: "放量四千亿杀估值：白马防御接住指数",
+    subtitle: "冰点博弈下抱团消费，题材退潮",
+    lead_paragraph: "今日两市放量杀跌，近五千股下跌，白马防御接住指数，短线连板高标明显分歧退潮。",
+    style_verdict: {
+      headline: "白马防御接盘，高位题材兑现退潮",
+      taboo: "炸板率超40%，严禁追高连板与后排跟风",
+    },
+    market_wind: {
+      direction: "冰点博弈",
+      risk_appetite_score: 10,
+      capital_style: "白马抱团，题材兑现",
+      short_term_micro: {
+        ladder_summary: "最高3连板，晋级率11.2%，炸板率42.2%，前排一字卡位后排大量炸板。",
+        main_vs_branch: "算力老龙受异动压制进入分歧，量子仅为伴生支线且主力净流出。",
+        high_targets: [{ name: "格尔软件", code: "603232", status: "5天4板一字", note: "量子前排身位，但后排澄清压制纯度" }],
+      },
+    },
+    xwlb_divergence: { direction: "反向背离", score: -66 },
+    horizons: { short_term: {}, medium_term: {}, long_term: {} },
+  });
+  assert.equal(parsed.style_verdict?.headline, "白马防御接盘，高位题材兑现退潮");
+  assert.equal(parsed.market_wind.short_term_micro?.high_targets[0]?.name, "格尔软件");
+});
+
+
+test("scheduled buys use the latest plan across a long exchange closure and never fall through", async (t) => {
+  const instant = new Date("2026-10-09T14:05:00+08:00");
+  t.mock.timers.enable({ apis: ["Date"], now: instant });
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.hostname !== "www.szse.cn") return fetch(input, init);
+    const month = url.searchParams.get("month") === "2026-9" ? "09" : "10";
+    const length = month === "09" ? 30 : 31;
+    return Promise.resolve(Response.json({ data: Array.from({ length }, (_, i) => {
+      const day = i + 1;
+      return { jyrq: `2026-${month}-${String(day).padStart(2, "0")}`, jybz: month === "09" || day >= 9 ? 1 : 0 };
+    }) }));
+  });
+
+  await sql`INSERT INTO stock_trade_plans
+    (plan_id, business_date, evidence_hash, status, reviewed_by)
+    VALUES ('holiday-plan', '2026-09-30', 'e1', 'EXECUTING', 'system:open-paper-auto'),
+           ('obsolete-plan', '2026-09-29', 'e2', 'AUTO_APPROVED', 'system:open-paper-auto')`;
+  try {
+    const release = await acquireStockTaskLock("plan-execution:holiday-plan", () => new Error("unexpected conflict"));
+    try {
+      await assert.rejects(executeScheduledPlanSide("BUY"), TradePlanStateError);
+    } finally {
+      await release();
+    }
+
+    assert.equal((await executeScheduledPlanSide("BUY") as { reason?: string }).reason, "PLAN_NO_BUY_SIGNALS");
+    assert.equal((await executeScheduledPlanSide("BUY") as { reason?: string }).reason, "NO_APPROVED_CURRENT_PLAN");
+    const rows = await sql`SELECT plan_id, status FROM stock_trade_plans WHERE plan_id IN ('holiday-plan', 'obsolete-plan') ORDER BY plan_id`;
+    assert.deepEqual(rows.map((row) => row.status), ["COMPLETED", "AUTO_APPROVED"]);
+    assert.equal((await executeScheduledPlanSide("BUY", "2026-10-08") as { reason?: string }).reason, "TRADING_DAY_NOT_CONFIRMED");
+  } finally {
+    await sql`DELETE FROM stock_trade_plans WHERE plan_id IN ('holiday-plan', 'obsolete-plan')`;
+  }
+});
+
+test("FIFO attribution requires the order or plan ID and a matching action", async () => {
+  const instrument = "SH600123";
+  const common = { businessDate: "2026-11-18", instrument, reasoningMd: "测试", modelUsed: "fixture" };
+  await recordDecisionLog({ ...common, decisionKey: "ledger-buy", decisionType: "BUY_DECISION", action: "BUY", planId: "ledger-approved" });
+  await recordDecisionLog({ ...common, decisionKey: "ledger-hold", decisionType: "HOLD_DECISION", action: "HOLD" });
+  await recordDecisionLog({ ...common, decisionKey: "ledger-block", decisionType: "RISK_BLOCKED", action: "BUY", riskVerdict: "BLOCK" });
+  await recordDecisionLog({ ...common, decisionKey: "ledger-unrelated", decisionType: "BUY_DECISION", action: "BUY", planId: "ledger-unrelated" });
+  await sql`INSERT INTO stock_order_attempts
+    (client_order_id, plan_id, business_date, instrument, side, status, quantity, price)
+    VALUES ('ledger-buy-order', 'ledger-approved', '2026-11-18', ${instrument}, 'BUY', 'FILLED', 100, 10)`;
+  await sql`INSERT INTO stock_realized_trades
+    (trade_key, instrument, buy_order_id, sell_order_id, buy_date, sell_date, quantity, buy_price, sell_price,
+      cost_basis, sell_amount, gross_profit, net_profit, gross_return, net_return)
+    VALUES ('ledger-test', ${instrument}, 'ledger-buy-order', 'ledger-sell-order', '2026-11-18', '2026-11-19',
+      100, 10, 11, 1000, 1100, 100, 100, 0.1, 0.1)`;
+  try {
+    assert.equal(await syncDecisionOutcomesFromLedger(), 1);
+    const rows = await sql`SELECT outcome_status FROM stock_decision_logs WHERE instrument = ${instrument} ORDER BY decision_key`;
+    assert.deepEqual(rows.map((row) => row.outcome_status), ["PENDING", "WIN", "PENDING", "PENDING"]);
+    assert.equal(await syncDecisionOutcomesFromLedger(), 0);
+  } finally {
+    await sql`DELETE FROM stock_realized_trades WHERE trade_key = 'ledger-test'`;
+    await sql`DELETE FROM stock_order_attempts WHERE client_order_id = 'ledger-buy-order'`;
+    await sql`DELETE FROM stock_decision_logs WHERE instrument = ${instrument}`;
+  }
+});
+
+test("quant dashboard and trade plan pin only the latest model_version_id on the same prediction_date", async () => {
+  const tag = `mv_${Date.now()}`;
+  const [vOld] = await sql<{ id: string }[]>`
+    INSERT INTO stock_model_versions (model_id, artifact_hash, algorithm, feature_set, role_mode, ensemble_weight, contract_hash, created_at)
+    VALUES ('ENSEMBLE_FUSION', ${`${tag}_old`}, 'ContinuousRankEnsemble', 'LGB+XGB+LSTM', 'ACTIVE', 1.0, 'c_old', '2099-05-01T10:00:00Z'::timestamptz)
+    RETURNING id
+  `;
+  const [vNew] = await sql<{ id: string }[]>`
+    INSERT INTO stock_model_versions (model_id, artifact_hash, algorithm, feature_set, role_mode, ensemble_weight, contract_hash, created_at)
+    VALUES ('ENSEMBLE_FUSION', ${`${tag}_new`}, 'ContinuousRankEnsemble', 'LGB+XGB+LSTM', 'ACTIVE', 1.0, 'c_new', '2099-05-01T18:00:00Z'::timestamptz)
+    RETURNING id
+  `;
+  const oldId = Number(vOld!.id);
+  const newId = Number(vNew!.id);
+
+  await sql`
+    INSERT INTO stock_prediction_ranks (
+      model_version_id, model_id, prediction_date, execution_date, instrument,
+      stock_name, rank, score, expected_return, up_prob, downside_quantile, sentiment_score, sector_name, meta_json
+    )
+    VALUES
+      (${oldId}, 'ENSEMBLE_FUSION', '2099-05-01', '2099-05-02', 'SH600519', '贵州茅台', 1, 0.99, 0.02, 0.65, -0.02, 0.3, '白酒', '{}'::jsonb),
+      (${oldId}, 'ENSEMBLE_FUSION', '2099-05-01', '2099-05-02', 'SZ000333', '美的集团', 20, 0.11, -0.01, 0.41, -0.05, -0.1, '白色家电', '{}'::jsonb),
+      (${newId}, 'ENSEMBLE_FUSION', '2099-05-01', '2099-05-02', 'SH600519', '贵州茅台', 20, 0.11, -0.01, 0.41, -0.05, -0.1, '白酒', '{}'::jsonb),
+      (${newId}, 'ENSEMBLE_FUSION', '2099-05-01', '2099-05-02', 'SZ000333', '美的集团', 1, 0.99, 0.02, 0.65, -0.02, 0.3, '白色家电', '{}'::jsonb)
+  `;
+
+  try {
+    const dash = await getQuantDashboardData();
+    assert.equal(dash.predictionDate, "2099-05-01");
+    assert.equal(dash.rankings.length, 2);
+    assert.equal(dash.rankings[0]?.instrument, "SZ000333");
+    assert.equal(dash.rankings[0]?.rank, 1);
+    assert.equal(dash.rankings[1]?.instrument, "SH600519");
+    assert.equal(dash.rankings[1]?.rank, 20);
+
+    const plan = await generateEvidenceFrozenTradePlan({ businessDate: "2099-05-01", generatedBy: "open-arena" });
+    const [planRow] = await sql<{ model_version_id: string; evidence_json: { modelVersionId?: number; topCandidates?: Array<{ instrument: string; rank: number }> } }[]>`
+      SELECT model_version_id, evidence_json FROM stock_trade_plans WHERE plan_id = ${plan.plan_id}
+    `;
+    assert.equal(Number(planRow?.model_version_id), newId);
+    assert.equal(planRow?.evidence_json?.modelVersionId, newId);
+    assert.equal(planRow?.evidence_json?.topCandidates?.length, 2);
+    assert.equal(planRow?.evidence_json?.topCandidates?.[0]?.instrument, "SZ000333");
+    assert.equal(planRow?.evidence_json?.topCandidates?.[0]?.rank, 1);
+    assert.equal(planRow?.evidence_json?.topCandidates?.[1]?.instrument, "SH600519");
+    assert.equal(planRow?.evidence_json?.topCandidates?.[1]?.rank, 20);
+  } finally {
+    await sql`DELETE FROM stock_decision_logs WHERE business_date = '2099-05-01'`;
+    await sql`DELETE FROM stock_trade_plans WHERE business_date = '2099-05-01'`;
+    await sql`DELETE FROM stock_prediction_ranks WHERE model_version_id IN (${oldId}, ${newId})`;
+    await sql`DELETE FROM stock_model_versions WHERE id IN (${oldId}, ${newId})`;
+  }
+});
+
+test("FIFO attribution supports legacy NULL plan_id orders without touching RISK_BLOCKED or HOLD_DECISION", async () => {
+  const instrument = "SH600050";
+  const businessDate = "2099-04-01";
+  const sellDate = "2099-04-02";
+  await recordDecisionLog({
+    businessDate,
+    instrument,
+    stockName: "中国联通",
+    decisionKey: "legacy-buy-older",
+    decisionType: "BUY_DECISION",
+    action: "BUY",
+    planId: "legacy-plan-old",
+    riskVerdict: "CAP",
+    reasoningMd: "旧版计划买入",
+    modelUsed: "fixture",
+  });
+  await recordDecisionLog({
+    businessDate,
+    instrument,
+    stockName: "中国联通",
+    decisionKey: "legacy-buy-latest",
+    decisionType: "BUY_DECISION",
+    action: "BUY",
+    planId: "legacy-plan-new",
+    riskVerdict: "ALLOW",
+    reasoningMd: "同日重生成计划买入",
+    modelUsed: "fixture",
+  });
+  await recordDecisionLog({
+    businessDate,
+    instrument,
+    stockName: "中国联通",
+    decisionKey: "legacy-hold",
+    decisionType: "HOLD_DECISION",
+    action: "HOLD",
+    planId: "legacy-plan-new",
+    reasoningMd: "持仓保留",
+    modelUsed: "fixture",
+  });
+  await recordDecisionLog({
+    businessDate,
+    instrument,
+    stockName: "中国联通",
+    decisionKey: "legacy-block",
+    decisionType: "RISK_BLOCKED",
+    action: "RISK_BLOCKED",
+    planId: "legacy-plan-new",
+    riskVerdict: "BLOCK",
+    reasoningMd: "风控拦截",
+    modelUsed: "fixture",
+  });
+
+  await sql`
+    INSERT INTO stock_order_attempts (client_order_id, plan_id, business_date, instrument, side, status, quantity, filled_quantity, price)
+    VALUES ('legacy-null-plan-buy', NULL, ${businessDate}::date, ${instrument}, 'BUY', 'FILLED', 100, 100, 5.0)
+  `;
+  await sql`
+    INSERT INTO stock_realized_trades (
+      trade_key, instrument, buy_order_id, sell_order_id, buy_date, sell_date, quantity, buy_price, sell_price,
+      buy_fee, sell_fee, cost_basis, sell_amount, gross_profit, net_profit, gross_return, net_return
+    )
+    VALUES (
+      'legacy-null-plan-trade', ${instrument}, 'legacy-null-plan-buy', 'legacy-null-plan-sell', ${businessDate}::date, ${sellDate}::date,
+      100, 5.0, 4.9, 5.0, 5.0, 500.0, 490.0, -10.0, -20.0, -0.02, -0.04
+    )
+  `;
+
+  try {
+    assert.equal(await syncDecisionOutcomesFromLedger(), 1);
+    const rows = await sql<{ decision_key: string; outcome_status: string; realized_return: number | null }[]>`
+      SELECT decision_key, outcome_status, realized_return
+      FROM stock_decision_logs
+      WHERE business_date = ${businessDate}::date AND instrument = ${instrument}
+      ORDER BY decision_key ASC
+    `;
+    const byKey = new Map(rows.map((r) => [r.decision_key, r]));
+    assert.equal(byKey.get("legacy-buy-latest")?.outcome_status, "LOSS");
+    assert.ok(Math.abs(Number(byKey.get("legacy-buy-latest")?.realized_return) - (-20 / 505)) < 1e-6);
+    assert.equal(byKey.get("legacy-buy-older")?.outcome_status, "PENDING");
+    assert.equal(byKey.get("legacy-hold")?.outcome_status, "PENDING");
+    assert.equal(byKey.get("legacy-hold")?.realized_return, null);
+    assert.equal(byKey.get("legacy-block")?.outcome_status, "PENDING");
+    assert.equal(byKey.get("legacy-block")?.realized_return, null);
+  } finally {
+    await sql`DELETE FROM stock_realized_trades WHERE trade_key = 'legacy-null-plan-trade'`;
+    await sql`DELETE FROM stock_order_attempts WHERE client_order_id = 'legacy-null-plan-buy'`;
+    await sql`DELETE FROM stock_decision_logs WHERE business_date = ${businessDate}::date AND instrument = ${instrument}`;
+  }
+});
+
+
+test("plan weighs retained positions first and allows a buy funded by a morning sale", () => {
+  const buy = { instrument: "SH600002", stockName: "新持仓", sectorName: "银行", action: "BUY" as const, targetWeightPct: 30 };
+  const sell = { instrument: "SH600001", stockName: "退出", sectorName: "制造", action: "SELL" as const, targetWeightPct: 0 };
+  const hold = { instrument: "SH600003", stockName: "继续持有", sectorName: "银行", action: "HOLD" as const, targetWeightPct: 0 };
+  const options = {
+    businessDate: "2026-12-07",
+    macro: { riskAppetiteScore: 60, breakRate: 10, dtCount: 5, killSwitchActive: false, currentExposurePct: 90, cashCushionPct: 10 },
+    positions: [
+      { instrument: sell.instrument, sectorName: sell.sectorName, weightPct: 50, projectedSaleFeePct: 0.1 },
+      { instrument: hold.instrument, sectorName: hold.sectorName, weightPct: 40, projectedSaleFeePct: 0.1 },
+    ],
+  };
+  for (const candidates of [[buy, hold, sell], [sell, hold, buy]]) {
+    const risk = evaluateTradePlanRisk({ ...options, candidates });
+    assert.equal(risk.macroMaxExposurePct, 85);
+    assert.equal(risk.cappedWeights[hold.instrument], 40);
+    assert.equal(risk.cappedWeights[buy.instrument], 9.9);
+  }
+  assert.ok(evaluateTradePlanRisk({ ...options, candidates: [buy, hold] }).blockedInstruments.includes(buy.instrument));
+});
+
+test("journal and trading console share net FIFO outcomes without counting repeated lots as trades", async () => {
+  const { getPaperLedgerSummary } = await import("../backend/paper-ledger-summary.ts");
+  const day = "2026-11-10";
+  await sql`INSERT INTO stock_realized_trades
+    (trade_key, instrument, buy_order_id, sell_order_id, buy_date, sell_date, quantity, buy_price, sell_price,
+      cost_basis, sell_amount, gross_profit, net_profit, gross_return, net_return)
+    VALUES ('split-1', 'SH600004', 'lot-a', 'sell-fifo-fixture', '2026-11-09', ${day}, 100, 10, 10.1,
+      1000, 1010, 10, 6, 0.01, 0.006),
+    ('split-2', 'SH600004', 'lot-b', 'sell-fifo-fixture', '2026-11-09', ${day}, 100, 10, 10.01,
+      1000, 1001, 1, -8, 0.001, -0.008)`;
+  try {
+    const totals = await getPaperLedgerSummary(day, true);
+    assert.equal(totals.closedTrades, 1);
+    assert.equal(totals.wins, 0);
+    assert.equal(totals.losses, 1);
+    assert.equal(totals.netProfit, -2);
+  } finally {
+    await sql`DELETE FROM stock_realized_trades WHERE sell_order_id = 'sell-fifo-fixture'`;
+  }
+});
+
+test("archived signals are returned for the original date and slot", async () => {
+  const { getReportMarketSignals } = await import("../backend/market-signals-fetcher.ts");
+  const date = "2026-11-10";
+  const archived = { date, sentiment: { ztCount: 0, dtCount: 51, breakRate: 48 }, degraded: false };
+  await sql`INSERT INTO stock_market_signal_snapshots (signal_date, scope, snapshot_json, captured_at)
+    VALUES (${date}, 'daily', ${sql.json(archived)}, '2026-11-10T16:00:00+08:00')`;
+  try {
+    assert.deepEqual(await getReportMarketSignals(date, "daily"), archived);
+    assert.equal(await getReportMarketSignals(date, "mid"), null);
+  } finally {
+    await sql`DELETE FROM stock_market_signal_snapshots WHERE signal_date = ${date}`;
+  }
+});
+
+
+test("scheduled investment review waits for this session's edition and quantitative ranks", async () => {
+  const { generateScheduledInvestmentReview, getInvestmentReviewSourceVersion } =
+    await import("../backend/investment-journal-service.ts");
+  const date = "2026-11-12";
+  assert.equal(await generateScheduledInvestmentReview(date), null);
+  await sql`INSERT INTO stock_daily_editions (report_date, issue_number, title)
+    VALUES (${date}, 74001, '本日测试日报')`;
+  try {
+    assert.equal(await generateScheduledInvestmentReview(date), null);
+    const [version] = await sql`INSERT INTO stock_model_versions
+      (model_id, algorithm, feature_set, artifact_hash, contract_hash)
+      VALUES ('ENSEMBLE_FUSION', 'fixture', 'fixture', 'review-ready-fixture', 'fixture') RETURNING id`;
+    try {
+      await sql`INSERT INTO stock_prediction_ranks (model_version_id, model_id, prediction_date, execution_date, instrument, rank, score)
+        VALUES (${version!.id}, 'ENSEMBLE_FUSION', ${date}, '2026-11-13', 'SH600004', 1, 0.8)`;
+      const initial = await getInvestmentReviewSourceVersion(date);
+      assert.equal(typeof initial, "string");
+      await sql`UPDATE stock_prediction_ranks SET stock_name = '重排后的标的'
+        WHERE model_version_id = ${version!.id}`;
+      const refreshed = await getInvestmentReviewSourceVersion(date);
+      assert.notEqual(refreshed, initial);
+      assert.equal(await getInvestmentReviewSourceVersion(date), refreshed);
+      await sql`UPDATE stock_daily_editions SET is_trading_day = false WHERE report_date = ${date}`;
+      assert.equal(await generateScheduledInvestmentReview(date), null);
+    } finally {
+      await sql`DELETE FROM stock_model_versions WHERE artifact_hash = 'review-ready-fixture'`;
+    }
+  } finally {
+    await sql`DELETE FROM stock_daily_editions WHERE report_date = ${date}`;
+  }
+});
+test("quant dashboard retains the rolling report audit after newer model backtests", async () => {
+  const auditId = "aihot_reports_t1_audit_latest";
+  await sql`INSERT INTO stock_backtest_runs (backtest_id, source_kind, model_id, strategy_name, initial_cash, created_at)
+    VALUES (${auditId}, 'AIHOT_REPORT', 'AIHOT_LLM_PICKS', 'fixture audit', 1000, '2000-01-01')`;
+  try {
+    await sql`INSERT INTO stock_backtest_runs (backtest_id, source_kind, model_id, strategy_name, initial_cash, created_at)
+      SELECT 'fixture-review-model-run-' || i::text, 'QUANT_MODEL', 'ENSEMBLE_FUSION', 'fixture model', 1000,
+             now() + i * interval '1 second'
+      FROM generate_series(1, 12) i`;
+    const dash = await getQuantDashboardData();
+    assert.ok(dash.backtests.some((run) => run.backtestId === auditId));
+  } finally {
+    await sql`DELETE FROM stock_backtest_runs WHERE backtest_id = ${auditId} OR backtest_id LIKE 'fixture-review-model-run-%'`;
+  }
+});
+
+
+test("investment journal uses dated evidence and rejects internal fields in model copy", async (t) => {
+  const date = "2026-10-13";
+  await sql`INSERT INTO stock_realized_trades
+    (trade_key, instrument, stock_name, buy_order_id, sell_order_id, buy_date, sell_date, quantity,
+      buy_price, sell_price, buy_fee, sell_fee, cost_basis, sell_amount, gross_profit, net_profit,
+      gross_return, net_return)
+    VALUES ('review-old-trade', 'SH600050', '中国联通', 'review-buy-old', 'review-sell-old', '2026-10-09',
+      '2026-10-12', 100, 5, 5.2, 2, 5, 500, 520, 20, 13, 0.04, 0.026),
+    ('review-day-trade', 'SH600004', '白云机场', 'review-buy-day', 'review-sell-day', '2026-10-12',
+      ${date}, 100, 10, 10.03, 2, 5, 1000, 1003, 3, -4, 0.003, -0.004)`;
+  const [watch] = await sql`INSERT INTO stock_tracking_watches (instrument, stock_name, status)
+    VALUES ('SH600004', '白云机场', 'POST_SELL') RETURNING id`;
+  await sql`INSERT INTO stock_tracking_notes
+    (watch_id, instrument, track_date, phase, change_since_exit_pct, analysis_md, updated_at)
+    VALUES (${watch!.id}, 'SH600004', ${date}, 'POST_SELL', 0, '复盘日存档依据', '2026-10-13 21:00:00+08'),
+    (${watch!.id}, 'SH600004', '2026-10-14', 'POST_SELL', 4, '未来跟踪，不能进入复盘', '2026-10-14 21:00:00+08')`;
+
+  const body = {
+    headline: "白云机场扣费后由盈转亏",
+    daily_review_md: "## 今天发生了什么\n白云机场卖出结算后净亏 4 元。\n## 最值得复盘的决定\n核对该笔卖单的实际费用。",
+    insights_md: "价差较薄时逐笔对照成交回执和结算单，验证扣除买卖费用后是否仍有收益。",
+  };
+  const prompts: string[] = [];
+  let nextResponse: unknown = { ...body, daily_review_md: "历史字段 totalEquity 为 null，不能这样发布。" };
+  const provider = await stub((_hit, req) => {
+    prompts.push(JSON.parse(req.body).messages.find((m: { role: string }) => m.role === "user").content);
+    const response = prompts.at(-1)?.includes("【上一步已生成")
+      ? {
+        lessons: [{ tag: "执行", title: "保留一次观察", detail: "结算账本显示扣费后由盈转亏。" }],
+        distilled_insights: [{
+          category: "执行", title: "核对结算差额", summary: "逐笔核查买卖费用和净盈亏。",
+          action_rule: "对照回执和账单逐笔核对费用。",
+        }],
+        next_day_focus: ["对照成交回执和结算单，逐笔核对差额。"],
+      }
+      : nextResponse;
+    return { choices: [{ message: { content: JSON.stringify(response) } }] };
+  });
+  const env = {
+    STOCK_REVIEW_MODEL: "default",
+    LLM_BASE_URL: `${provider.url}/v1`,
+    LLM_API_KEY: "test-review-key",
+    LLM_MODEL: "test-review-model",
+  };
+  const beforeEnv = Object.entries(env).map(([key]) => [key, process.env[key]] as const);
+  t.after(async () => {
+    for (const [key, value] of beforeEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await provider.close();
+  });
+  Object.assign(process.env, env);
+  t.mock.property(config, "modelCallsEnabled", true);
+
+  const fallback = await generateDailyInvestmentReview({ reviewDate: date, attemptTag: "review-reject-placeholder" });
+  assert.match(fallback.daily_review_md, /当日模拟盘1 笔卖单结算[^\n]+净盈亏 -4.00 元/);
+  assert.match(fallback.daily_review_md, /累计2 笔卖单结算[^\n]+净盈亏 9.00 元/);
+  assert.doesNotMatch(fallback.daily_review_md, /\bnull\b|totalEquity/);
+  assert.match(prompts[0]!, /白云机场[^\n]+毛盈亏 3.00 元[^\n]+净盈亏 -4.00 元/);
+  assert.match(prompts[0]!, /复盘日存档依据/);
+  assert.match(prompts[0]!, /当日盘后量化模型排名缺失/);
+  assert.doesNotMatch(prompts[0]!, /未来跟踪|\bnull\b|totalEquity/);
+  assert.deepEqual(await listDistilledInsights({ status: "ACTIVE" }).then((items) =>
+    items.filter((item) => item.sourceDates.includes(date))), []);
+
+  await sql`UPDATE stock_investment_reviews SET data_summary_json = data_summary_json
+    || '{"totalEquity":1025, "availableCash":525, "openPositionsCount":1}'::jsonb
+    WHERE review_date = ${date}::date`;
+  nextResponse = body;
+  const accepted = await generateDailyInvestmentReview({ reviewDate: date, attemptTag: "review-accept-chinese" });
+  assert.equal(accepted.daily_review_md, body.daily_review_md);
+  assert.equal(accepted.insights_md, body.insights_md);
+  assert.equal(accepted.data_summary_json.modelInsightsComplete, true);
+  assert.equal(accepted.data_summary_json.totalEquity, 1025);
+  assert.match(prompts[1]!, /当日模拟盘账户快照：总权益 1025.00 元，可用资金 525.00 元，持仓 1 只/);
+  assert.equal(accepted.lessons_json.length, 1);
+  assert.deepEqual(await listDistilledInsights({ status: "ACTIVE" }).then((items) =>
+    items.filter((item) => item.sourceDates.includes(date))), []);
+  assert.equal(DailyReviewInsightsSchema.safeParse({ next_day_focus: ["核对 totalFees=null 的记录"] }).success, false);
 });
