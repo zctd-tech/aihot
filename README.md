@@ -1,187 +1,190 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png">
-    <img src="docs/assets/banner-light.png" alt="AIHOT：每个行业，都可以有自己的 AIHOT。很多条信源流进中间的精选，再分给法律、人力资源、金融等各个行业" width="100%">
-  </picture>
-</p>
+# 观澜（zctd-tech/aihot）
 
-<p align="center">
+<p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-176b75?style=flat-square" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Node.js-24-176b75?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js 24">
+  <img src="https://img.shields.io/badge/Node.js-%E2%89%A524.22-176b75?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 24.22">
   <img src="https://img.shields.io/badge/PostgreSQL-17-176b75?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL 17">
+  <img src="https://img.shields.io/badge/Python-%E2%89%A53.11-176b75?style=flat-square&logo=python&logoColor=white" alt="Python >= 3.11">
   <img src="https://img.shields.io/badge/Docker-Compose-176b75?style=flat-square&logo=docker&logoColor=white" alt="Docker Compose">
-  <a href="https://aihot.news"><img src="https://img.shields.io/badge/%E7%BA%BF%E4%B8%8A%E5%8E%9F%E7%AB%99-aihot.news-202a30?style=flat-square" alt="线上原站 aihot.news"></a>
 </p>
 
-<p align="center">
-  <b>一个自己找热点、自己写日报的网站框架。</b><br>
-  把信源换成你的，把精选标准换成你的 KnowHow，它就是你的行业热点站。
-</p>
+**观澜**是一个聚合 **A 股投研情报与量化验证**、**AI 行业观察** 与 **独立开发者观察** 的多模块情报站点与自动化研究平台，基于开源热点引擎 [AIHOT](https://github.com/KKKKhazix/AIHOT) 构建并持续扩展。
 
-<p align="center">
-  <b>简体中文</b> · <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a>
-</p>
+---
 
-<p align="center">
-  <a href="#跑起来">跑起来</a> ·
-  <a href="docs/customize.md">改成你的行业</a> ·
-  <a href="#它是怎么工作的">它是怎么工作的</a> ·
-  <a href="#文档">文档</a> ·
-  <a href="https://github.com/KKKKhazix/AIHOT/discussions">社区交流</a>
-</p>
+## 核心能力与模块
 
-<br>
+当前站点通过 [`site/modules/`](site/modules/index.ts) 装配了 `stock` 与 `indie` 两个业务模块，并与核心 AI 热点引擎协同运行：
 
-## 这是什么
+### 1. A 股情报与量化闭环（[`modules/stock`](modules/stock/)）
 
-[AIHOT](https://aihot.news) 是我做的一个 AI 热点网站。它每天从一批信源里收资料，用大模型先筛一遍、再独立打两次分，挑出真正值得看的，写成中文标题和摘要；把不同来源说的同一件事聚成一个事件，按有多少人在说排出热点；每天早上出一份日报。
+围绕 A 股盘前、盘中、盘后与晚间研判全周期打造的数据采集、信号融合、量化回测与模拟执行系统：
 
-这个仓库是它的引擎和框架：网站、后台、精选流程、聚簇和热度算法，**所有提示词的原文和入选门槛**，都在这里。
-
-## 为什么开源
-
-这半年，很多做法律、做 HR、做金融、做贵金属的朋友问我，能不能也给他们的行业做一个。
-
-我做不了。我不懂你们的行业，不知道哪些信源有用，也不知道什么样的消息，对你们来说才叫热点。
-
-但你们懂。
-
-既然我没办法满足所有人，那就把火种交到大家自己手上。
-
-## 说在前面
-
-- **我不是专业的开发者。** 我是设计师出身，半年前还看不太懂代码。这套代码是我和 AI 一起重写的，比以前干净了很多，但一定还有写得不好的地方。发现问题欢迎提 Issue，我不一定能很快回复，先说声抱歉。
-- **这是 AIHOT 的引擎。** 它和 AIHOT 线上跑的是同一份引擎代码，同步时直接从线上导出，不是精心打磨的通用框架。以后 AIHOT 的更新，我会尽量同步过来，但没法保证每一次都同步。模型榜、Codex 重置监控、主题页的大事记这些只对 AI 行业有意义的功能，可安装的 Agent Skill 文件，以及 AIHOT 自己的运营工具，只留在 AIHOT 上；开源版给 Agent 的入口是 MCP 和站点上的 `/agent` 页面。
-- **里面没有 AIHOT 的信源名单和运营数据。** 仓库带了 18 个公开的海外 AI 资讯源做示范，够你跑起来看效果；真正的信源，要换成你自己行业的。
-- **请不要用 AIHOT 的名字和 Logo。** 换上你自己的名字，它就是你的站。
-
-## 它是怎么工作的
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-dark.png">
-  <img src="docs/assets/how-light.png" alt="六步：采集、预筛、两次评分、写作、聚簇、热点与成刊" width="100%">
-</picture>
-
-一条资料从信源进来，先判重，再预筛；可能重要的独立打两次分，写好中文标题和摘要，和别的报道聚成事件，算进热度。X 帖子没有正文或只有链接时，保留原帖的链接和图片，不调用写作或翻译模型。分数过了门槛、又不是精选里已有新闻的重复，才进精选；日报按规则编出当天要闻，周报、月报再从日报里汇编。每一步的提示词都在 [`industry/prompts/`](industry/prompts/)，改标准不用改代码。详见 [精选与校准](docs/selection.md)。
-
-### 聚簇与热点
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cluster-dark.png">
-  <img src="docs/assets/cluster-light.png" alt="五个来源的报道聚成一个事件，事件进入当前热点榜" width="100%">
-</picture>
-
-同一件事，官网发一篇、媒体转十篇、X 上吵一天，读者只需要看到一次。AIHOT 把它们聚成一个**事件**：先用标题摘要的向量（没配向量服务时比文字重合度）在最近两周里找候选，再让模型判断是同一件事、后续进展，还是两件事；拿不准的合并，写入前再让模型复核一遍（复核可以单独换一家模型，设 `GROUP_REVIEW_MODEL`）。
-
-**热度**按事件算，不按文章算：48 小时内，每个独立来源只算一次，24 小时减半。重复抓取不会多算，一家媒体发十篇也只算一次，所以排在前面的，是真正有很多人在说的事。
-
-### 速度
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perf-dark.png">
-  <img src="docs/assets/perf-light.png" alt="AIHOT 线上实测：页面中位数 10 毫秒，95% 在 50 毫秒内；接口中位数 6 毫秒，95% 在 12 毫秒内；文章页 95% 在 14 毫秒内" width="100%">
-</picture>
-
-## 你会得到什么
-
-| | |
+| 页面路由 | 功能说明 |
 |---|---|
-| **六种信源** | RSS、网页列表、JSON 接口、X 账号、微信公众号，以及你自己脚本推送进来的内容。信源分三级（官方一手、官方账号与准官方、媒体与个人），各级入选门槛不同；抓取频率按产出自动调整 |
-| **精选** | 预筛，同一份评分标准独立打两次分，再按信源分级的门槛决定入选；同一条新闻只占一条，换个说法的重复不进。提示词和门槛全部公开，全部可以改；用你自己标注的样本在 SelectBench 里校准 |
-| **写作** | 中文标题、答案先行的摘要、推荐理由，外文全文翻译；分类、标签和新闻事实单独抽取；防止模型把原文没提到的公司写进标题 |
-| **聚簇** | 不同来源报道的同一件事聚成一个事件，后续进展挂在同一个事件下，事件页有综述；进展和报道时间线可一起切换“最新在前”或“最早在前”；人工改过的归属不会被覆盖 |
-| **热点** | 按事件算热度：独立来源越多越靠前，X 上的讨论也算进来；和 6 小时前比，涨得快的标上升，新出现的标“新” |
-| **日报、周报、月报** | 每天出日报（默认 08:00），按规则编出当天要闻：一件事一条，报过的事只在有新进展时跟进，不调模型。每周一出周报、每月 1 日出月报（默认 10:00、10:30），从日报里汇编，模型只写总述和栏目导读。几点出刊在 `site/site.ts` 的 `EDITION_TIMES` 里改 |
-| **主题与搜索** | 公司、方向、内容形态三类主题页；标题摘要搜索和全文相关搜索 |
-| **阅读设置** | 深浅色外观、网站默认字体或浏览器默认字体；收藏和阅读设置只保存在本机，可以导出、导入备份 |
-| **给 Agent 用** | RSS（精选、全部、全文、日报、周报、月报）、公开 API、MCP、Agent Markdown、`llms.txt`，同一份内容给人看也给 Agent 用 |
-| **后台** | 信源管理与试抓、内容诊断与人工评分更正、精选评测、每一步单独换模型、付费服务的预算熔断、运行记录与告警 |
+| `/`、`/stock` | **投资洞察**：大盘指数、市场信号、板块热度与核心结论总览 |
+| `/stock/daily`、`/stock/weekly`、`/stock/monthly` | **股市复盘**：日报 / 周报 / 月报，含跨日关联、股市风向、联播偏离度与短中长三周期策略 |
+| `/stock/quant` | **量化回测**：Python 量化侧车（[`modules/stock/quant`](modules/stock/quant/)，`aihot-quant` CLI）驱动的数据湖、情绪校准、LightGBM + Ranking-LSTM 集成排序与 T+1 回测控制台 |
+| `/stock/trading` | **开放验证**：基于冻结证据的交易计划生成、决策模型二元门禁（`stockJevGate`）、`L1–L4` 四层风控与可审计模拟盘撮合（含公司行动处理） |
+| `/stock/journal` | **投资心得**：每日投资复盘、决策档案归档、盈亏归因与提炼规则（Review Insights） |
+| `/stock/telegraph` | **实时电报**：财联社电报分钟级轮询与 AI 预解读 / 按需流式解析 |
+| `/stock/sectors` | **投资板块**：同花顺标准板块同步、实体映射与提及热度追踪 |
+| `/stock/xwlb` | **新闻联播**：晚间联播采集、逐条板块映射、政策洞察与市场偏离度评估 |
 
-## 看一眼
+### 2. AI 行业观察（核心引擎）
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/shots-dark.png">
-  <img src="docs/assets/shots-light.png" alt="首页的每日精选，关于页的信源河" width="100%">
-</picture>
+继承并持续维护核心情报引擎能力（提示词与门槛位于 [`industry/`](industry/)）：
 
-<p align="center"><sub>截图来自用示范信源跑起来的本地站，站名是默认的 MyHOT。</sub></p>
+| 页面路由 | 功能说明 |
+|---|---|
+| `/featured` | **AI 精选**：预筛 + 双次独立打分 + 跨源去重后的高信噪比资讯 |
+| `/all` | **全部收录**：按分类、时间、关键词筛选与全文检索 |
+| `/hot`、`/story/:publicId` | **事件热点**：跨信源聚簇成事件，按 48h 独立来源与 24h 衰减计算热度，保留完整时间线 |
+| `/daily`、`/weekly`、`/monthly` | **行业刊物**：每日 `08:00` 日报、每周一 `10:00` 周报、每月 1 日 `10:30` 月报 |
+| `/topics` | **主题聚合**：围绕公司与模型、技术方向、内容形态聚合的专题页 |
 
-## 跑起来
+### 3. 独立开发者观察（[`modules/indie`](modules/indie/)）
 
-想创建自己的独立站点，可以先点 [Use this template](https://github.com/KKKKhazix/AIHOT/generate)，再克隆你生成的仓库。想持续合并上游更新或贡献代码，建议先 Fork。下面的命令适合直接试用。
+| 页面路由 | 功能说明 |
+|---|---|
+| `/indie` | **精选观察**：覆盖需求机会、产品发布、设计体验、开发运维、上线渠道、增长运营 6 大分类 |
+| `/indie/hot` | **热门创造**：热门产品与创造动态追踪 |
+| `/indie/daily` | **独立开发日报**：定时同步与归档的独立开发者日报 |
 
-需要 [Docker](https://docs.docker.com/get-started/get-docker/)、[Node.js 24](https://nodejs.org/en/download)（运行 `init-env` 生成配置要用），和一个 OpenAI 兼容的模型 API Key（DeepSeek、千问、智谱都可以）。
+### 4. 对外开放出口与管理后台
 
-`init-env` 默认按 DeepSeek 配置。用千问、智谱等别家，照 `.env.example` 里的例子改 `.env` 的 `LLM_BASE_URL`、`LLM_MODEL` 和 `LLM_EXTRA_JSON`；用推理模型（先想再答）时，还要设 `LLM_REASONING_TOKENS` 给推理留出输出额度。
+- **开放接口**：RSS 订阅、公开 REST API（`/openapi-v1.json`）、MCP 服务、Agent Markdown 与 `llms.txt`（入口指南见 `/agent`）。
+- **管理后台（`/admin`）**：信源管理与试抓、内容人工更正、SelectBench 精选评测、各步骤模型路由与降级配置、付费请求预算熔断、运行状态与审计日志。
+
+---
+
+## 系统架构
+
+系统采用多进程 + 模块化 monorepo 架构，技术栈为 **Node.js 24 · TypeScript · React Router (SSR) · Fastify · PostgreSQL 17 · pg-boss · Tailwind CSS · Python ≥ 3.11**：
+
+```text
+.
+├── apps/
+│   ├── api/                 # Fastify HTTP 服务（对外 API、后台接口、模块路由、MCP/RSS）
+│   ├── worker/              # pg-boss 后台任务调度与异步队列（采集、模型调用、定时成刊、量化管道）
+│   └── web/                 # React Router SSR 前端（仅通过 HTTP 读取 apps/api）
+├── packages/
+│   ├── contracts/           # 共享类型、站点与模块契约
+│   └── backend/             # 数据库连接、发布读取层（publication/）、模型调度与回执预算控制
+├── modules/
+│   ├── stock/               # A 股情报模块（API / 后端服务 / 迁移 / 网页 / Python 量化侧车）
+│   └── indie/               # 独立开发者观察模块（API / 后端同步 / 迁移 / 网页）
+├── site/                    # 本站身份与装配（site.ts、models.ts、brand/、modules/、pages/、public/）
+├── industry/                # AI 核心引擎的分类体系、主题、示范信源、阈值与提示词
+├── database/migrations/     # 核心引擎数据库迁移（按文件名顺序执行）
+├── scripts/                 # 环境初始化、迁移、采集、评测与冒烟脚本
+├── tests/                   # 引擎与模块集成 / 独立测试
+└── docs/                    # 架构、定制、评测与部署文档
+```
+
+---
+
+## 多模型路由
+
+模型预设与能力映射定义在 [`site/models.ts`](site/models.ts)，支持按步骤在环境变量或后台“模型与评测”页动态调整，并支持主备降级链：
+
+- **通用与长文研判链路**：默认主模型 `kimi-3`（支持 `kimi-3.1-pro`、`gemini-4-neon`、`glm-5.3-flash`、`qwen3.7-flash` / `qwen3.8-flash` / `qwen4-max`、`mimo-v2.6-flash` 等），默认降级链指向 `deepseek-flash`。
+- **二元门禁裁决（`stockJevGate`）**：独立路由至阿里云百炼 `decision-model`（仅输出是/否裁决，不参与长文生成）。
+- **成本与安全边界**：所有外部模型与付费接口均经 [`packages/backend/src/providers/receipts.ts`](packages/backend/src/providers/receipts.ts) 记录回执并受预算熔断保护。
+
+---
+
+## 快速开始
+
+### 方式一：Docker Compose 一键启动（推荐）
+
+需要已安装 [Docker](https://docs.docker.com/get-started/get-docker/) 与 [Node.js 24](https://nodejs.org/)（用于运行 `init-env.ts` 生成 `.env`）：
 
 ```bash
-git clone https://github.com/KKKKhazix/AIHOT.git myhot
-cd myhot
+git clone git@github.com:zctd-tech/aihot.git
+cd aihot
 node scripts/init-env.ts --llm-key <你的模型 API Key>
 docker compose up -d --build
 ```
 
-打开 <http://localhost:3000>。后台在 `/admin`，管理员密码在 `.env` 的 `ADMIN_PASSWORD` 里。一两分钟后开始有内容，第一次导入的资料大约半小时处理完。
+启动后访问：
+- 前台首页：<http://localhost:3000>
+- 管理后台：<http://localhost:3000/admin>（管理员密码见 `.env` 中的 `ADMIN_PASSWORD`）
+- Agent 接入页：<http://localhost:3000/agent>
 
-机器上没有 Node、服务器在中国大陆、要配域名和 HTTPS，或者不用 Docker、直接在 Linux、macOS 上跑（Windows 用 WSL2），见 [部署](docs/deploy.md)。
+> [!NOTE]
+> 如需开启自动采集与模型调度，请确认 `.env` 中 `COLLECT_ENABLED=true` 与 `MODEL_CALLS_ENABLED=true`；按需配置 `KIMI_*`、`DEEPSEEK_*`、`DASHSCOPE_*`、`ZHIPU_*` 等模型密钥，以及 A 股量化侧车相关变量（见 [`.env.example`](.env.example)）。
 
-站点跑起来后，打开 `/agent` 可以复制 MCP、RSS 或 API 的接入方式；只能读网页的 Agent 从 `/api/v1/agent` 开始；接口说明在 `/openapi-v1.json`。
+### 方式二：本机开发运行
 
-## 把它改成你的行业
+1. **安装 Node 依赖与初始化数据库**（需本地 PostgreSQL 17）：
+   ```bash
+   npm ci
+   cp .env.example .env   # 填入 DATABASE_URL、ADMIN_PASSWORD 与模型密钥
+   npm run db:migrate
+   node --env-file-if-exists=.env scripts/seed.ts
+   ```
 
-最省事的办法：打开你的 Agent（Claude Code、Codex 都可以），把这个仓库交给它，然后说：
+2. **（可选）安装 A 股 Python 量化侧车**（需 Python ≥ 3.11）：
+   ```bash
+   python3 -m venv ~/.local/share/aihot-stock-quant-venv
+   ~/.local/share/aihot-stock-quant-venv/bin/pip install -e ./modules/stock/quant
+   ```
+   在 `.env` 中设置 `STOCK_QUANT_PYTHON=~/.local/share/aihot-stock-quant-venv/bin/python` 与 `STOCK_EXECUTION_MODE=paper`（默认模拟盘，仅在显式配置本地凭据后才应使用实盘模式）。
 
-```text
-请读 AGENTS.md 和 docs/customize.md，把这个站改成「XX 行业」的热点站。
-我关心的是：……（写你想盯的信源、你觉得什么消息重要、什么不重要，越具体越好）。
-改完帮我跑 npm run typecheck、npm test 和 node scripts/smoke.ts，并告诉我还需要我自己决定哪些事。
+3. **分别启动 API、Worker 与 Web**：
+   ```bash
+   npm run dev:api
+   npm run dev:worker
+   npm run dev:web
+   ```
+
+---
+
+## 开发与验证
+
+开发调试建议保持 `.env` 中的安全阀（`COLLECT_ENABLED`、`MODEL_CALLS_ENABLED`、各类群推送与收录推送开关）为关闭状态，避免意外触发外部请求。
+
+常用检查命令：
+
+```bash
+# 1. 全仓 TypeScript 类型检查
+npm run typecheck
+
+# 2. 后端与模块集成测试（数据库名必须以 _test 或 _ci 结尾，会自动建库并执行迁移）
+DATABASE_URL=postgres://127.0.0.1:5432/aihot_test npm test
+
+# 3. 无数据库依赖的单元测试
+npm run test:standalone
+
+# 4. Web 生产构建与前端测试
+npm run build -w @aihot/web && npm run test:web
+
+# 5. Python 量化核心测试（需已安装量化虚拟环境）
+~/.local/share/aihot-stock-quant-venv/bin/python -m pytest modules/stock/quant/tests
+
+# 6. 站点启动后的端到端冒烟检查
+node scripts/smoke.ts --base http://localhost:3000
 ```
 
-要改的东西几乎都在 [`site/`](site/) 和 [`industry/`](industry/) 这两个文件夹里，代码基本不用动：
+---
 
-| 文件 | 改什么 |
+## 文档索引
+
+| 文档 | 说明 |
 |---|---|
-| `site/site.ts` | 站名、行业词、出刊时间、首页文案、关于页、条目与日报周报月报上的说法、公开接口的分类 |
-| `industry/taxonomy.ts`、`industry/topics.json` | 分类、标签、主题 |
-| `industry/sources.json` | 首次启动时导入的信源 |
-| `industry/prompts/` | 精选标准和写作要求。**你的行业 KnowHow，就写在这里** |
-| `industry/selection.ts` | 入选门槛 |
-| `site/models.ts` | 每一步默认用哪个模型（不改也行：都用 `.env` 里配的那一个） |
-| `site/brand/`、`site/pages/`、`site/public/`、`site/changelog.json` | 图标与 Logo，使用规则和隐私说明，`robots.txt` 这类发布在网站根目录的文件，更新日志 |
-| `modules/` | 框架里没有、只有你的站要的功能，做成模块放在这里，见 [架构](docs/architecture.md#模块) 的“模块” |
+| [`AGENTS.md`](AGENTS.md) | 仓库协作规范、运行检查要求与变更红线 |
+| [`docs/architecture.md`](docs/architecture.md) | 多进程架构、目录职责、模块机制、数据库迁移与对外出口约定 |
+| [`docs/customize.md`](docs/customize.md) | 站点文案、分类、信源、提示词与品牌定制指南 |
+| [`docs/selection.md`](docs/selection.md) | 精选评分流程、门槛校准与成刊规则 |
+| [`docs/sources.md`](docs/sources.md) | 六种信源接入、分级抓取、归档与外部推送接口 |
+| [`docs/grouping.md`](docs/grouping.md) | 事件归组与关系评测方法 |
+| [`docs/story-digest-evaluation.md`](docs/story-digest-evaluation.md) | 事件综述提示词对比评测 |
+| [`docs/deploy.md`](docs/deploy.md) | Docker、域名与 HTTPS、非容器化部署、升级与备份说明 |
 
-最值得花时间的是评分标准（`industry/prompts/selection-score.md`）和门槛：拿一两百条你自己标注过的资料，用 `scripts/eval-selection.ts` 跑一遍，看它选得准不准，再回去改。怎么做写在 [精选与校准](docs/selection.md) 里。
+---
 
-## 文档
+## 致谢与许可
 
-| 文档 | 内容 |
-|---|---|
-| [把它改成你的行业](docs/customize.md) | 站名、分类、主题、信源、提示词、门槛、模型、品牌，一步一步来 |
-| [信源](docs/sources.md) | 六种信源怎么配，分级和全文，抓取频率，旧文和存档，固定起点 `publishedAfter`，外部推送接口 |
-| [精选与校准](docs/selection.md) | 一条资料怎么变成精选、怎么编进日报周报月报，怎么用自己的样本校准 |
-| [事件归组与关系评测](docs/grouping.md) | 事件关系怎么判断，怎么用自己标注的成对样本评测 |
-| [综述评测](docs/story-digest-evaluation.md) | 改事件综述提示词前，怎么在同一批事件上并排比较 |
-| [部署](docs/deploy.md) | Docker、域名和 HTTPS、中国大陆、更新、备份、花多少钱，不用 Docker 时在 Linux、macOS（Windows 用 WSL2）上怎么跑 |
-| [架构](docs/architecture.md) | 三个进程、几条不变的规则、目录、模块、数据库迁移、对外出口、测试 |
-
-技术栈：Node.js 24 · TypeScript · React Router（服务端渲染）· Fastify · PostgreSQL · pg-boss · Tailwind CSS · Docker Compose。
-
-## 交流与贡献
-
-部署和使用问题到 [问答区](https://github.com/KKKKhazix/AIHOT/discussions/categories/q-a)，新想法到 [想法交流区](https://github.com/KKKKhazix/AIHOT/discussions/categories/ideas)，欢迎在 [作品展示区](https://github.com/KKKKhazix/AIHOT/discussions/categories/show-and-tell) 分享你做出的行业热点站。
-
-发现 Bug 或有明确的功能建议，可以 [提交 Issue](https://github.com/KKKKhazix/AIHOT/issues/new/choose)。准备改代码前，先看 [贡献说明](CONTRIBUTING.md)；安全漏洞请走 [私密报告入口](SECURITY.md)。
-
-## 最后
-
-AIHOT 曾经只是我无数个深夜里，一个很小、很小的念头。
-
-我不知道它会被改成什么样子，会走到多远的地方。但这可能就是开源最浪漫的地方。
-
-剩下的路，就交给你们了。
-
-<p align="right">—— 数字生命卡兹克</p>
-
-## 许可
-
-代码使用 [MIT 许可证](LICENSE)。AIHOT 的名字和 Logo 不在许可范围内。字体有自己的许可，见 [NOTICE](NOTICE)。
+- 本项目核心引擎基于 [KKKKhazix/AIHOT](https://github.com/KKKKhazix/AIHOT) 开源框架构建。
+- 代码采用 [MIT 许可证](LICENSE)；字体相关许可说明见 [NOTICE](NOTICE)；原始 AIHOT 品牌名称与 Logo 不在 MIT 授权范围内。
