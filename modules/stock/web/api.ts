@@ -1,3 +1,4 @@
+import type { InsightSelection } from "../insights.ts";
 import type { PaperFunds, PaperReview } from "../paper-funds.ts";
 
 export type MarketName = "主板" | "创业板" | "科创板" | "北交所";
@@ -171,6 +172,7 @@ export interface SectorRankView {
 }
 
 export interface ReportView {
+  selection?: InsightSelection | null;
   id: number;
   date: string;
   slot: ReportSlot;

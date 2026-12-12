@@ -1,7 +1,9 @@
 import { acquireStockTaskLock } from "./stock-task-lock.ts";
 import { sql } from "@aihot/backend/db";
 import { addDays, beijingAt, beijingDate, beijingTime, isValidDate } from "@aihot/contracts/time";
-import { sanitizeStocks } from "./code-validator.ts";
+import { sanitizeReportStocks } from "./code-validator.ts";
+import type { InsightSelection } from "../insights.ts";
+import { insightSelection } from "./insight-selection.ts";
 import { runStockChatJson } from "./llm.ts";
 import { fetchMacroRadar } from "./macro-fetcher.ts";
 import { getReportMarketSignals } from "./market-signals-fetcher.ts";
@@ -57,29 +59,33 @@ export async function generateSlotReport(
   try {
     await ensureStandardSectors();
     const isLiveDate = reportDate === beijingDate(Date.now());
-    const { startSec, endSec } = slotWindowBounds(reportDate, slot);
+    const window = slotWindowBounds(reportDate, slot);
+    const { startSec, endSec } = window;
+    const broadcastDate = slot === "evening" ? reportDate : addDays(reportDate, -1);
+    const latest = new Date(Math.min(Date.now(), endSec * 1000));
 
-    const [abTeles, cTeles, rank7d, rank1d, xwlbRow, sectorRows, marketSignals, macroRadar, riskRadar] = await Promise.all([
+    const [abTeles, cTeles, rank7d, rank1d, xwlbRow, marketSignals, macroRadar, riskRadar] = await Promise.all([
       sql<{ ctime: string; level: string; title: string | null; content: string }[]>`
         SELECT ctime, level, title, content
         FROM stock_telegraphs
-        WHERE ctime BETWEEN ${startSec} AND ${endSec} AND level IN ('A', 'B')
+        WHERE ctime BETWEEN ${startSec} AND ${endSec} AND created_at <= ${latest} AND level IN ('A', 'B')
         ORDER BY ctime DESC
         LIMIT 50
       `,
       sql<{ ctime: string; level: string; title: string | null; content: string }[]>`
         SELECT ctime, level, title, content
         FROM stock_telegraphs
-        WHERE ctime BETWEEN ${startSec} AND ${endSec} AND level = 'C'
+        WHERE ctime BETWEEN ${startSec} AND ${endSec} AND created_at <= ${latest} AND level = 'C'
         ORDER BY ctime DESC
         LIMIT 30
       `,
-      getSectorRanking("7d", reportDate),
-      getSectorRanking("1d", reportDate),
+      getSectorRanking("7d", broadcastDate),
+      getSectorRanking("1d", broadcastDate),
       sql<{ summary: string }[]>`
-        SELECT summary FROM stock_xwlb_days WHERE status = 'done' AND report_date <= ${reportDate}::date ORDER BY report_date DESC LIMIT 1
+        SELECT summary FROM stock_xwlb_days
+        WHERE status = 'done' AND report_date <= ${broadcastDate}::date AND analyzed_at <= ${latest}
+        ORDER BY report_date DESC LIMIT 1
       `,
-      sql<{ name: string }[]>`SELECT name FROM stock_sectors WHERE enabled = true`,
       getReportMarketSignals(reportDate, slot),
       isLiveDate ? fetchMacroRadar({ waitForFresh: false }).catch(() => null) : null,
       isLiveDate ? fetchRiskRadar({ waitForFresh: false }).catch(() => null) : null,
@@ -91,7 +97,7 @@ export async function generateSlotReport(
       telegraphs = await sql<{ ctime: string; level: string; title: string | null; content: string }[]>`
         SELECT ctime, level, title, content
         FROM stock_telegraphs
-        WHERE ctime <= ${endSec}
+        WHERE ctime <= ${endSec} AND created_at <= ${latest}
         ORDER BY CASE level WHEN 'A' THEN 0 WHEN 'B' THEN 1 ELSE 2 END, ctime DESC
         LIMIT 40
       `;
@@ -119,6 +125,7 @@ export async function generateSlotReport(
         })
       : null;
 
+    const selection = await insightSelection(reportDate, slot, window, { at: new Date(), replayed: false, risk: riskRadar });
     const prompt = buildSlotReportPrompt({
       date: reportDate,
       slot,
@@ -149,13 +156,7 @@ export async function generateSlotReport(
       attemptTag: opts.attemptTag,
     });
 
-    const hotNames = new Set(topSectors.map((s) => s.name));
-    const validNames = new Set(sectorRows.map((s) => s.name));
-    const stocks = sanitizeStocks(res.data.stocks, {
-      defaultSignal: slot === "evening" ? "新闻联播政策" : "财联社催化",
-      hotSectorNames: hotNames,
-      validSectorNames: validNames,
-    });
+    const stocks = sanitizeReportStocks(res.data.stocks, slot, opts.constraints, riskRadar);
 
     const [saved] = await sql<{
       id: string;
@@ -168,12 +169,13 @@ export async function generateSlotReport(
       generated_by: string;
       updated_at: Date;
     }[]>`
-      INSERT INTO stock_reports (report_date, slot, summary, market_mood, stocks_json, constraints_json, generated_by, updated_at)
-      VALUES (${reportDate}::date, ${slot}, ${res.data.summary.slice(0, 140)}, ${res.data.market_mood}, ${sql.json(stocks as never)}, ${sql.json((opts.constraints ?? {}) as never)}, ${opts.generatedBy ?? "schedule"}, now())
+      INSERT INTO stock_reports (report_date, slot, summary, market_mood, stocks_json, constraints_json, generated_by, updated_at, selection_json)
+      VALUES (${reportDate}::date, ${slot}, ${res.data.summary.slice(0, 140)}, ${res.data.market_mood}, ${sql.json(stocks as never)}, ${sql.json((opts.constraints ?? {}) as never)}, ${opts.generatedBy ?? "schedule"}, now(), ${sql.json(selection)})
       ON CONFLICT (report_date, slot) DO UPDATE SET
         summary = EXCLUDED.summary,
         market_mood = EXCLUDED.market_mood,
         stocks_json = EXCLUDED.stocks_json,
+        selection_json = EXCLUDED.selection_json,
         constraints_json = EXCLUDED.constraints_json,
         generated_by = EXCLUDED.generated_by,
         updated_at = now()
@@ -186,6 +188,7 @@ export async function generateSlotReport(
       slot: saved!.slot as ReportSlot,
       summary: saved!.summary,
       marketMood: saved!.market_mood,
+      selection,
       stocks: Array.isArray(saved!.stocks_json) ? saved!.stocks_json : [],
       constraints: saved!.constraints_json ?? {},
       generatedBy: saved!.generated_by,
@@ -213,6 +216,7 @@ export async function getOverviewData(opts: { date?: string; slot?: ReportSlot }
     id: string;
     report_date: string;
     slot: ReportSlot;
+    selection_json: InsightSelection | null;
     summary: string;
     market_mood: string;
     stocks_json: StockPick[];
@@ -220,17 +224,22 @@ export async function getOverviewData(opts: { date?: string; slot?: ReportSlot }
     generated_by: string;
     updated_at: Date;
   }[]>`
-    SELECT id, to_char(report_date, 'YYYY-MM-DD') AS report_date, slot, summary, market_mood, stocks_json, constraints_json, generated_by, updated_at
+    SELECT id, to_char(report_date, 'YYYY-MM-DD') AS report_date, slot, selection_json, summary, market_mood, stocks_json, constraints_json, generated_by, updated_at
     FROM stock_reports
     WHERE report_date = ${targetDate}::date
     ORDER BY CASE slot WHEN 'evening' THEN 0 WHEN 'post' THEN 1 WHEN 'mid' THEN 2 ELSE 3 END
   `;
 
-  const picked = (opts.slot ? dayReports.find((r) => r.slot === opts.slot) : null) ?? dayReports[0] ?? null;
-  const [rank7d, rank30d, rank1d] = await Promise.all([
-    getSectorRanking("7d"),
-    getSectorRanking("30d"),
-    getSectorRanking("1d"),
+  const picked = (opts.slot ? dayReports.find((r) => r.slot === opts.slot) : dayReports[0]) ?? null;
+  const slot = picked?.slot ?? opts.slot;
+  const broadcastDate = !slot || slot === "evening" ? targetDate : addDays(targetDate, -1);
+  const [rank7d, rank30d, rank1d, selection] = await Promise.all([
+    getSectorRanking("7d", broadcastDate),
+    getSectorRanking("30d", broadcastDate),
+    getSectorRanking("1d", broadcastDate),
+    picked ? picked.selection_json ?? insightSelection(targetDate, picked.slot, slotWindowBounds(targetDate, picked.slot), {
+      at: picked.updated_at, replayed: true,
+    }) : null,
   ]);
 
   return {
@@ -240,6 +249,7 @@ export async function getOverviewData(opts: { date?: string; slot?: ReportSlot }
     report: picked
       ? {
           id: Number(picked.id),
+          selection,
           date: picked.report_date,
           slot: picked.slot,
           summary: picked.summary,

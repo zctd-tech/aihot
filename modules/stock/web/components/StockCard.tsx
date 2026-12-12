@@ -93,7 +93,7 @@ export function StockCard({
             </span>
           </span>
         ) : (
-          <span className="ml-auto font-mono text-ui-body-sm font-semibold text-hot">{stock.gain_range}</span>
+          <span className="ml-auto text-ui-caption text-ink-4">暂无报价</span>
         )}
       </div>
 
@@ -103,7 +103,7 @@ export function StockCard({
           {quote.pb > 0 && <span>PB {quote.pb.toFixed(2)}</span>}
           {quote.mcapYi > 0 && <span>总市值 {quote.mcapYi.toFixed(0)}亿</span>}
           {quote.turnoverPct > 0 && <span>换手 {quote.turnoverPct.toFixed(2)}%</span>}
-          <span className="text-ink-4">预期空间 {stock.gain_range}</span>
+          {stock.gain_range && <span className="text-ink-4">模型预估 {stock.gain_range}</span>}
           {quote.isStale && (
             <Badge tone="amber">{quote.staleReason ?? "无当日成交"}</Badge>
           )}

@@ -1,6 +1,7 @@
 import { band, nextLevel, toCents, valuationRank, type ValuationPage } from "../valuation.ts";
 import { monthlyProxy, parsePercentiles, summarize, treasuryPair, universe, weeklySeries } from "../backend/valuation-service.ts";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
 import { config } from "@aihot/backend/config";
@@ -10,7 +11,7 @@ import { buildApp } from "../../../apps/api/src/app.ts";
 import { stockServerModule } from "../server.ts";
 import { stub } from "../../../tests/setup.ts";
 import { makeClsSign } from "../backend/cls-fetcher.ts";
-import { isLegacyBseCode, marketFromCode, sanitizeStocks } from "../backend/code-validator.ts";
+import { isLegacyBseCode, marketFromCode, sanitizeReportStocks, sanitizeStocks } from "../backend/code-validator.ts";
 import { computeDailyQuantBaseline } from "../backend/daily-divergence.ts";
 import { aggregateHotThemes, parseSinaBoardFlowJson } from "../backend/market-signals-fetcher.ts";
 import { createSectorMatcher, enrichMarketSignalsWithXwlb, matchExternalLabelToSectors } from "../backend/resonance-matcher.ts";
@@ -43,6 +44,9 @@ import { acquireStockTaskLock } from "../backend/stock-task-lock.ts";
 import { getTrackingDashboardData, runLongTermTrackingUpdate } from "../backend/position-tracking-service.ts";
 import { dueStockMonthly, dueStockWeekly } from "../backend/period-edition-service.ts";
 import { evaluateStrongSellSignal, executeScheduledPlanSide, generateEvidenceFrozenTradePlan, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
+import { studyReport } from "../backend/funds-study.ts";
+import { selectInsights } from "../backend/insight-selection.ts";
+import { generateSlotReport, getOverviewData } from "../backend/report-service.ts";
 import { DailyEditionSchema } from "../backend/prompts.ts";
 import { evaluateCandidatesWithQwenJev, parseNoulBool, resolveSystemOneUrl } from "../backend/qwen-decision-client.ts";
 import { splitManualXwlbText } from "../backend/xwlb-fetcher.ts";
@@ -980,7 +984,7 @@ test("JEV gate calls Bailian System One decision-model noul endpoint and parses 
     const result = await evaluateCandidatesWithQwenJev({
       businessDate: "2026-11-27",
       marketContext: { regime: "NEUTRAL", reviewInsights: ["不追高连板股"] },
-      attemptTag: `test:decision-model:${Date.now()}`,
+      attemptTag: `test:decision-model:${randomUUID()}`,
       candidates: [
         {
           instrument: "SH600519",
@@ -1418,7 +1422,7 @@ test("FIFO attribution requires the order or plan ID and a matching action", asy
 });
 
 test("quant dashboard and trade plan pin only the latest model_version_id on the same prediction_date", async () => {
-  const tag = `mv_${Date.now()}`;
+  const tag = `mv_${randomUUID()}`;
   const [vOld] = await sql<{ id: string }[]>`
     INSERT INTO stock_model_versions (model_id, artifact_hash, algorithm, feature_set, role_mode, ensemble_weight, contract_hash, created_at)
     VALUES ('ENSEMBLE_FUSION', ${`${tag}_old`}, 'ContinuousRankEnsemble', 'LGB+XGB+LSTM', 'ACTIVE', 1.0, 'c_old', '2099-05-01T10:00:00Z'::timestamptz)
@@ -1813,4 +1817,189 @@ test("core valuation separates published readings from reference values", async 
   assert.equal(checks.filter((r) => band(valuationRank(r.csi!, "PE")) === band(r.rank)).length, 7);
   assert.equal(rows.filter((r) => r.lx && toCents(r.lx.day) === toCents(r.reference)).length, 21);
   assert.equal(rows.find((r) => r.code === "000985")!.rank, 70.6);
+});
+
+test("insight picks do not invent an upside when the model provides no estimate", () => {
+  const list = sanitizeStocks([
+    { code: "600519", name: "贵州茅台" },
+    { code: "000333", name: "美的集团", gain_range: "不确定" },
+  ]);
+  assert.deepEqual(list.map(s => s.gain_range), ["", ""]);
+});
+
+test("insight replay selects from the available quant batch with programme evidence, excluding later runs", async () => {
+  const day = "2026-10-28";
+  const [sector] = await sql`SELECT slug FROM stock_sectors WHERE name = '电网设备' LIMIT 1`;
+  await sql`INSERT INTO stock_xwlb_days(report_date,status,analyzed_at)
+    VALUES ('2026-10-27','done','2026-10-27 20:00+08')`;
+  const [clip] = await sql`INSERT INTO stock_xwlb_items(report_date,seq,title,body,created_at)
+    VALUES ('2026-10-27',2,'电网工程','电网工程投运。','2026-10-27 19:50+08') RETURNING id`;
+  await sql`INSERT INTO stock_sector_mentions(report_date,xwlb_item_id,sector_slug,direction,excerpt,created_at)
+    VALUES ('2026-10-27',${clip.id},${sector.slug},'利好','电网工程投运','2026-10-27 20:00+08')`;
+  await sql`INSERT INTO stock_reports(report_date,slot,summary,market_mood,updated_at)
+    VALUES (${day},'mid','午间样例','震荡','2026-10-28 12:01+08')`;
+  for (const [version, at, instrument] of [
+    ["early", "2026-10-27 17:00+08", "SH600406"],
+    ["late", "2026-10-28 16:00+08", "SH600407"],
+  ]) {
+    const [model] = await sql`INSERT INTO stock_model_versions(model_id,artifact_hash,algorithm,feature_set,role_mode,ensemble_weight,contract_hash,created_at)
+      VALUES ('ENSEMBLE_FUSION',${version},'Test','Test','ACTIVE',1,'test',${at}) RETURNING id`;
+    await sql`INSERT INTO stock_prediction_ranks(model_version_id,model_id,prediction_date,execution_date,instrument,stock_name,rank,score,sector_name,created_at)
+      VALUES (${model.id},'ENSEMBLE_FUSION','2026-10-27',${day},${instrument},'样本电网',1,1,'电网设备',${at})`;
+  }
+  const response = await getOverviewData({ date: day, slot: "mid" });
+  const picks = response.report?.selection;
+  assert.deepEqual(picks?.items.map(r => [r.code, r.policy.date, r.policy.seq, r.status]),
+    [["600406", "2026-10-27", 2, "待验证"]]);
+  assert.equal(picks?.replayed, true);
+  assert.equal((await getOverviewData({ date: day, slot: "pre" })).report, null);
+  await sql`INSERT INTO stock_xwlb_days(report_date,status,analyzed_at)
+    VALUES (${day},'done','2026-10-28 20:00+08')`;
+  assert.equal((await getOverviewData({ date: day, slot: "mid" })).topSectors.endDate, "2026-10-27");
+  assert.equal(picks?.rankDate, "2026-10-27");
+  assert.deepEqual(response.report?.stocks, []);
+
+  await sql`INSERT INTO stock_market_signal_snapshots(signal_date,scope,snapshot_json,captured_at)
+    VALUES (${day},'mid','{"date":"2026-10-28","degraded":false,"boardFlowIndex":{"电网设备":{"mainNetYi":1,"changePct":-2}}}','2026-10-28 13:10+08'),
+           (${day},'post','{"date":"2026-10-28","degraded":false,"hotStockReasonByCode":{"600406":"午后涨停"}}','2026-10-28 15:10+08')`;
+  await sql`INSERT INTO stock_telegraphs(id,ctime,title,content,created_at)
+    SELECT id,extract(epoch FROM '2026-10-28 10:30+08'::timestamptz),title,body,at::timestamptz
+    FROM (VALUES (91001,'样本电网：中标','样本电网(600406.SH)中标','2026-10-28 10:35+08'),
+                 (91002,'样本电网：错码','样本电网(600407.SH)','2026-10-28 10:36+08'),
+                 (91003,'样本电网：补录','样本电网(600406.SH)','2026-10-28 16:00+08')) t(id,title,body,at)`;
+  const refresh = async () => (await getOverviewData({ date: day, slot: "mid" })).report!.selection!.items[0];
+  const named = await refresh();
+  assert.equal(named.headline?.title, "样本电网：中标");
+  assert.equal(named.status, "优先研究");
+  assert.equal(named.hot, undefined);
+  assert.equal(named.board, undefined);
+  await sql`UPDATE stock_market_signal_snapshots SET captured_at = '2026-10-28 11:40+08'
+    WHERE signal_date=${day} AND scope='mid'`;
+  assert.equal((await refresh()).status, "待验证");
+  await sql`INSERT INTO stock_event_facts(event_key,source_type,source_id,published_at,observed_at,event_role,content,instruments,created_at)
+    VALUES ('insight-veto','cninfo_announcement','demo','2026-10-28 10:10+08','2026-10-28 11:00+08',
+            'RISK_ONLY','风险警示',ARRAY['SH600406'],'2026-10-28 11:30+08')`;
+  assert.equal(await refresh(), undefined);
+});
+
+const insightRank = { date: "2026-10-27", code: "600406", name: "样本电网", sector: "电网设备", rank: 1 };
+const policySignal = { date: "2026-10-27", seq: 2, sector: "电网设备", direction: "利好", excerpt: "电网工程投运" };
+
+test("insight eligibility vetoes known risks, ambiguous or superseded policy evidence and unsupported excerpts", () => {
+  const flags = [{ isSt: true }, { isStale: true }, { isDelisted: true }, { riskOnlyVeto: true }, { recentLimitDowns10d: 3 }];
+  const ranks = flags.map((risk, i) => ({ ...insightRank, code: String(600400 + i), risk }));
+  ranks.push({ ...insightRank, name: "*ST样本", code: "600405", risk: { isSt: false } });
+  assert.deepEqual(selectInsights({ ranks, policies: [policySignal] }), []);
+  for (const policies of [
+    [policySignal, { ...policySignal, direction: "承压" }],
+    [policySignal, { ...policySignal, date: "2026-10-28", direction: "承压", excerpt: "" }],
+    [{ ...policySignal, excerpt: "" }],
+    [{ ...policySignal, sector: "电网" }],
+  ]) assert.deepEqual(selectInsights({ ranks: [insightRank], policies }), []);
+  assert.deepEqual(selectInsights({ ranks: [insightRank], policies: [policySignal], riskLevels: { "600406": "HIGH" } }), []);
+});
+
+test("insight priority needs corroboration, keeps one per sector and leaves room empty", () => {
+  const sectors = ["电网设备", "电网设备", "半导体", "银行", "通信设备", "工业金属", "证券"];
+  const ranks = sectors.map((sector, i) => ({ ...insightRank, code: String(600401 + i), sector, rank: i + 1 }));
+  const policies = sectors.map(sector => ({ ...policySignal, sector }));
+  const positive = { mainNetYi: 1, changePct: 1 };
+  const market = {
+    boards: { 电网设备: positive, 半导体: positive, 银行: positive, 通信设备: positive,
+      工业金属: { mainNetYi: -1, changePct: 2 }, 证券: { mainNetYi: 1, changePct: -2 } },
+    hot: { "600402": "设备中标" },
+  };
+  const picks = selectInsights({ ranks, policies, market });
+  assert.deepEqual(picks.filter(p => p.status === "优先研究").map(p => p.code), ["600402", "600403", "600404"]);
+  assert.deepEqual(picks.filter(p => p.status === "待验证").map(p => p.sector), ["工业金属", "证券"]);
+  assert.deepEqual(selectInsights({ ranks, policies }).filter(p => p.status === "优先研究"), []);
+});
+
+test("insight confirmation only uses the matching programme's first available close, never future returns", () => {
+  const checked = "2026-10-28T09:45:00.000Z";
+  const cutoff = new Date("2026-10-28T12:35:00.000Z");
+  const study = studyReport({
+    checked, missed: 0,
+    sessions: [{ date: "2026-10-27", close: 100, context: null }, { date: "2026-10-28", close: 102, context: null }],
+    episodes: [{ date: policySignal.date, timely: true, items: [
+      { name: "电网设备", direction: "利好", board: { name: "电网设备Ⅱ", code: "BK1111" } },
+    ] }],
+    prices: { BK1111: { "2026-10-27": { close: 100, net: 0 }, "2026-10-28": { close: 104, net: 2 } } },
+  });
+  const input = { ranks: [insightRank], policies: [policySignal], study, cutoff };
+  const [pick] = selectInsights(input);
+  assert.equal(pick.status, "优先研究");
+  assert.equal(pick.confirmation?.netYi, 2);
+  assert.equal(pick.confirmation?.date, "2026-10-28");
+  assert.equal(pick.confirmation?.confirmed, true);
+  assert.ok(!JSON.stringify(pick).includes("outcomes"));
+  assert.equal(selectInsights({ ...input, cutoff: new Date("2026-10-28T08:00:00Z") })[0].status, "待验证");
+  assert.equal(selectInsights({ ...input, policies: [{ ...policySignal, date: "2026-10-28" }] })[0].confirmation, undefined);
+  const divergent = { ...study, events: study.events.map(e => ({ ...e, flow: -1, confirmed: false })) };
+  const market = { boards: {}, hot: { "600406": "热度" } };
+  assert.equal(selectInsights({ ...input, market, study: divergent })[0].status, "待验证");
+});
+
+test("insight valuations describe mapped indices without promoting stocks or backfilling newer data", () => {
+  const cutoff = new Date("2026-10-28T12:35:00Z");
+  const valuations = { checked: "2026-10-28T08:00:00Z", missed: [],
+    readings: { "399986": { date: "2026-10-27", rank: 12, value: 1 } } };
+  const input = { cutoff, valuations, ranks: [{ ...insightRank, sector: "银行" }], policies: [{ ...policySignal, sector: "银行" }] };
+  const [pick] = selectInsights(input);
+  assert.equal(pick.status, "待验证");
+  assert.equal(pick.indices?.[0]?.code, "399986");
+  assert.equal(pick.indices?.[0]?.rank, 12);
+  for (const snapshot of [
+    { ...valuations, missed: ["399986"] }, { ...valuations, checked: "2026-10-28T14:00:00Z" },
+    { ...valuations, readings: { "399986": { date: "2026-10-12", rank: 12, value: 1 } } },
+  ]) assert.equal(selectInsights({ ...input, valuations: snapshot })[0].indices?.length ?? 0, 0);
+});
+
+test("insight generation freezes the selection independently of AI names and keeps it after later edits", async t => {
+  const date = "2026-10-30";
+  const provider = await stub(() => ({
+    choices: [{ message: { content: JSON.stringify({ summary: "政策观察", market_mood: "震荡", stocks: [] }) } }],
+  }));
+  const env = { STOCK_REPORT_MODEL: "default", LLM_BASE_URL: provider.url + "/v1",
+    LLM_API_KEY: "test-insight", LLM_MODEL: "test-insight" };
+  const original = Object.entries(env).map(([key]) => [key, process.env[key]] as const);
+  t.after(async () => {
+    for (const [k, v] of original) {
+      if (v == null) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await provider.close();
+  });
+  Object.assign(process.env, env);
+  t.mock.property(config, "modelCallsEnabled", true);
+  await sql`INSERT INTO stock_telegraphs(id,ctime,title,content,created_at)
+    VALUES (91004,extract(epoch FROM '2026-10-30 09:30+08'::timestamptz),'测试电报','测试内容','2026-10-30 09:31+08')`;
+  const created = await generateSlotReport(date, "mid", { attemptTag: "test-insight" });
+  assert.equal(created.selection?.replayed, false);
+  assert.equal(created.selection?.rankDate, null);
+  assert.deepEqual(created.stocks, []);
+  const [model] = await sql`INSERT INTO stock_model_versions(model_id,artifact_hash,algorithm,feature_set,role_mode,ensemble_weight,contract_hash)
+    VALUES ('ENSEMBLE_FUSION','later-edit','Test','Test','ACTIVE',1,'test') RETURNING id`;
+  await sql`INSERT INTO stock_prediction_ranks(model_version_id,model_id,prediction_date,execution_date,instrument,stock_name,rank,score,sector_name,created_at)
+    VALUES (${model.id},'ENSEMBLE_FUSION','2026-10-29',${date},'SH600406','样本电网',1,1,'电网设备','2026-10-29 18:00+08')`;
+  assert.deepEqual((await getOverviewData({ date })).report?.selection, created.selection);
+  assert.equal(provider.hits(), 1);
+});
+
+test("insight report rejects out-of-scope AI picks and cannot manufacture upside or dual confirmation", () => {
+  const sample = { name: "样本", code: "600406", horizon: "中线", strength: "强", sector: "电网设备",
+    logic: "电网工程投运，核实订单转化", signal_source: "财联社催化", gain_range: "+8%~+30%" };
+  const raw = [sample, { ...sample, code: "300750" }, { ...sample, code: "600405", strength: "中" },
+    { ...sample, code: "600404", horizon: "短线" }, { ...sample, code: "600403", name: "*ST样本" }];
+  const opts = { markets: ["主板"], horizons: ["中线"], strengths: ["强"] };
+  const picks = sanitizeReportStocks(raw, "mid", opts);
+  assert.deepEqual(picks.map(s => [s.code, s.gain_range, s.signal_source]), [["600406", "", "财联社催化"]]);
+});
+
+test("insight displays only the archived sector figures and never treats a risk headline as corroboration", () => {
+  const board = { mainNetYi: 2, changePct: 0.5, leader: "其他公司", note: "内部" };
+  const rank = { ...insightRank, headline: { id: 123, time: 100, title: "样本电网：股东拟减持" } };
+  const [p] = selectInsights({ ranks: [rank], policies: [policySignal], market: { boards: { 电网设备: board }, hot: {} } });
+  assert.equal(p.status, "待验证");
+  assert.deepEqual(p.board, { mainNetYi: 2, changePct: 0.5 });
 });

@@ -62,6 +62,8 @@ MCP 默认接受 `SITE_URL` 的主机以及 `localhost`、`127.0.0.1`、`[::1]`�
 
 ### 更新
 
+**投资洞察选股**　启用股票模块时，先应用 [0259_stock_report_selection.sql](../modules/stock/migrations/0259_stock_report_selection.sql)。Compose 由 setup 执行迁移，本机运行用 `npm run db:migrate`。迁移新增可空的 `stock_reports.selection_json`，无需回填或新增环境变量。按[本机部署](#不用-docker)重建网页并重启 API、网页和 worker，或执行下方 Compose 更新流程。用[选股接口](stock-insights.md#查询与回放)检查有报告的时段，核对网页名单与接口一致。回退代码可保留该列，旧版不会更新名单，回退期间避免重算已有名单的报告。
+
 **2026 年 10 月 31 日的引擎同步**有三个数据库迁移（`0090`–`0092`），照下面的命令更新时 setup 会跑它们：信源多一列可选的类别 `selection_class`，反馈多了 `kind`（类型）和 `idea`（归入的建议）两列，都可以为空，旧数据不用改。没有必填的新环境变量。要注意的变化：
 
 - **`industry/selection.ts` 多了 `classes` 和 `browseFloor`**，见 [精选与校准](selection.md#门槛industryselectionts)；自己改过这个文件的，合并时补上这两项，不补通不过类型检查。
@@ -265,6 +267,8 @@ docker compose exec -T db pg_dump -U aihot aihot | gzip > myhot-$(date +%F).sql.
 Docker 使用 `db`（数据库）、`data`（上传的图片、缓存、发布快照、本地备份）和 `caddy`（证书）三个卷。`docker compose down` 会保留它们，`docker compose down -v` 会删除它们。
 
 ### 股票模块快照
+
+[投资洞察](stock-insights.md#查询与回放)的选股名单和入选证据随时段报告保存在 PostgreSQL 中，包含在数据库备份里。下列发布文件要另行保存，恢复这些文件不会给旧报告补上名单。
 
 API 和 worker 必须共享同一个数据目录。Compose 把 `data` 卷挂到 `/data`。本机运行时，两个进程的 `AIHOT_DATA_DIR` 应指向同一目录，默认是仓库根目录下的 `.data`。worker 将完整快照写入 `publication/`，API 只读。若能打开页面却没有当期数据，先检查这两个进程的目录、文件权限和最近采集时间。
 

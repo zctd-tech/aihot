@@ -18,7 +18,7 @@ export async function readPaperSources(): Promise<Sources> {
   return { study, funds };
 }
 
-function boardFor(sector: string, rows: StudyEvent[]) {
+export function boardFor(sector: string, rows: StudyEvent[]) {
   const key = (s: string) => normalizeBoardCore(s.replace(/Ⅱ$/, ""));
   const names = (row: StudyEvent) => [row.name, ...row.labels];
   if (!sector.trim()) return;

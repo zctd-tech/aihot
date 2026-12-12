@@ -38,7 +38,7 @@ export function MarketSignalsPanel({
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-ui-body-lg font-semibold text-ink">盘面情绪与资金信号</h2>
           <Badge tone="neutral">{signals.date}</Badge>
-          <span className="text-ui-caption text-ink-4">已联动近 7 天《新闻联播》板块与重点关注标的</span>
+          <span className="text-ui-caption text-ink-4">已联动近 7 天《新闻联播》板块与研报提及标的</span>
           {signals.degraded && <Badge tone="amber">部分源限流降级</Badge>}
         </div>
         <div className="flex flex-wrap items-center gap-3 font-mono text-ui-label">
@@ -96,7 +96,7 @@ export function MarketSignalsPanel({
               <Badge tone="hot">{resonances.length} 个共振板块</Badge>
             </div>
             <span className="text-ui-caption text-ink-3">
-              点击卡片可筛选下方重点关注标的 · 点击「证据」直达新闻联播原文
+              点击卡片可筛选下方研报提及标的 · 点击「证据」直达新闻联播原文
             </span>
           </div>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 wide:grid-cols-4">
@@ -147,7 +147,7 @@ export function MarketSignalsPanel({
                         onClick={() => onSelectSector?.(selected ? "" : r.name)}
                         className="truncate font-medium text-accent hover:text-accent-ink"
                       >
-                        重点关注：{r.focusStocks.map((s) => s.name).join(" / ")}
+                        研报提及：{r.focusStocks.map((s) => s.name).join(" / ")}
                       </button>
                     ) : r.leader || r.hotSamples[0] ? (
                       <span className="truncate text-ink-4">领涨：{r.leader || r.hotSamples[0]}</span>
@@ -270,7 +270,7 @@ export function MarketSignalsPanel({
                     <span className="font-semibold text-ink">{l.name}</span>
                     <span className="font-mono text-ui-caption text-ink-4">{l.code}</span>
                     <Badge tone={l.limitDays >= 3 ? "hot" : "amber"}>{l.limitDays}板</Badge>
-                    {l.inFocusReport && <Badge tone="hot">重点关注</Badge>}
+                    {l.inFocusReport && <Badge tone="hot">研报提及</Badge>}
                     {(l.xwlb7dCount ?? 0) > 0 && l.xwlbSlug && (
                       <IntentLink to={`/stock/sectors?window=7d&slug=${encodeURIComponent(l.xwlbSlug)}`}>
                         <Badge tone="accent">联播·{l.xwlbSectorName}({l.xwlb7dCount})</Badge>

@@ -16,7 +16,7 @@ import type {
 
 export const TELEGRAPH_ANALYZE_PROMPT_VERSION = "stock-telegraph-v1";
 export const XWLB_PARSE_PROMPT_VERSION = "stock-xwlb-v2";
-export const SLOT_REPORT_PROMPT_VERSION = "stock-slot-report-v2";
+export const SLOT_REPORT_PROMPT_VERSION = "stock-slot-report-v3";
 export const DAILY_EDITION_PROMPT_VERSION = "stock-daily-edition-v1";
 export const PERIOD_EDITION_PROMPT_VERSION = "stock-period-edition-v1";
 
@@ -418,7 +418,7 @@ ${sectorLines}
 ${teleLines}
 ${signal3Block}${macroAndRiskBlock}${constraintBlock}
 【严格要求】
-1. 精选 8~10 只 A 股标的，按综合确定性从高到低排序；优先选择与主力资金净流入/龙虎榜资金/强势题材形成共振的细分龙头，**避开重点监控池、严重异常波动、近期大额解禁/减持标的**，避免纯无量空涨题材；
+1. 本期只列有具体公司依据的 A 股研究线索，按依据充分程度排序，最多 10 只，不设最低数量。缺少公司层面的证据时 stocks 返回 []。不得用板块热度推断个股订单、资金或涨幅，不预测收益，不给买卖指令。排除重点监控、严重异常波动、近期大额解禁或减持标的。
 2. 每只标的必须准确标注 signal_source：
    - "双信号共振"：所属板块位列近 7 天新闻联播热榜，且当前电报或盘面资金存在直接催化；
    - "新闻联播政策"：主要由新闻联播政策持续催化；
@@ -436,9 +436,8 @@ ${signal3Block}${macroAndRiskBlock}${constraintBlock}
       "sector": "一级标准板块名",
       "sub_concept": "细分概念",
       "signal_source": "双信号共振|新闻联播政策|财联社催化",
-      "gain_range": "+4%~+10%",
-      "logic": "选股核心逻辑（驱动依据+受益环节+操作建议，60字内）",
-      "risk": "主要风险点（25字内）",
+      "logic": "明确哪条电报或数据指向这家公司、受益环节和下一项可核查指标（80字内）",
+      "risk": "哪些事实会推翻本条判断（40字内）",
       "horizon": "短线|中线",
       "strength": "强|中|弱",
       "strength_reason": "政策直接受益|业绩超预期|资金异动|题材炒作"

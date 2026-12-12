@@ -1,4 +1,4 @@
-import type { HorizonName, MarketName, SignalSource, StockPick, StrengthName } from "./types.ts";
+import type { HorizonName, MarketName, ReportConstraints, ReportSlot, RiskRadarSnapshot, SignalSource, StockPick, StrengthName } from "./types.ts";
 
 /** 判断是否为北交所老号段（43x/83x/87x 绝大多数已迁移至 920xxx）。 */
 export function isLegacyBseCode(rawCode: string): boolean {
@@ -70,7 +70,7 @@ export function sanitizeStocks(
       sector: sector.slice(0, 30),
       sub_concept: String(rec.sub_concept ?? "").trim().slice(0, 30),
       signal_source: signal,
-      gain_range: gainRange && gainRange !== "不确定" ? gainRange.slice(0, 24) : "+3%~+8%",
+      gain_range: gainRange && gainRange !== "不确定" ? gainRange.slice(0, 24) : "",
       logic: String(rec.logic ?? "").trim().slice(0, 140),
       risk: String(rec.risk ?? "").trim().slice(0, 80) || "注意题材兑现与仓位控制",
       horizon: normalizeHorizon(rec.horizon),
@@ -79,4 +79,21 @@ export function sanitizeStocks(
     });
   }
   return out.slice(0, 10);
+}
+
+export function hasRiskName(name: string) {
+  return /^(?:S?\*?ST|退市)|退$/i.test(name.trim());
+}
+
+// The model's research notes stay independent of the quant shortlist and trading score.
+export function sanitizeReportStocks(
+  raw: unknown, slot: ReportSlot, constraints?: ReportConstraints, radar?: RiskRadarSnapshot | null,
+): StockPick[] {
+  const allowed = (values: string[] | undefined, value: string) => !values?.length || values.includes(value);
+  return sanitizeStocks(raw, { defaultSignal: slot === "evening" ? "新闻联播政策" : "财联社催化" })
+    .filter(s => !!s.logic && !hasRiskName(s.name) && !isLegacyBseCode(s.code)
+      && !["HIGH", "CRITICAL"].includes(radar?.riskByCode[s.code]?.level ?? "")
+      && allowed(constraints?.markets, s.market) && allowed(constraints?.horizons, s.horizon)
+      && allowed(constraints?.strengths, s.strength))
+    .map(s => ({ ...s, gain_range: "" }));
 }

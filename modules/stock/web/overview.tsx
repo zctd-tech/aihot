@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { redirect, useLoaderData, useLocation, useNavigate, useSearchParams } from "react-router";
 import { SITE } from "@aihot/site";
-import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
+import { cachedPage, loadOr404, pagePathname } from "@aihot/web/lib/api.server";
 import { pageMeta, siteLd } from "@aihot/web/lib/seo";
 import { IconDoc } from "@aihot/web/components/icons";
 import type { Screen } from "@aihot/web/components/shell/screens";
@@ -25,6 +25,7 @@ import {
   type StockQuoteView,
 } from "./api";
 import { FilterSelect, FilterToggle } from "./components/FilterControls";
+import { InsightShortlist } from "./components/InsightShortlist";
 import { IndicesBar } from "./components/IndicesBar";
 import { MacroRiskBar } from "./components/MacroRiskBar";
 import { MarketSignalsPanel } from "./components/MarketSignalsPanel";
@@ -36,7 +37,7 @@ export { pageHeaders as headers } from "@aihot/web/lib/api.server";
 
 export async function loader({ request }: { request: Request }) {
   const url = new URL(request.url);
-  if (url.pathname === "/") {
+  if (pagePathname(request) === "/") {
     const q = url.searchParams.get("q");
     if (q && q.trim()) throw redirect(`/all${url.search}`);
     if (url.searchParams.has("category") || url.searchParams.has("channel") || url.searchParams.has("tag")) {
@@ -65,7 +66,7 @@ export async function loader({ request }: { request: Request }) {
 
 export function meta() {
   const tags = pageMeta({
-    description: "融合每日《新闻联播》政策主线与财联社实时电报的双信号 A 股投资洞察、细分板块排行与个股关注清单。",
+    description: "先看 A 股优先研究名单，再核对联播原文、公司电报、板块资金和量化排名。",
     path: "/",
     jsonLd: siteLd(),
   });
@@ -194,9 +195,6 @@ export default function StockOverviewPage() {
 
   return (
     <div>
-      <IndicesBar initial={indices} />
-      <MacroRiskBar macro={macro} riskRadar={riskRadar} />
-
       <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -210,7 +208,7 @@ export default function StockOverviewPage() {
             </IntentLink>
           </div>
           <p className="mt-1 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">
-            融合《新闻联播》政策主线与财联社实时电报 · 每日 4 时段自动生成
+            盘前、午间、盘后、晚间更新 · 研究线索仅供核查
           </p>
         </div>
 
@@ -227,7 +225,7 @@ export default function StockOverviewPage() {
             </FilterSelect>
           )}
 
-          <div className="inline-flex rounded-control border border-line bg-bg-sunk p-0.5">
+          <div className="inline-flex max-w-full flex-wrap rounded-control border border-line bg-bg-sunk p-0.5">
             {ALL_SLOTS.map((slot) => {
               const has = overview.availableSlots.includes(slot);
               const active = activeSlot === slot;
@@ -235,6 +233,7 @@ export default function StockOverviewPage() {
                 <button
                   key={slot}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => switchParams(overview.date, slot)}
                   className={`rounded-mark px-2.5 py-1 text-ui-label font-medium transition-colors ${
                     active
@@ -270,17 +269,24 @@ export default function StockOverviewPage() {
         </div>
       )}
 
-      {/* 盘面情绪与主力资金信号面板（联动新闻联播与重点关注） */}
-      <MarketSignalsPanel
-        signals={signals}
-        activeSector={fSector}
-        onSelectSector={(sec) => setFSector(sec)}
-      />
+      {report?.selection && <InsightShortlist key={report.updatedAt} selection={report.selection} />}
+
+      {(indices.length > 0 || macro || riskRadar || signals) && (
+        <details className="mb-4 rounded-card border border-line bg-surface px-4">
+          <summary className="cursor-pointer py-3 text-ui-body-sm font-semibold text-ink-2 hover:text-accent">
+            最新市场行情{signals?.date ? " · " + signals.date : ""}　指数、宏观风险和板块资金
+          </summary>
+          <IndicesBar initial={indices} />
+          <MacroRiskBar macro={macro} riskRadar={riskRadar} />
+          <MarketSignalsPanel signals={signals} activeSector={fSector} onSelectSector={setFSector} />
+        </details>
+      )}
 
       {/* 核心主线摘要卡 */}
       {report && (
         <section className="mb-4 rounded-card border border-line bg-surface px-4.5 py-4 shadow-[var(--shadow-card)]">
           <div className="mb-2 flex flex-wrap items-center gap-2">
+            <h2 className="text-ui-body-lg font-semibold text-ink">时段研报</h2>
             <Badge tone={report.marketMood === "偏多" ? "hot" : report.marketMood === "偏空" ? "ok" : "amber"}>
               市场情绪：{report.marketMood || "震荡"}
             </Badge>
@@ -352,16 +358,18 @@ export default function StockOverviewPage() {
         <section className="rounded-card border border-line bg-surface shadow-[var(--shadow-card)]">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
             <div className="flex items-center gap-2">
-              <h2 className="text-ui-body-lg font-semibold text-ink">重点关注标的</h2>
+              <h2 className="text-ui-body-lg font-semibold text-ink">研报提及标的</h2>
               <Badge tone="neutral">{filteredStocks.length} 只</Badge>
             </div>
-            <span className="text-ui-caption text-ink-4">6 位代码前缀已校验 · 筛选不触发模型调用</span>
+            <span className="text-ui-caption text-ink-4">以下为模型解读 · 行情和风险为最新数据</span>
           </div>
           <div className="space-y-3 p-4">
             {!report ? (
               <EmptyState title="当前时段暂无已生成报告">
                 系统会在工作日盘前 08:30、午间 12:00、盘后 15:30 及每晚《新闻联播》解析后自动生成融合报告。
               </EmptyState>
+            ) : !report.stocks.length ? (
+              <EmptyState title="本期研报未点名个股">优先研究名单单独筛选。</EmptyState>
             ) : filteredStocks.length === 0 ? (
               <EmptyState title="当前筛选条件下无匹配标的">可放宽市场、周期或确定性筛选条件。</EmptyState>
             ) : (

@@ -10,6 +10,20 @@ let web: WebServer;
 const stockRequests: string[] = [];
 const api = fakeApi((url) => {
   if (url.pathname === '/api/health') return { ok: true };
+  if (url.pathname === '/api/stock/overview' && url.searchParams.get('date') === '2026-12-01') return {
+    date: '2026-12-01', availableDates: ['2026-12-01'], availableSlots: ['pre', 'mid'],
+    topSectors: { '7d': [], '30d': [], '1d': [], endDate: '2026-11-29' },
+    report: {
+      date: '2026-12-01', slot: url.searchParams.get('slot'), marketMood: '震荡', summary: '午间样例', stocks: [],
+      selection: { rankDate: '2026-11-30', replayed: true, cutoff: '2026-12-01T04:01:00Z', radar: '缺失',
+        items: [{ name: '电网样本', code: '600406', rank: 1, sector: '电网设备',
+          status: url.searchParams.get('slot') === 'mid' ? '优先研究' : '待验证',
+          policy: { date: '2026-11-29', seq: 2, excerpt: '工程投运' },
+          headline: url.searchParams.get('slot') === 'mid' ? { id: 1, title: '电网样本：项目中标', time: 1796089200 } : null }] },
+    },
+  };
+  if (url.pathname === '/api/stock/indices') return { items: [] };
+  if (['signals', 'risk-radar', 'macro'].includes(url.pathname.split('/').at(-1)!)) return null;
   if (url.pathname === '/api/stock/quant') {
     stockRequests.push(url.pathname);
     return {
@@ -114,4 +128,26 @@ test('stock quant route bypasses the 30s browser cache when rev query param is p
   await bypassed.text();
   assert.equal(stockRequests.at(-1), '/api/stock/quant');
   assert.match(bypassed.headers.get('cache-control') ?? '', /no-cache|no-store|max-age=0/);
+});
+
+test('stock insight shows the independent shortlist and the original broadcast even without AI picks', async () => {
+  for (const path of ['/?date=2026-12-01&slot=mid', '/stock?date=2026-12-01&slot=mid']) {
+    const response = await fetch(web.origin + path);
+    assert.equal(response.status, 200, web.logs());
+    const $ = cheerio.load(await response.text());
+    $('script').remove();
+    const section = $('section[aria-label="选股结果"]');
+    assert.match(section.text(), /优先研究/);
+    assert.match(section.text(), /电网样本：项目中标/);
+    assert.match(section.text(), /600406/);
+    assert.match(section.text(), /历史回放/);
+    assert.ok(section.find('a[href="/stock/xwlb?date=2026-11-29&seq=2#segment-2"]').length);
+  }
+});
+
+test('stock insight reveals the pending names when no company is corroborated', async () => {
+  const response = await fetch(web.origin + '/?date=2026-12-01&slot=pre');
+  assert.equal(response.status, 200, web.logs());
+  const $ = cheerio.load(await response.text());
+  assert.match($('section[aria-label="选股结果"] details[open]').text(), /等待个股催化或板块资金验证/);
 });
