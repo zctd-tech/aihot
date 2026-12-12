@@ -64,7 +64,13 @@ const ensured = new Set<string>();
 export async function getBoss({ supervise = false } = {}): Promise<PgBoss> {
   if (boss) return boss;
   starting ??= (async () => {
-    const b = new PgBoss({ connectionString: config.databaseUrl, max: 4, schema: "pgboss", application_name: "aihot-jobs", schedule: supervise, supervise });
+    const b = new PgBoss({
+      connectionString: config.databaseUrl, max: 4, schema: "pgboss", application_name: "aihot-jobs",
+      schedule: supervise, supervise,
+      // A stale active singleton stops even an idle worker fetching the next minute's tick.
+      // Refresh its DB state and the worker's copy within the gap after a 30 s polling window.
+      ...(supervise ? { superviseIntervalSeconds: 15, monitorIntervalSeconds: 15, queueCacheIntervalSeconds: 5 } : {}),
+    });
     b.on("error", (err) => console.error("[pg-boss]", logError(err)));
     try {
       await b.start();
