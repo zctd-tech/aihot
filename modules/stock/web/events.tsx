@@ -119,7 +119,10 @@ function News({ item }: { item: EventDetail }) {
         <small>{p.reason}</small>
       </div>)}</div>
     </div>
-    <p className="ev-note">分数只反映阅读优先级。利空也可能得高分，分数不代表上涨概率。</p>
+    <details className="ev-note">
+      <summary>分数不代表上涨概率。查看计分方法</summary>
+      <p>点名并核对股票代码计 40 分，解读中有同板块公司计 30 分，仅有板块计 20 分。标题或已核实的摘录中，带单位的数量和政策监管词各计 20 分。近 7 天任一关联板块的报道按条去重，含本条每条 5 分，最多 20 分。只统计当时已收录的报道。利空也可能得高分。</p>
+    </details>
   </section>;
 }
 
@@ -221,7 +224,7 @@ function Review({ stats, checked }: EventPage) {
     </table>
     {!stats.some(s => s.terms[0].count > 0) && <p>暂无完整样本。</p>}
     <p className="ev-note">单位为百分点。只采用当日入库且关联个股行情齐全的事件。多条报道可能关联相同公司或重叠日期，样本不独立，不能证明因果关系。</p>
-    <p className="ev-note">个股主力净额来自东方财富，收盘价采用东方财富或腾讯的不复权日线。除权除息会影响涨跌幅。{checked && "个股快照更新于 " + beijingDate(checked) + " " + beijingTime(checked) + "。"}</p>
+    <p className="ev-note">个股主力净额来自东方财富，收盘价采用东方财富、腾讯或新浪的不复权日线。除权除息会影响涨跌幅。{checked && "个股快照更新于 " + beijingDate(checked) + " " + beijingTime(checked) + "。"}</p>
   </details>;
 }
 
@@ -229,7 +232,9 @@ export default function Events() {
   const data = useLoaderData<typeof loader>();
   const [params] = useSearchParams();
   const item = data.detail;
-  const sector = item?.boards.find(b => b.name === params.get("sector")) ?? item?.boards[0];
+  const sector = item?.boards.find(b => b.name === params.get("sector"))
+    ?? item?.boards.find(b => b.board.net != null && b.board.changes[0] && b.stocks.some(s => s.net != null && s.changes[0]))
+    ?? item?.boards[0];
   return <div className="ev">
     <header className="ev-between">
       <div><h1 data-page-title="">事件追踪</h1><p>近 30 天 · 按日期和影响分排列{data.through && <span className="ev-origin"> · 行情截至 {data.through}</span>}</p></div>

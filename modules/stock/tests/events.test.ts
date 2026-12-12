@@ -8,7 +8,7 @@ import { buildApp } from "../../../apps/api/src/app.ts";
 import { stockServerModule } from "../server.ts";
 import { type EventPage } from "../events.ts";
 import { makeEventPage } from "../backend/events.ts";
-import { decodeCloses, eventPrices, requiredEventPrices } from "../backend/event-prices.ts";
+import { decodeCloses, eventPrices, reconcileCandles, requiredEventPrices } from "../backend/event-prices.ts";
 import { fundsPublication } from "../backend/funds-service.ts";
 import { decodeHistory } from "../backend/funds-study-service.ts";
 import { type Bars } from "../backend/funds-study.ts";
@@ -147,4 +147,22 @@ test("public API binds a published segment and company notice to their own evide
   assert.equal((await get("?date=" + addDays(day,1))).json<EventPage>().detail,null);
   assert.equal(await eventPrices.read(),null);
   assert.equal(await fundsPublication.read(),null);
+});
+
+test("untagged candles require the right ticker, closing date, time, price and volume and never supply flow", () => {
+  const day = "2026-12-11";
+  const fields = Array<string>(32).fill("");
+  fields[0] = "明阳智能";
+  fields[3] = "7.2";
+  fields[8] = "123456";
+  fields[30] = day;
+  fields[31] = "15:30:12";
+  const quote = 'var hq_str_sh601615="' + fields.join(",") + '";';
+  const row = { day, close: "7.200", volume: "123456" };
+  assert.deepEqual(reconcileCandles("sh601615", day, quote, [row]).bars[day], { close: 7.2, net: null });
+  assert.throws(() => reconcileCandles("sh601616", day, quote, [row]));
+  assert.throws(() => reconcileCandles("sh601615", day, quote.replace("15:30","14:30"), [row]));
+  for (const change of [{day:"2026-12-10"},{close:"7.3"},{volume:"123457"}]) {
+    assert.throws(() => reconcileCandles("sh601615", day, quote, [{ ...row, ...change }]));
+  }
 });

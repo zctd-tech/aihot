@@ -59,8 +59,7 @@ async function dailyFlow(code: string, through: string) {
 }
 
 // If the money flow provider is unavailable, keep prices comparable without inventing a net amount.
-async function dailyClose(code: string, through: string) {
-  const symbol = (code.startsWith("6") ? "sh" : code.startsWith("9") ? "bj" : "sz") + code;
+async function dailyClose(symbol: string, through: string) {
   const url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=" + symbol + ",day,,,65,";
   const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
   if (!res.ok) throw Error("行情 HTTP " + res.status);
@@ -86,6 +85,38 @@ export function decodeCloses(raw: unknown, symbol: string, through: string) {
   return { name, bars };
 }
 
+// Sina candles lack a ticker. Accept them only after reconciling the latest row
+// with a symbol-specific, dated closing quote (both price and trading volume).
+export function reconcileCandles(symbol: string, through: string, quote: string, raw: unknown) {
+  const fields = quote.split('hq_str_' + symbol + '="')[1]?.split('"')[0].split(",");
+  if (!fields?.[0] || fields[30] !== through || !fields[31] || fields[31] < "15:00") throw Error("缺少同日收盘报价");
+  const candles = z.array(z.object({ day: z.iso.date(), close: z.string(), volume: z.string() })).min(1).parse(raw);
+  const last = candles.at(-1)!;
+  if (last.day !== through || +last.close !== +fields[3] || +last.volume !== +fields[8] || !(+last.volume > 0)) {
+    throw Error("收盘价或成交量未对齐");
+  }
+  const bars: Bars = {};
+  for (const { day, close, volume } of candles) {
+    if (+volume <= 0 || !Number.isFinite(+volume)) continue;
+    if (day > through || !(+close > 0) || !Number.isFinite(+close) || bars[day]) throw Error("个股历史收盘数据异常");
+    bars[day] = { close: +close, net: null };
+  }
+  return { name: fields[0].trim(), bars };
+}
+
+async function sinaClose(symbol: string, through: string) {
+  const get = async (url: string) => {
+    const res = await fetch(url, { headers: { Referer: "https://finance.sina.com.cn/" }, signal: AbortSignal.timeout(7000) });
+    if (!res.ok) throw Error("历史行情 HTTP " + res.status);
+    return res;
+  };
+  const quote = await get("https://hq.sinajs.cn/list=" + symbol);
+  const text = new TextDecoder("gb18030").decode(await quote.arrayBuffer());
+  const candles = await get("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol="
+    + symbol + "&scale=240&ma=no&datalen=50");
+  return reconcileCandles(symbol, through, text, await candles.json());
+}
+
 export async function refreshEventPrices(sessions: Point[]) {
   const today = beijingDate(Date.now()), through = sessions.at(-1)!.date;
   const [old, rows] = await Promise.all([eventPrices.read(), publishedMarketEvents(eventStart(today), today)]);
@@ -93,6 +124,7 @@ export async function refreshEventPrices(sessions: Point[]) {
   const stocks: EventPrices["stocks"] = {};
   const needed = requiredEventPrices(rows, sessions);
   let missed = 0;
+  let tencentAvailable = true;
   for (const [code, { days, first }] of needed) {
     const prior = old?.stocks[code];
     const bars: Bars = {};
@@ -103,7 +135,12 @@ export async function refreshEventPrices(sessions: Point[]) {
       let fresh = isEmHostInCooldown(feed) ? null : await dailyFlow(code, through).catch(() => null);
       if (!fresh && [...days].some(d => !bars[d])) {
         await wait(500);
-        fresh = await dailyClose(code, through).catch(() => null);
+        const symbol = (code.startsWith("6") ? "sh" : code.startsWith("9") ? "bj" : "sz") + code;
+        if (tencentAvailable) fresh = await dailyClose(symbol, through).catch((err: unknown) => {
+          if (err instanceof Error && err.message === "行情 HTTP 501") tencentAvailable = false;
+          return null;
+        });
+        fresh ??= await sinaClose(symbol, through).catch(() => null);
       }
       if (fresh && (!name || name === fresh.name)) {
         name = fresh.name;
