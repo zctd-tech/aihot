@@ -4,6 +4,7 @@ import { sessionPrincipal, type AdminPrincipal } from "@aihot/backend/admin/auth
 import { PUBLIC_API_CORS } from "@aihot/contracts/http-policy";
 import { beijingDate } from "@aihot/contracts/time";
 import { marketFromCode } from "../backend/code-validator.ts";
+import { valuationPage } from "../backend/valuation-service.ts";
 import { fetchIndices } from "../backend/indices-fetcher.ts";
 import { fetchStockFundamental, fetchStockFundamentalsBatch } from "../backend/fundamentals-fetcher.ts";
 import { fetchMacroRadar } from "../backend/macro-fetcher.ts";
@@ -125,6 +126,10 @@ function parseLevel(raw: unknown): TelegraphLevel | undefined {
 
 export function registerStockRoutes(app: FastifyInstance): void {
   // ── 公开只读接口 ──────────────────────────────────────────────────────────
+
+  app.get("/api/stock/valuation", async (_req, reply) => {
+    return reply.header("Cache-Control", "public, max-age=300").send(await valuationPage());
+  });
 
   app.get("/api/stock/indices", async (_req, reply) => {
     const data = await fetchIndices();

@@ -1,3 +1,5 @@
+import { band, nextLevel, toCents, valuationRank, type ValuationPage } from "../valuation.ts";
+import { monthlyProxy, parsePercentiles, summarize, treasuryPair, universe, weeklySeries } from "../backend/valuation-service.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
@@ -1746,4 +1748,60 @@ test("investment journal uses dated evidence and rejects internal fields in mode
   assert.deepEqual(await listDistilledInsights({ status: "ACTIVE" }).then((items) =>
     items.filter((item) => item.sourceDates.includes(date))), []);
   assert.equal(DailyReviewInsightsSchema.safeParse({ next_day_focus: ["核对 totalFees=null 的记录"] }).success, false);
+});
+
+test("valuation thresholds, yield inversion, ties, invalid data and historical cutoff", () => {
+  assert.deepEqual([0, 20, 20.01, 49.99, 50, 79.99, 80, 100].map(band), [0, 0, 1, 1, 2, 2, 3, 3]);
+  const counts = { below: 89, equal: 2, count: 100 };
+  assert.equal(valuationRank(counts, "PE"), 90);
+  assert.ok(Math.abs(valuationRank(counts, "DY") - 10) < 1e-8);
+  assert.equal(valuationRank({ below: 0, equal: 100, count: 100 }, "PB"), 50);
+  const history = Array.from({ length: 52 }, (_, day) => ({
+    date: new Date(Date.UTC(2026, 0, day + 1)).toISOString().slice(0, 10), value: day + 1,
+  }));
+  const points = [...history, ...weeklySeries("bad|20160301,100|20260302,100|20260225,-1|20260301,26")];
+  const row = summarize(points.reverse(), "PS", "2026-03-01")!;
+  assert.deepEqual([row.count, row.below, row.equal, row.start, row.date], [53, 25, 2, "2026-01-01", "2026-03-01"]);
+  assert.equal(summarize(points, "PE", "2026-02-25"), null);
+  assert.equal(summarize(history.slice(0, 5), "PE", "2026-03-01"), null);
+  assert.ok(Math.abs(nextLevel(1, 2) - 0.9216) < 1e-9);
+});
+
+test("valuation sources preserve metric identity, dates and missing cells", () => {
+  const row = universe.find((i) => i.code === "HSTECH")!;
+  const html = '<table><tr><th>指数</th><th>数据日</th><th>PB</th><th>PS</th><th>PS 分位</th></tr>' +
+    '<tr id="idx-HSTECH"><td><a href="/index/hstech/">恒生科技</a></td><td data-v="2026-11-11"></td>' +
+    '<td data-v="2.18"></td><td data-v="1.40"></td><td data-v="1.2"></td></tr></table>';
+  const values: unknown[] = [];
+  for (const h of [html, html.replace("hstech", "hsi"), html.replace("1.2", "")]) {
+    parsePercentiles(h, [row], (_, v) => values.push(v));
+  }
+  assert.deepEqual(values, [{ date: "2026-11-11", value: 1.4, rank: 1.2 }]);
+  const history = Array.from({ length: 120 }, (_, i) => "[Date.UTC(" + (2017 + Math.floor(i / 12)) + ", " + i % 12 + ", 1),20.2]");
+  const monthly = "calculated on <b>11 December 2026</b>; detailPE_data = [" + history.join(",") + "];";
+  assert.equal(monthlyProxy(monthly, "2026-12-10"), null);
+  assert.equal(monthlyProxy(monthly, "2026-12-12")?.rank, 50);
+  assert.deepEqual(treasuryPair([
+    { SOLAR_DATE: "2026-11-12", EMM00166466: 1.65, EMG00001310: 5.01 },
+    { SOLAR_DATE: "2026-11-11", EMM00166466: 1.60, EMG00001310: null },
+    { SOLAR_DATE: "2026-11-10", EMM00166466: 1.5965, EMG00001310: 4.98 },
+  ], "2026-11-11"), { date: "2026-11-10", cn: 1.5965, us: 4.98 });
+});
+
+test("core valuation separates published readings from reference values", async (t) => {
+  const app = await buildApp();
+  t.after(() => app.close());
+  const res = await app.inject({ method: "GET", url: "/api/stock/valuation" });
+  assert.equal(res.statusCode, 200);
+  const page = res.json<ValuationPage>();
+  assert.equal(page.snapshot, null);
+  const rows = page.universe;
+  assert.equal(new Set(rows.map((r) => r.code)).size, 80);
+  assert.deepEqual(["PE", "PB", "DY", "PS"].map((m) => rows.filter((r) => r.metric === m).length), [24, 44, 9, 3]);
+  assert.deepEqual([0, 1, 2, 3].map((i) => rows.filter((r) => band(r.rank) === i).length), [31, 14, 26, 9]);
+  const checks = rows.filter((r) => r.csi);
+  assert.equal(checks.length, 11);
+  assert.equal(checks.filter((r) => band(valuationRank(r.csi!, "PE")) === band(r.rank)).length, 7);
+  assert.equal(rows.filter((r) => r.lx && toCents(r.lx.day) === toCents(r.reference)).length, 21);
+  assert.equal(rows.find((r) => r.code === "000985")!.rank, 70.6);
 });
