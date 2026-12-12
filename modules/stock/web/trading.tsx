@@ -17,6 +17,7 @@ import {
   type TrackingWatchView,
   type TradingConsoleResponse,
 } from "./api";
+import { PaperFundsPanel, PlanFundsReview } from "./paper-funds";
 import { useStockAdmin } from "./layout";
 
 export const handle: Screen = { tab: "stock", name: "开放验证" };
@@ -350,7 +351,7 @@ export default function StockTradingPage() {
             <HelpTip
               title="先进先出闭环已实现收益"
               term="FIFO Realized P&L"
-              desc="只统计已经完成「买入→卖出」完整闭环的真实落袋盈亏；左边是不扣税费的毛收益，右边是扣完佣金与印花税后的真实净收益。"
+              desc="只统计模拟盘完成买入和卖出后的闭环盈亏。左侧为模拟毛收益，右侧为扣除佣金和印花税后的模拟净收益。"
             />
           </div>
           <div className="num mt-1 text-ui-body-lg font-bold text-ink">
@@ -364,6 +365,8 @@ export default function StockTradingPage() {
           </div>
         </div>
       </section>
+
+      {trading.systemExecutionMode === "paper" && <PaperFundsPanel data={trading.fundsPreview} />}
 
       {/* 1.5 风浪越大 · 鱼越贵：全网舆情风暴独立卡片 */}
       <SentimentWaveCard initial={sentimentWave} />
@@ -518,6 +521,7 @@ export default function StockTradingPage() {
                   </div>
 
                   <p className="mt-3 text-ui-body-sm leading-[1.7] text-ink-2">{plan.summary}</p>
+                  {plan.fundsReview && <PlanFundsReview review={plan.fundsReview} />}
 
                   {appliedInsights.length > 0 && (
                     <div className="mt-2.5 rounded-control border border-line-soft bg-bg-sunk/60 px-3.5 py-2.5">

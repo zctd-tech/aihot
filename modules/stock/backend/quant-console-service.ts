@@ -1,3 +1,5 @@
+import { publishedTradingPlans } from "@aihot/backend/publication/stock-paper";
+import { closeObservation, paperReview, readPaperSources } from "./paper-funds.ts";
 import { getPaperLedgerSummary } from "./paper-ledger-summary.ts";
 import { sql } from "@aihot/backend/db";
 import { getTrackingDashboardData } from "./position-tracking-service.ts";
@@ -262,7 +264,7 @@ export async function getTradingConsoleData() {
   const executionMode = (process.env.STOCK_EXECUTION_MODE || "paper").toLowerCase();
   const accountKey = "paper:default";
 
-  const [acctRows, positions, plans, riskEvents, orderAttempts, realizedTrades, tracking, distilledInsights, ledgerSummary] = await Promise.all([
+  const [acctRows, positions, plans, riskEvents, orderAttempts, realizedTrades, tracking, distilledInsights, ledgerSummary, sources] = await Promise.all([
     sql<{
       account_key: string;
       execution_mode: string;
@@ -306,32 +308,7 @@ export async function getTradingConsoleData() {
       WHERE p.account_key = ${accountKey} AND p.quantity > 0
       ORDER BY p.buy_date ASC
     `,
-    sql<{
-      plan_id: string;
-      business_date: string;
-      target_execution_date: string | null;
-      execution_mode: string;
-      status: string;
-      evidence_hash: string;
-      summary: string;
-      market_regime: string;
-      max_exposure_pct: number;
-      items_json: unknown[];
-      risk_audit_json: Record<string, unknown>;
-      generated_by: string;
-      reviewed_by: string | null;
-      review_note: string | null;
-      reviewed_at: Date | null;
-      created_at: Date;
-    }[]>`
-      SELECT plan_id, to_char(business_date, 'YYYY-MM-DD') AS business_date,
-             to_char(target_execution_date, 'YYYY-MM-DD') AS target_execution_date, execution_mode, status, evidence_hash, summary, market_regime,
-             max_exposure_pct, items_json, risk_audit_json, generated_by,
-             reviewed_by, review_note, reviewed_at, created_at
-      FROM stock_trade_plans
-      ORDER BY created_at DESC
-      LIMIT 12
-    `,
+    publishedTradingPlans(),
     sql<{
       id: string;
       business_date: string;
@@ -423,12 +400,14 @@ export async function getTradingConsoleData() {
     })),
     listDistilledInsights({ status: "ACTIVE", limit: 10 }).catch(() => [] as DistilledInsightView[]),
     getPaperLedgerSummary(),
+    executionMode === "paper" ? readPaperSources() : null,
   ]);
 
   const acct = acctRows[0];
   const marketValue = positions.reduce((acc, p) => acc + (p.last_price || p.avg_cost) * p.quantity, 0);
   return {
     systemExecutionMode: executionMode,
+    fundsPreview: sources ? closeObservation(sources) : null,
     signalThresholds: {
       buy: STRONG_BUY_SIGNAL_THRESHOLD,
       sell: STRONG_SELL_SIGNAL_THRESHOLD,
@@ -494,6 +473,7 @@ export async function getTradingConsoleData() {
       maxExposurePct: p.max_exposure_pct,
       items: Array.isArray(p.items_json) ? p.items_json : [],
       riskAudit: p.risk_audit_json,
+      fundsReview: sources && p.execution_mode === "paper" ? paperReview(p.funds_observation, p.business_date, sources.study) : null,
       generatedBy: p.generated_by,
       reviewedBy: p.reviewed_by,
       reviewNote: p.review_note,

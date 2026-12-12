@@ -157,6 +157,7 @@ export function FundsStudy({ study, latest }: { study?: Study | null; latest?: s
       </div>
     </details>}
     <Methods study={study} />
+    <p className="ft-note"><Link to="/stock/trading#funds">前往开放验证，查看模拟计划的联播资金证据 →</Link></p>
     <Samples key={horizon} study={study} horizon={horizon} />
     <p className="ft-note">以上为本站对视频思路的历史检验。确认标准和观察期由本站设定。历史结果不代表未来收益。</p>
   </section>;

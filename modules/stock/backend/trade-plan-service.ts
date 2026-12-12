@@ -1,3 +1,4 @@
+import { freezeForPlan, observationFor, observationNote, readPaperSources } from "./paper-funds.ts";
 import { acquireStockTaskLock } from "./stock-task-lock.ts";
 import { getNextConfirmedTradingDate, getPreviousConfirmedTradingDate, isConfirmedTradingDay } from "./trading-calendar.ts";
 import crypto from "node:crypto";
@@ -556,12 +557,26 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     };
   };
 
+  const rankByInst = new Map(rankRows.map((r) => [r.instrument, r]));
+  const paperOnly = executionMode === "paper" && account.execution_mode === "paper";
+  const fundsObservation = paperOnly ? freezeForPlan(
+    await readPaperSources(), businessDate, rankRows[0]!.prediction_date,
+    [
+      ...rankRows.slice(0, 12).map(r => ({ instrument: r.instrument, sectorName: r.sector_name ?? "" })),
+      ...posRows.map(p => ({
+        instrument: p.instrument,
+        sectorName: rankByInst.get(p.instrument)?.sector_name || trackingByInst.get(p.instrument)?.sectorName || "",
+      })),
+    ], Date.now(),
+  ) : null;
+
   // Freeze immutable EvidenceBundle（完整融合量化 + 投资洞察 + 复盘 + 板块 + 新闻联播 + 长期跟踪档案）
   const evidence = {
     businessDate,
     predictionDate: rankRows[0]!.prediction_date,
     executionDate: rankRows[0]!.execution_date,
     modelVersionId: Number(rankRows[0]!.model_version_id),
+    ...(fundsObservation && { fundsObservation }),
     account: {
       accountKey: account.account_key,
       executionMode: account.execution_mode,
@@ -663,7 +678,6 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     ...posRows.map((p) => p.instrument),
     ...rankRows.slice(0, 15).map((r) => r.instrument),
   ]);
-  const rankByInst = new Map(rankRows.map((r) => [r.instrument, r]));
   const posByInst = new Map(posRows.map((p) => [p.instrument, p]));
 
   // Step 1: 二元准入与风险否决裁决（融合 a-stock-data 监控池/异动池/解禁/高质押排雷）
@@ -858,6 +872,7 @@ export async function generateEvidenceFrozenTradePlan(opts: {
 3. **单票与仓位克制**：单票 target_weight_pct <= 35，总仓位结合 riskAppetiteScore 与沉淀复盘心得合理控制；
 4. **强制运用沉淀复盘心得**：必须逐条对照【已沉淀的长期复盘心得库】中的 actionRule 审视每笔买卖/持有/空仓决定，并在 applied_insight_keys、review_insight_note 及每条 rationale 中体现对应复盘心得的落地执行。
 
+${fundsObservation ? "5. 仅供模拟验证。对照 fundsObservation 中的联播方向、市场环境与首日资金，仅使用 instruments 明确匹配的板块。若相关，在理由中说明是否同向。板块信号不能重复计分、放宽准入、改变仓位上限或单独触发买卖。数据缺失不作反向判断。" : ""}
 【已沉淀的长期复盘心得库（开放验证必须对照遵守）】
 ${JSON.stringify(evidence.distilledReviewInsights, null, 2)}
 
@@ -874,7 +889,7 @@ ${JSON.stringify(evidence, null, 2)}`;
         capability: "stockTradePlan",
         purpose: "stock_trade_plan_generate",
         subject: `trade_plan:${businessDate}`,
-        promptVersion: TRADE_PLAN_PROMPT_VERSION,
+        promptVersion: fundsObservation ? "stock-trade-plan-v4-paper-funds" : TRADE_PLAN_PROMPT_VERSION,
         system: promptSystem,
         user: promptUser,
         schema: AgentTradePlanSchema,
@@ -1085,6 +1100,7 @@ ${JSON.stringify(evidence, null, 2)}`;
     const p = posByInst.get(it.instrument);
     const sigEv = signalEvalByInst.get(it.instrument);
     const blocked = blockedSet.has(it.instrument);
+    const observation = observationFor(fundsObservation, it.instrument);
     return {
       instrument: it.instrument,
       code: it.instrument.slice(2),
@@ -1100,7 +1116,7 @@ ${JSON.stringify(evidence, null, 2)}`;
       sentimentScore: r?.sentiment_score ?? null,
       signalScore: sigEv?.signalScore ?? null,
       signalLevel: sigEv?.level ?? (it.action === "HOLD" ? "HOLD_TRACK" : undefined),
-      signalReasons: sigEv?.reasons ?? [],
+      signalReasons: observation ? [...(sigEv?.reasons ?? []), observationNote(observation)] : sigEv?.reasons ?? [],
       rationale: it.rationale,
       invalidationRule: it.invalidationRule,
       riskBlocked: blocked,
@@ -1217,6 +1233,7 @@ ${JSON.stringify(evidence, null, 2)}`;
         signalLevel: it.signalLevel,
         signalReasons: it.signalReasons,
         appliedReviewInsights: appliedInsightsSnapshot,
+        ...(fundsObservation && { fundsBoard: observationFor(fundsObservation, it.instrument) }),
         candidateMeta: r?.meta_json ?? {},
       },
       reasoningMd: `${it.rationale}${it.signalScore !== null && it.signalScore !== undefined ? `\n\n**信号强度**：${it.signalScore}/100（${(it.signalReasons ?? []).join("；")}）` : ""}${jev ? `\n\n**AI 准入裁决**：${jev.verdict}（P(是)=${(jev.yesProb * 100).toFixed(0)}% · 风险否决=${jev.riskVeto ? "是" : "否"}）` : ""}${appliedInsights.length > 0 ? `\n\n**参考沉淀复盘心得**：${appliedInsights.slice(0, 3).map((ins) => `「${ins.title}」`).join("、")}` : ""}\n\n**证伪条件**：${it.invalidationRule}`,
@@ -1240,6 +1257,7 @@ ${JSON.stringify(evidence, null, 2)}`;
       evidence: {
         evidenceHash,
         macro: evidence.macro,
+        ...(fundsObservation && { fundsBoardCount: fundsObservation.boards.length }),
         signalThresholds: { buy: STRONG_BUY_SIGNAL_THRESHOLD, sell: STRONG_SELL_SIGNAL_THRESHOLD },
         appliedReviewInsights: appliedInsightsSnapshot,
       },

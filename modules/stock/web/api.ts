@@ -1,3 +1,5 @@
+import type { PaperFunds, PaperReview } from "../paper-funds.ts";
+
 export type MarketName = "主板" | "创业板" | "科创板" | "北交所";
 export type HorizonName = "短线" | "中线";
 export type StrengthName = "强" | "中" | "弱";
@@ -918,6 +920,7 @@ export interface TrackingWatchView {
 }
 
 export interface TradePlanView {
+  fundsReview?: PaperReview | null;
   planId: string;
   businessDate: string;
   targetExecutionDate?: string | null;
@@ -937,6 +940,7 @@ export interface TradePlanView {
 }
 
 export interface TradingConsoleResponse {
+  fundsPreview?: PaperFunds | null;
   systemExecutionMode: string;
   signalThresholds?: {
     buy: number;
