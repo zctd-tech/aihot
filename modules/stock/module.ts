@@ -10,6 +10,7 @@ export const stockModule = defineModule({
         { path: "", file: "web/overview.tsx", id: "stock-home" },
         { path: "stock", file: "web/overview.tsx", id: "stock-overview" },
         { path: "stock/guide", file: "web/guide.tsx", id: "stock-guide" },
+        { path: "stock/events", file: "web/events.tsx", id: "stock-events" },
         { path: "stock/policy", file: "web/policy.tsx", id: "stock-policy" },
         { path: "stock/funds", file: "web/funds.tsx", id: "stock-funds" },
         { path: "stock/valuation", file: "web/valuation.tsx", id: "stock-valuation" },

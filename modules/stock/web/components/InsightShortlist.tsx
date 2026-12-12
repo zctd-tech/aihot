@@ -41,6 +41,10 @@ function Candidate({ pick }: { pick: InsightPick }) {
             {policy.date.slice(5)} 联播原文 ↗
           </Link>
           {policy.excerpt}
+          <Link className="ml-2 inline-block font-medium text-accent-ink hover:underline"
+            to={`/stock/events?date=${policy.date}&seq=${policy.seq}&sector=${encodeURIComponent(pick.sector)}`}>
+            追踪这条新闻 →
+          </Link>
         </p>
         {confirmation && (
           <p>

@@ -4,6 +4,7 @@ import { sessionPrincipal, type AdminPrincipal } from "@aihot/backend/admin/auth
 import { PUBLIC_API_CORS } from "@aihot/contracts/http-policy";
 import { beijingDate } from "@aihot/contracts/time";
 import { marketFromCode } from "../backend/code-validator.ts";
+import { eventPage } from "../backend/events.ts";
 import { policyPage } from "../backend/policy-service.ts";
 import { fundsPage } from "../backend/funds-page.ts";
 import { broadcastPage } from "../backend/broadcast-service.ts";
@@ -129,6 +130,17 @@ function parseLevel(raw: unknown): TelegraphLevel | undefined {
 
 export function registerStockRoutes(app: FastifyInstance): void {
   // ── 公开只读接口 ──────────────────────────────────────────────────────────
+
+  app.get("/api/stock/events", async (req, reply) => {
+    const parsed = z.object({
+      date: z.iso.date().optional(), seq: z.coerce.number().int().positive().max(10000).optional(),
+      wire: z.coerce.number().int().positive().optional(), source: z.enum(["wire", "tv"]).optional(),
+      verified: z.literal("1").optional(),
+    }).refine(q => !(q.seq && (!q.date || q.wire)) && !(q.verified && (q.seq || q.wire))).safeParse(req.query);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_query" });
+    const data = await eventPage({ ...parsed.data, verified: parsed.data.verified === "1" });
+    return reply.header("Cache-Control", "public, max-age=60").send(data);
+  });
 
   app.get("/api/stock/policy", async (req, reply) => {
     const parsed = z.object({

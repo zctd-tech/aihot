@@ -209,6 +209,8 @@ export default function StockOverviewPage() {
           </div>
           <p className="mt-1 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">
             盘前、午间、盘后、晚间更新 · 研究线索仅供核查
+            <IntentLink to={searchParams.get("date") ? "/stock/events?date=" + overview.date : "/stock/events"}
+              className="ml-2 inline-block font-medium text-accent-ink hover:underline">事件追踪 →</IntentLink>
           </p>
         </div>
 

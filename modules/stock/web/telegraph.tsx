@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useLoaderData } from "react-router";
+import { Link, useLoaderData } from "react-router";
 import { beijingStamp } from "@aihot/contracts/time";
 import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
@@ -186,7 +186,9 @@ export default function StockTelegraphPage() {
       <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">财联社实时电报</h1>
-          <p className="mt-1 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">15 秒增量推送 · A/B 级重要电报后台自动预生成 AI 解读</p>
+          <p className="mt-1 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">15 秒增量推送 · A/B 级重要电报后台自动预生成 AI 解读
+            <Link className="ml-2 inline-block font-medium text-accent-ink hover:underline" to="/stock/events?source=wire">追踪公司电报 →</Link>
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

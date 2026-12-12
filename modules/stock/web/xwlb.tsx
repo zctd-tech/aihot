@@ -264,6 +264,10 @@ export default function StockXwlbPage() {
                           ) : (
                             <span className="text-ui-body-lg font-[650] leading-[1.5] text-ink">{seg.title}</span>
                           )}
+                          {seg.mentions.length > 0 && (
+                            <Link to={`/stock/events?date=${detail.date}&seq=${seg.seq}`}
+                              className="text-ui-label font-medium text-accent-ink hover:underline">影响评分与后续表现 →</Link>
+                          )}
                           {seg.mentions.length > 0 ? (
                             seg.mentions.map((m) => (
                               <Badge key={m.sectorSlug} tone={m.direction === "利好" ? "accent" : "neutral"}>

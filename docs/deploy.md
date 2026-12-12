@@ -278,6 +278,7 @@ API 和 worker 必须共享同一个数据目录。Compose 把 `data` 卷挂到 
 | --- | --- |
 | [核心估值与联播记录](stock-valuation.md) | `stock-valuation.json`、`stock-broadcast.json`、`stock-broadcast-market.json`、`stock-broadcast-weights.json` |
 | [资金追踪与历史回测](stock-funds.md) | `stock-funds.json`、`stock-funds-study.json` |
+| [事件追踪](stock-events.md) | `stock-event-prices.json`，并复用资金追踪及回测快照 |
 | [央视节目目录](stock-policy.md) | `stock-policy-directory.json` |
 
 ### 看日志

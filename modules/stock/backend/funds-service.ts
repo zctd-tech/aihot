@@ -3,6 +3,7 @@ import { beijingDate, beijingTime } from "@aihot/contracts/time";
 import { moduleSnapshot } from "@aihot/backend/publication/module-snapshot";
 import { valuationPage } from "./valuation-service.ts";
 import { fundsSchema, mergeByDay, spread, type Funds, type Derivative } from "./funds-model.ts";
+import { refreshEventPrices } from "./event-prices.ts";
 import { refreshStudy } from "./funds-study-service.ts";
 import * as feeds from "./funds-sources.ts";
 
@@ -80,5 +81,9 @@ export async function refreshFunds() {
     console.warn("[stock/funds] 联播回测", error instanceof Error ? error.message.slice(0,160) : "刷新失败");
     return { failed: true };
   });
-  return { date, listed: next.history.at(-1)?.listed, missed: next.missed, study };
+  const events = await refreshEventPrices(sessions).catch((error: unknown) => {
+    console.warn("[stock/funds] 事件个股行情", error instanceof Error ? error.message.slice(0,160) : "刷新失败");
+    return { failed: true };
+  });
+  return { date, listed: next.history.at(-1)?.listed, missed: next.missed, study, events };
 }

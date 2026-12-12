@@ -22,6 +22,18 @@ const api = fakeApi((url) => {
           headline: url.searchParams.get('slot') === 'mid' ? { id: 1, title: '电网样本：项目中标', time: 1796089200 } : null }] },
     },
   };
+  if (url.pathname === '/api/stock/events') {
+    stockRequests.push(url.pathname + url.search);
+    const news = { id: '2026-11-29/2', date: '2026-11-29', seq: 2, title: '工程投运', timely: true,
+      sectors: ['电网设备'], stocks: ['电网样本 600406'], score: 55, observed: true };
+    return { through: '2026-11-30', items: [news], stats: [],
+      detail: { ...news, base: '2026-11-27', horizons: [{ date: '2026-11-30', index: 1 }, null, null],
+        parts: [{ label: '公司关联', points: 30, max: 40, reason: '同板块公司' }],
+        boards: [{ slug: 'grid', name: '电网设备', direction: '利好', excerpt: '新增电网', related: [],
+          recent: 1, previous: 0, source: '收盘快照',
+          board: { name: '电网设备', net: -2, changes: [{ change: -1, excess: -2 }, null, null] },
+          stocks: [{ code: '600406', name: '电网样本', net: 3, changes: [{ change: 1.8, excess: 0.8 }, null, null] }] }] } };
+  }
   if (url.pathname === '/api/stock/indices') return { items: [] };
   if (['signals', 'risk-radar', 'macro'].includes(url.pathname.split('/').at(-1)!)) return null;
   if (url.pathname === '/api/stock/quant') {
@@ -80,7 +92,7 @@ test('readers can reach the stock guide without a report and return to their sel
     const article = cheerio.load(await guide.text())('article');
     assert.match(article.find('h1').text(), /使用指南/);
     const links = article.find('a[href]').toArray().map(a => new URL(a.attribs.href!, web.origin));
-    for (const section of ['policy', 'xwlb', 'funds', 'telegraph', 'sectors', 'valuation', 'daily', 'quant', 'trading', 'journal']) {
+    for (const section of ['events', 'policy', 'xwlb', 'funds', 'telegraph', 'sectors', 'valuation', 'daily', 'quant', 'trading', 'journal']) {
       assert.ok(links.some(link => link.pathname === '/stock/' + section), section);
     }
     const back = article.find('a:contains("返回投资洞察")').attr('href');
@@ -150,4 +162,19 @@ test('stock insight reveals the pending names when no company is corroborated', 
   assert.equal(response.status, 200, web.logs());
   const $ = cheerio.load(await response.text());
   assert.match($('section[aria-label="选股结果"] details[open]').text(), /等待个股催化或板块资金验证/);
+});
+
+test('an insight links to the right event, separate stock and board flows, and fixed follow-up dates', async () => {
+  const overview = cheerio.load(await (await fetch(web.origin + '/stock?date=2026-12-01&slot=mid')).text());
+  const link = overview('a:contains("追踪这条新闻")').attr('href');
+  assert.ok(link);
+  const response = await fetch(new URL(link, web.origin));
+  assert.equal(response.status, 200, web.logs());
+  assert.equal(stockRequests.at(-1), '/api/stock/events?date=2026-11-29&seq=2');
+  const article = cheerio.load(await response.text())('article');
+  assert.equal(article.find('h2').text(), '工程投运');
+  assert.ok(article.find('a[href="/stock/xwlb?date=2026-11-29&seq=2#segment-2"]').length);
+  assert.match(article.text(), /-2.00 亿/);
+  assert.match(article.text(), /电网样本.*[+]3.00 亿/s);
+  assert.match(article.find('table').text(), /[+]1.80%.*待收盘/s);
 });
