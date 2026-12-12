@@ -216,6 +216,10 @@ export default function StockXwlbPage() {
                   <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                     <h2 className="text-ui-heading-sm font-semibold text-ink">{detail.date}《新闻联播》政策洞察</h2>
                     <div className="flex flex-wrap items-center gap-1.5">
+                      {detail.status === "done" && (
+                        <Link className="text-ui-label font-semibold text-accent-ink hover:underline"
+                          to={"/stock/funds?news=" + detail.date + "#broadcast"}>查看播后资金表现 →</Link>
+                      )}
                       {detail.marketMood && (
                         <Badge tone={detail.marketMood === "偏多" ? "hot" : detail.marketMood === "偏空" ? "ok" : "amber"}>
                           情绪：{detail.marketMood}

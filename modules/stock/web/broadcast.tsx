@@ -210,6 +210,7 @@ function Board({ page, news, code, seq }: { page: ValuationPage; news: Broadcast
       <span className="lb-windows"><span>前 7 天 {short(news.previousFrom)} 至 {short(news.previousEnd)} · {news.previousEpisodes} 期</span>
         <span>近 7 天 {short(news.from)} 至 {short(date)} · {news.recentEpisodes} 期</span></span>
       <span className="lb-meta">
+        <Link to={"/stock/funds?news=" + date + "#broadcast"}>播后资金表现 →</Link>
         <Link to={"/stock/xwlb?date=" + date}>查看当期新闻联播 →</Link></span>
     </div>
     {!full && <p className="cv-note">两周归档未满 14 期。缺期不算零条，暂停需要完整两周的筛选。</p>}

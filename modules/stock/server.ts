@@ -2,6 +2,7 @@ import { config } from "@aihot/backend/config";
 import { enqueueOn } from "@aihot/backend/jobs/queue";
 import { defineServerModule } from "@aihot/backend/modules";
 import { beijingDate } from "@aihot/contracts/time";
+import { refreshFunds } from "./backend/funds-service.ts";
 import { publishBroadcast } from "./backend/broadcast-service.ts";
 import { refreshBroadcastMarket } from "./backend/broadcast-market.ts";
 import { refreshValuations } from "./backend/valuation-service.ts";
@@ -163,6 +164,13 @@ export const stockServerModule = defineServerModule({
     stockTradePlanQueue,
   ],
   schedules: [
+    {
+      name: "stock.funds",
+      cron: "45 7,17,21 * * *",
+      missed: "skip",
+      when: collecting,
+      run: () => refreshFunds(),
+    },
     {
       name: "stock.valuation-broadcast",
       cron: "28 7,21,22 * * *",

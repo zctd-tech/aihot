@@ -16,6 +16,7 @@ export function useStockAdmin(): AdminSession {
 
 const SUB_NAV: Array<{ to: string; label: string; desc: string; exact: boolean; aliases?: string[] }> = [
   { to: "/", label: "投资洞察", desc: "双信号研报 · 板块排行", exact: true, aliases: ["/stock"] },
+  { to: "/stock/funds", label: "资金追踪", desc: "市场体检 · 联播验证", exact: false },
   { to: "/stock/valuation", label: "核心估值", desc: "全球指数 · 历史分位", exact: false },
   { to: "/stock/daily", label: "每日复盘", desc: "日报 · 周报 · 月报", exact: false, aliases: ["/stock/weekly", "/stock/monthly"] },
   { to: "/stock/quant", label: "量化回测", desc: "多模型融合 · 策略回测", exact: false },

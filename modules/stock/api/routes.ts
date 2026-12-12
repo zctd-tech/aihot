@@ -4,6 +4,7 @@ import { sessionPrincipal, type AdminPrincipal } from "@aihot/backend/admin/auth
 import { PUBLIC_API_CORS } from "@aihot/contracts/http-policy";
 import { beijingDate } from "@aihot/contracts/time";
 import { marketFromCode } from "../backend/code-validator.ts";
+import { fundsPage } from "../backend/funds-page.ts";
 import { broadcastPage } from "../backend/broadcast-service.ts";
 import { valuationPage } from "../backend/valuation-service.ts";
 import { fetchIndices } from "../backend/indices-fetcher.ts";
@@ -127,6 +128,12 @@ function parseLevel(raw: unknown): TelegraphLevel | undefined {
 
 export function registerStockRoutes(app: FastifyInstance): void {
   // ── 公开只读接口 ──────────────────────────────────────────────────────────
+
+  app.get("/api/stock/funds", async (req, reply) => {
+    const parsed = z.object({ news: z.iso.date().optional(), study: z.literal("1").optional() }).safeParse(req.query);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_date" });
+    return reply.header("Cache-Control", "public, max-age=60").send(await fundsPage(parsed.data.news, parsed.data.study === "1"));
+  });
 
   app.get("/api/stock/valuation/broadcast", async (req, reply) => {
     const parsed = z.object({

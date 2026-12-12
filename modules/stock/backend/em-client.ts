@@ -72,15 +72,22 @@ function enqueueSerial<T>(host: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-export async function emFetchJson<T>(
-  url: string,
-  opts: {
-    cacheKey?: string;
-    ttlMs?: number;
-    referer?: string;
-    timeoutMs?: number;
-  } = {},
-): Promise<T> {
+interface EmOptions {
+  cacheKey?: string;
+  ttlMs?: number;
+  referer?: string;
+  timeoutMs?: number;
+}
+
+export function emFetchJson<T>(url: string, opts: EmOptions = {}): Promise<T> {
+  return emRequest(url, opts, async res => await res.json() as T);
+}
+
+export function emFetchText(url: string, opts: EmOptions = {}) {
+  return emRequest(url, { ...opts, cacheKey: "text:" + (opts.cacheKey ?? url) }, res => res.text());
+}
+
+async function emRequest<T>(url: string, opts: EmOptions, decode: (response: Response) => Promise<T>): Promise<T> {
   const key = opts.cacheKey ?? url;
   const ttlMs = opts.ttlMs ?? 60_000;
   const cached = cache.get(key);
@@ -121,7 +128,7 @@ export async function emFetchJson<T>(
       throw new Error(`Eastmoney ${host} HTTP ${res.status}`);
     }
 
-    const data = (await res.json()) as T;
+    const data = await decode(res);
     if (ttlMs > 0) {
       cache.set(key, { expiresAt: Date.now() + ttlMs, value: data });
     }

@@ -8,6 +8,7 @@ export const stockWebModule = defineWebModule({
     section: "A 股情报",
     items: [
       { to: "/", label: "投资洞察", icon: IconTrendUp, end: true, covers: ["/stock"] },
+      { to: "/stock/funds", label: "资金追踪", icon: IconTrendUp },
       { to: "/stock/valuation", label: "核心估值", icon: IconChart },
       { to: "/stock/daily", label: "每日复盘", icon: IconDoc, covers: ["/stock/weekly", "/stock/monthly"] },
       { to: "/stock/quant", label: "量化回测", icon: IconChart },
@@ -24,7 +25,7 @@ export const stockWebModule = defineWebModule({
       to: "/",
       label: "A股",
       icon: IconTrendUp,
-      covers: ["/stock", "/stock/valuation", "/stock/quant", "/stock/trading", "/stock/journal", "/stock/telegraph", "/stock/sectors"],
+      covers: ["/stock", "/stock/funds", "/stock/valuation", "/stock/quant", "/stock/trading", "/stock/journal", "/stock/telegraph", "/stock/sectors"],
     },
     {
       key: "stock-review",
