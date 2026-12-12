@@ -4,6 +4,7 @@ import { sessionPrincipal, type AdminPrincipal } from "@aihot/backend/admin/auth
 import { PUBLIC_API_CORS } from "@aihot/contracts/http-policy";
 import { beijingDate } from "@aihot/contracts/time";
 import { marketFromCode } from "../backend/code-validator.ts";
+import { policyPage } from "../backend/policy-service.ts";
 import { fundsPage } from "../backend/funds-page.ts";
 import { broadcastPage } from "../backend/broadcast-service.ts";
 import { valuationPage } from "../backend/valuation-service.ts";
@@ -128,6 +129,17 @@ function parseLevel(raw: unknown): TelegraphLevel | undefined {
 
 export function registerStockRoutes(app: FastifyInstance): void {
   // ── 公开只读接口 ──────────────────────────────────────────────────────────
+
+  app.get("/api/stock/policy", async (req, reply) => {
+    const parsed = z.object({
+      date: z.iso.date().optional(), code: z.string().regex(/^[A-Za-z0-9-]{1,24}$/).optional(),
+      q: z.string().trim().max(60).optional(), issue: z.iso.date().optional(),
+      offset: z.coerce.number().int().min(0).max(100000).optional(),
+    }).safeParse(req.query);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_query" });
+    const data = await policyPage(parsed.data.date, parsed.data.code, parsed.data);
+    return reply.header("Cache-Control", "public, max-age=60").send({ data });
+  });
 
   app.get("/api/stock/funds", async (req, reply) => {
     const parsed = z.object({ news: z.iso.date().optional(), study: z.literal("1").optional() }).safeParse(req.query);

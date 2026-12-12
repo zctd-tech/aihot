@@ -222,6 +222,7 @@ function Broadcast({ page }: { page: FundsPage }) {
         {dates.map(d => <option key={d} value={d}>{d}</option>)}
       </select></label>
       <div className="flex flex-wrap gap-3">
+        <Link to={"/stock/policy?date=" + date + "#flow"}>政策与资金背离 →</Link>
         <Link to={"/stock/xwlb?date=" + date}>返回当期《新闻联播》 →</Link>
       </div>
     </div>

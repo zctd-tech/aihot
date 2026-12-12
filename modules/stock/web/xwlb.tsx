@@ -146,6 +146,7 @@ export default function StockXwlbPage() {
         </div>
 
         <div className="flex flex-wrap gap-4 text-ui-label font-semibold text-accent">
+          <Link to={"/stock/policy" + (detail?.status === "done" ? "?date=" + detail.date : "")}>政策风向 →</Link>
           <Link to="/stock/valuation?view=broadcast">查看指数联动 →</Link>
         </div>
         {admin.isAdmin && (
