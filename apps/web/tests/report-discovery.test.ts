@@ -25,7 +25,13 @@ const api = fakeApi((url) => {
       distilledInsights: [],
     };
   }
-  if (url.pathname.startsWith('/api/stock/')) {
+  if (url.pathname === '/api/stock/overview') {
+    return {
+      date: '2026-11-30', availableDates: ['2026-11-30'], availableSlots: [], report: null,
+      topSectors: { endDate: '2026-11-30', '7d': [], '30d': [], '1d': [] },
+    };
+  }
+  if (/^\/api\/stock\/(daily|weekly|monthly)\b/.test(url.pathname)) {
     stockRequests.push(url.pathname);
     return { today: '2026-11-30', currentPeriodKey: '2026-11', edition: null, index: [], trend: [] };
   }
@@ -45,6 +51,28 @@ for (const [tab, names] of [
     for (const name of names) assert.ok(panel.includes(name), `${tab} panel omits ${name}`);
   });
 }
+
+test('readers can reach the stock guide without a report and return to their selected period', async () => {
+  for (const [path, expectedReturn] of [
+    ['/', '/'],
+    ['/stock?date=2026-11-30&slot=mid&q=ignored', '/?date=2026-11-30&slot=mid'],
+  ] as const) {
+    const overview = await fetch(web.origin + path);
+    assert.equal(overview.status, 200, web.logs());
+    const entry = cheerio.load(await overview.text())('a:contains("使用指南")').attr('href');
+    assert.ok(entry);
+    const guide = await fetch(new URL(entry, web.origin));
+    assert.equal(guide.status, 200, web.logs());
+    const article = cheerio.load(await guide.text())('article');
+    assert.match(article.find('h1').text(), /使用指南/);
+    const links = article.find('a[href]').toArray().map(a => new URL(a.attribs.href!, web.origin));
+    for (const section of ['policy', 'xwlb', 'funds', 'telegraph', 'sectors', 'valuation', 'daily', 'quant', 'trading', 'journal']) {
+      assert.ok(links.some(link => link.pathname === '/stock/' + section), section);
+    }
+    const back = article.find('a:contains("返回投资洞察")').attr('href');
+    assert.equal(back, expectedReturn);
+  }
+});
 
 test('stock review navigation loads the requested period, including archived editions', async () => {
   for (const path of ['/stock/daily', '/stock/weekly', '/stock/monthly', '/stock/weekly/2026-W48', '/stock/monthly/2026-11']) {

@@ -557,6 +557,13 @@ export const SLOT_LABELS: Record<ReportSlot, string> = {
   evening: "晚间综合",
 };
 
+export function reportQuery(date: string | null, slot?: string | null): string {
+  const params = new URLSearchParams();
+  if (date) params.set("date", date);
+  if (slot) params.set("slot", slot);
+  return params.toString();
+}
+
 export async function fetchAdminSession(): Promise<AdminSession> {
   try {
     const res = await fetch("/api/stock/admin/session", { credentials: "same-origin" });

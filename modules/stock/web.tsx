@@ -7,7 +7,7 @@ export const stockWebModule = defineWebModule({
     sectionKey: "stock",
     section: "A 股情报",
     items: [
-      { to: "/", label: "投资洞察", icon: IconTrendUp, end: true, covers: ["/stock"] },
+      { to: "/", label: "投资洞察", icon: IconTrendUp, end: true, covers: ["/stock", "/stock/guide"] },
       { to: "/stock/policy", label: "政策风向", icon: IconRss },
       { to: "/stock/funds", label: "资金追踪", icon: IconTrendUp },
       { to: "/stock/valuation", label: "核心估值", icon: IconChart },

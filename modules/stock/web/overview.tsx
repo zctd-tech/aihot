@@ -3,13 +3,16 @@ import { redirect, useLoaderData, useLocation, useNavigate, useSearchParams } fr
 import { SITE } from "@aihot/site";
 import { cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta, siteLd } from "@aihot/web/lib/seo";
+import { IconDoc } from "@aihot/web/components/icons";
 import type { Screen } from "@aihot/web/components/shell/screens";
 import { Badge } from "@aihot/web/components/ui/Badge";
+import { IntentLink } from "@aihot/web/components/ui/IntentLink";
 import { EmptyState, MoreLink } from "@aihot/web/components/ui/Page";
 import {
   fetchStockFundamentalsClient,
   fetchStockQuotesClient,
   regenerateReportClient,
+  reportQuery,
   SLOT_LABELS,
   type IndexQuoteView,
   type MacroRadarResponse,
@@ -40,12 +43,7 @@ export async function loader({ request }: { request: Request }) {
       throw redirect(`/featured${url.search}`);
     }
   }
-  const date = url.searchParams.get("date");
-  const slot = url.searchParams.get("slot");
-  const qs = new URLSearchParams();
-  if (date) qs.set("date", date);
-  if (slot) qs.set("slot", slot);
-  const query = qs.toString();
+  const query = reportQuery(url.searchParams.get("date"), url.searchParams.get("slot"));
   const [overview, indices, signals, macro, riskRadar] = await Promise.all([
     loadOr404<OverviewResponse>(`/api/stock/overview${query ? `?${query}` : ""}`, { signal: request.signal }),
     loadOr404<{ items: IndexQuoteView[] }>("/api/stock/indices", { signal: request.signal }).catch(() => ({ items: [] })),
@@ -170,11 +168,8 @@ export default function StockOverviewPage() {
   const maxCount = Math.max(...topSectors.map((s) => s.count), 1);
 
   const switchParams = (nextDate: string, nextSlot?: ReportSlot) => {
-    const qs = new URLSearchParams();
-    if (nextDate) qs.set("date", nextDate);
-    if (nextSlot) qs.set("slot", nextSlot);
     const base = location.pathname === "/stock" ? "/stock" : "/";
-    void navigate(`${base}?${qs.toString()}`);
+    void navigate({ pathname: base, search: reportQuery(nextDate, nextSlot) });
   };
 
   const handleRegenerate = async () => {
@@ -204,7 +199,16 @@ export default function StockOverviewPage() {
 
       <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 data-page-title="" className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">A 股投资洞察</h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 data-page-title="" className="text-ui-heading-lg font-semibold leading-[1.3] text-ink">A 股投资洞察</h1>
+            <IntentLink
+              to={{ pathname: "/stock/guide", search: reportQuery(searchParams.get("date"), searchParams.get("slot")) }}
+              className="inline-flex h-9 items-center gap-1 rounded-full border border-accent/25 bg-accent-softer px-3 text-ui-caption-lg font-medium text-accent-ink transition-colors hover:border-accent/50 hover:bg-accent-soft lg:h-7 lg:px-2.5"
+            >
+              <IconDoc size={15} />
+              使用指南
+            </IntentLink>
+          </div>
           <p className="mt-1 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">
             融合《新闻联播》政策主线与财联社实时电报 · 每日 4 时段自动生成
           </p>

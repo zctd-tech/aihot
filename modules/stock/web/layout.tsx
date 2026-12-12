@@ -15,7 +15,7 @@ export function useStockAdmin(): AdminSession {
 }
 
 const SUB_NAV: Array<{ to: string; label: string; desc: string; exact: boolean; aliases?: string[] }> = [
-  { to: "/", label: "投资洞察", desc: "双信号研报 · 板块排行", exact: true, aliases: ["/stock"] },
+  { to: "/", label: "投资洞察", desc: "双信号研报 · 板块排行", exact: true, aliases: ["/stock", "/stock/guide"] },
   { to: "/stock/policy", label: "政策风向", desc: "产业热度 · 兑现进度", exact: false },
   { to: "/stock/funds", label: "资金追踪", desc: "市场体检 · 联播验证", exact: false },
   { to: "/stock/valuation", label: "核心估值", desc: "全球指数 · 历史分位", exact: false },
@@ -137,9 +137,11 @@ export default function StockLayout() {
         </div>
 
         <footer className="mt-8 border-t border-line-soft pt-4 text-center text-ui-caption text-ink-4">
-          {pathname === "/stock/valuation"
-            ? "公开数据仅供研究。历史分位不预测涨跌，也不构成投资建议。"
-            : "免责声明：以上内容由 AI 基于财联社电报与央视《新闻联播》公开资讯自动整理生成，仅供信息参考与研究，不构成任何投资建议；股市有风险，投资需谨慎。"}
+          {pathname === "/stock/guide"
+            ? "AI 解读、历史回测和模拟交易记录仅供研究，不构成投资建议。"
+            : pathname === "/stock/valuation"
+              ? "公开数据仅供研究。历史分位不预测涨跌，也不构成投资建议。"
+              : "免责声明：以上内容由 AI 基于财联社电报与央视《新闻联播》公开资讯自动整理生成，仅供信息参考与研究，不构成任何投资建议；股市有风险，投资需谨慎。"}
         </footer>
       </div>
     </StockAdminContext.Provider>
