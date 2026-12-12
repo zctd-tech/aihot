@@ -19,7 +19,7 @@ import type { ValuationPage } from "../valuation";
 import { broadcastUrl, relatedCodes, themes } from "../broadcast";
 import { useStockAdmin } from "./layout";
 
-export const handle: Screen = { tab: "stock-xwlb", name: "新闻联播" };
+export const handle: Screen = { tab: "stock", name: "新闻联播" };
 export { pageHeaders as headers } from "@aihot/web/lib/api.server";
 
 export async function loader({ request }: { request: Request }) {

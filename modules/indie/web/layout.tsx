@@ -1,12 +1,11 @@
 import { createContext, useContext, useEffect, useState } from "react";
-import { Link, Outlet, useLocation, useRevalidator } from "react-router";
+import { Link, Outlet, useLocation, useRevalidator, useSearchParams } from "react-router";
 import { SITE } from "@aihot/site";
 import { Wordmark } from "@aihot/site/brand/Logo.tsx";
-import { IconChevronDown, IconExternal, IconRss } from "@aihot/web/components/icons";
+import { IconExternal, IconRss } from "@aihot/web/components/icons";
 import { PhoneBar } from "@aihot/web/components/shell/PhoneBar";
-import { IntentLink } from "@aihot/web/components/ui/IntentLink";
-import { ChoiceTick, Sheet, sheetChoice } from "@aihot/web/components/ui/Sheet";
-import { fetchIndieAdminSession, triggerIndieSyncClient, type IndieAdminSession } from "./api";
+import { SectionNav } from "@aihot/web/components/shell/SectionNav";
+import { buildFeedHref, fetchIndieAdminSession, triggerIndieSyncClient, type IndieAdminSession } from "./api";
 
 const IndieAdminContext = createContext<IndieAdminSession>({ isAdmin: false });
 
@@ -14,23 +13,31 @@ export function useIndieAdmin(): IndieAdminSession {
   return useContext(IndieAdminContext);
 }
 
-const SUB_NAV = [
-  { to: "/indie", label: "精选观察", desc: "高分独立开发精选", exact: true },
-  { to: "/indie/hot", label: "热门创造", desc: "48h 热门产品榜", exact: false },
-  { to: "/indie/daily", label: "独立开发日报", desc: "日报 · 周报 · 月报", exact: false },
-];
+function IndieNav() {
+  const { pathname } = useLocation();
+  const [params] = useSearchParams();
+  const feed = pathname === "/indie";
+  const all = params.get("mode") === "all";
+  const filters = feed ? {
+    category: params.get("category"),
+    q: params.get("q"),
+    minScore: Number(params.get("minScore")) || null,
+  } : {};
+  return (
+    <SectionNav label="独立开发者观察" items={[
+      { to: buildFeedHref({ ...filters, mode: "selected" }), label: "精选观察", current: feed && !all },
+      { to: buildFeedHref({ ...filters, mode: "all" }), label: "全部动态", current: feed && all },
+      { to: "/indie/hot", label: "热门创造" },
+      { to: "/indie/daily", label: "开发日报" },
+    ]} />
+  );
+}
 
 export default function IndieLayout() {
-  const { pathname } = useLocation();
   const revalidator = useRevalidator();
   const [admin, setAdmin] = useState<IndieAdminSession>({ isAdmin: false });
-  const [navSheetOpen, setNavSheetOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
-
-  useEffect(() => {
-    setNavSheetOpen(false);
-  }, [pathname]);
 
   useEffect(() => {
     let active = true;
@@ -55,10 +62,6 @@ export default function IndieLayout() {
     }
   };
 
-  const activeSub = SUB_NAV.find((item) =>
-    item.exact ? pathname === item.to : pathname === item.to || pathname.startsWith(`${item.to}/`),
-  );
-
   return (
     <IndieAdminContext.Provider value={admin}>
       <div className="mx-auto max-w-[var(--page-max-wide)] pb-10">
@@ -68,110 +71,22 @@ export default function IndieLayout() {
               <Wordmark size={18} />
             </Link>
           }
-          actions={
-            <button
-              type="button"
-              onClick={() => setNavSheetOpen(true)}
-              aria-label="切换独立开发者观察栏目"
-              aria-expanded={navSheetOpen}
-              className="mr-1.5 inline-flex h-8 max-w-[148px] items-center gap-1 rounded-full border border-line-strong bg-surface px-3 text-ui-caption-lg font-semibold text-ink shadow-[var(--shadow-card)] transition-colors active:bg-bg-sunk"
-            >
-              <span className="truncate">{activeSub?.label ?? "精选观察"}</span>
-              <IconChevronDown size={13} className="shrink-0 text-ink-3" />
-            </button>
-          }
         />
-
-        <Sheet open={navSheetOpen} onClose={() => setNavSheetOpen(false)} title="独立开发者观察">
-          <ul className="mx-4 divide-y divide-line-soft">
-            {SUB_NAV.map((item) => {
-              const on = item.to === activeSub?.to;
-              return (
-                <li key={item.to}>
-                  <IntentLink
-                    to={item.to}
-                    onClick={() => setNavSheetOpen(false)}
-                    aria-current={on ? "page" : undefined}
-                    className={`-mx-2 rounded-tile px-2 ${sheetChoice(on)}`}
-                  >
-                    <span className="flex min-w-0 items-baseline gap-2.5">
-                      <span className="shrink-0">{item.label}</span>
-                      <span className="truncate text-ui-caption font-normal text-ink-4">{item.desc}</span>
-                    </span>
-                    {on && <ChoiceTick />}
-                  </IntentLink>
-                </li>
-              );
-            })}
-          </ul>
-          {admin.isAdmin && (
-            <div className="mx-4 mt-4 border-t border-line-soft pt-3">
-              <button
-                type="button"
-                disabled={syncing}
-                onClick={() => {
-                  setNavSheetOpen(false);
-                  void handleManualSync();
-                }}
-                className="w-full rounded-control border border-line-strong bg-surface py-2.5 text-ui-label font-medium text-ink-2 transition-colors active:bg-bg-sunk disabled:opacity-50"
-              >
-                {syncing ? "同步中…" : "立即同步最新数据"}
-              </button>
-            </div>
-          )}
-        </Sheet>
-
-        {/* 平板/折叠屏（lg ~ wide）保留横向切换条；手机端（< lg）已折叠进顶栏与底部 Sheet */}
-        <div className="mb-4 hidden flex-wrap items-center justify-between gap-2 lg:flex wide:hidden">
-          <nav aria-label="独立开发者观察视图切换" className="flex items-center gap-1.5 overflow-x-auto pb-1">
-            {SUB_NAV.map((item) => {
-              const active = item.exact
-                ? pathname === item.to
-                : pathname === item.to || pathname.startsWith(`${item.to}/`);
-              return (
-                <IntentLink
-                  key={item.to}
-                  to={item.to}
-                  aria-current={active ? "page" : undefined}
-                  className={`shrink-0 rounded-control px-3 py-1.5 text-ui-label font-medium transition-colors ${
-                    active
-                      ? "bg-accent text-accent-contrast"
-                      : "border border-line bg-surface text-ink-3 hover:text-ink"
-                  }`}
-                >
-                  {item.label}
-                </IntentLink>
-              );
-            })}
-          </nav>
-
-          {admin.isAdmin && (
-            <button
-              type="button"
-              disabled={syncing}
-              onClick={() => { void handleManualSync(); }}
-              className="h-8 shrink-0 rounded-full border border-line-strong bg-surface px-3 text-ui-caption font-medium text-ink-2 transition-colors hover:border-accent hover:text-accent disabled:opacity-50"
-            >
-              {syncing ? "同步中…" : "立即同步"}
-            </button>
-          )}
-        </div>
+        <IndieNav />
 
         {admin.isAdmin && (
-          <div className="mb-3 hidden items-center justify-end gap-2.5 wide:flex">
+          <div className="mb-3 flex flex-wrap items-center justify-end gap-2.5">
             {syncMsg && <span className="text-ui-caption text-ink-3">{syncMsg}</span>}
             <button
               type="button"
               disabled={syncing}
               onClick={() => { void handleManualSync(); }}
-              className="h-8 shrink-0 rounded-full border border-line-strong bg-surface px-3.5 text-ui-caption font-medium text-ink-2 transition-colors hover:border-accent hover:text-accent disabled:opacity-50"
+              className="min-h-11 shrink-0 lg:min-h-8 rounded-full border border-line-strong bg-surface px-3.5 text-ui-caption font-medium text-ink-2 transition-colors hover:border-accent hover:text-accent disabled:opacity-50"
             >
               {syncing ? "同步中…" : "立即同步最新数据"}
             </button>
           </div>
         )}
-
-        {syncMsg && <p className="mb-3 text-ui-caption text-ink-3 wide:hidden">{syncMsg}</p>}
 
         <div className="pt-2 lg:pt-0">
           <Outlet />

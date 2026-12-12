@@ -1,7 +1,7 @@
 // Feed filters: the channel and category choice (a row of tabs on desktop, a sheet behind the bar's filter
 // button on phones), the phone bar of 精选 and 全部, and search.
 import { useEffect, useRef, useState } from "react";
-import { Form, Link, useNavigation, useSearchParams } from "react-router";
+import { Form, Link, useLocation, useNavigation, useSearchParams } from "react-router";
 import { CATEGORY_KEYS, CATEGORY_LABELS, CHANNEL_LABELS, displayTag, type CategoryKey, type ChannelKey } from "@aihot/contracts/taxonomy";
 import { SITE } from "@aihot/site";
 import { IconClose, IconFilter, IconSearch } from "../../components/icons";
@@ -9,6 +9,8 @@ import { PillTabs } from "../../components/ui/Tabs";
 import { ChoiceTick, Sheet, sheetChoice } from "../../components/ui/Sheet";
 import { Wordmark } from "@aihot/site/brand/Logo.tsx";
 import { BarButton, PhoneBar } from "../../components/shell/PhoneBar";
+import { hotInNav, topicsInNav } from "../../components/shell/nav";
+import { SectionNav } from "../../components/shell/SectionNav";
 import { openSearch } from "../search/SearchOverlay";
 
 /** Same page with some query parameters changed (paging state dropped). */
@@ -52,17 +54,29 @@ export function CategoryTabs({ base, category, channel = "all", layoutId, classN
   return <PillTabs items={filterOptions(base, params, "全部").map(o => ({ ...o, prefetchOnPress: true }))} active={filterKey(category, channel)} layoutId={layoutId} label="筛选" className={className} />;
 }
 
-/**
- * The phone bar of 精选 and 全部: the brand, the 精选 | 全部 switch (a filter in use carries over), and
- * buttons for the filter sheet and search.
- */
-export function FeedBar({ base, category, channel }: { base: "/featured" | "/all"; category: CategoryKey | null; channel: ChannelKey }) {
+/** Only the two feeds share a filter. Search text and page numbers stay on their original page. */
+export function FeedNav() {
+  const { pathname } = useLocation();
   const [params] = useSearchParams();
-  const [sheet, setSheet] = useState(false);
-  const scope = (to: string) => {
-    const href = hrefWith(to, params, { q: null, tab: null, search: null });
-    return { to: href, rel: href.includes("?") ? "nofollow" : undefined };
+  const feed = (to: string, label: string) => {
+    const href = pathname === "/featured" || pathname === "/all"
+      ? hrefWith(to, params, { q: null, tab: null, search: null })
+      : to;
+    return { to, label, href, rel: href.includes("?") ? "nofollow" : undefined };
   };
+  return (
+    <SectionNav label="AI 资讯" items={[
+      feed("/featured", "精选"),
+      feed("/all", "全部动态"),
+      ...(hotInNav ? [{ to: "/hot", label: "热点榜" }] : []),
+      ...(topicsInNav ? [{ to: "/topics", label: "主题" }] : []),
+      { to: "/daily", label: "刊物", compactOnly: true },
+    ]} />
+  );
+}
+
+export function FeedBar({ base, category, channel }: { base: "/featured" | "/all"; category: CategoryKey | null; channel: ChannelKey }) {
+  const [sheet, setSheet] = useState(false);
   const filtered = filterKey(category, channel) !== "all";
   return (
     <>
@@ -71,18 +85,6 @@ export function FeedBar({ base, category, channel }: { base: "/featured" | "/all
           <Link to="/" aria-label={`${SITE.name} 首页`} className="flex h-11 items-center pl-2.5 pr-2 text-ink">
             <Wordmark size={18} />
           </Link>
-        }
-        center={
-          <PillTabs
-            size="sm"
-            layoutId="feed-scope"
-            label="看精选或全部"
-            active={base === "/featured" ? "featured" : "all"}
-            items={[
-              { key: "featured", label: "精选", ...scope("/featured"), resetScroll: true, prefetchOnPress: true },
-              { key: "all", label: "全部", ...scope("/all"), resetScroll: true, prefetchOnPress: true },
-            ]}
-          />
         }
         actions={
           <>

@@ -96,10 +96,10 @@ export function MarketSignalsPanel({
               <Badge tone="hot">{resonances.length} 个共振板块</Badge>
             </div>
             <span className="text-ui-caption text-ink-3">
-              点击卡片可筛选下方研报提及标的 · 点击「证据」直达新闻联播原文
+              点板块名筛选研报标的，点「证据」查联播摘录
             </span>
           </div>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 wide:grid-cols-4">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-2.5">
             {resonances.slice(0, 8).map((r) => {
               const selected = activeSector === r.name;
               return (
@@ -112,11 +112,12 @@ export function MarketSignalsPanel({
                   }`}
                 >
                   <div>
-                    <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <button
                         type="button"
                         onClick={() => onSelectSector?.(selected ? "" : r.name)}
-                        className="truncate text-left text-ui-body font-semibold text-ink hover:text-accent"
+                        aria-pressed={selected}
+                        className="text-left text-ui-body font-semibold text-ink hover:text-accent"
                       >
                         {r.name}
                       </button>
@@ -172,7 +173,7 @@ export function MarketSignalsPanel({
       <div className="grid grid-cols-1 divide-y divide-line-soft side:grid-cols-2 side:divide-x side:divide-y-0">
         {/* 左：东财板块主力净流入（自动关联新闻联播） */}
         <div className="p-4">
-          <div className="mb-2.5 flex items-center justify-between gap-2">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <span className="text-ui-body-sm font-semibold text-ink-2">主力净流入 Top</span>
             <div className="inline-flex rounded-control border border-line bg-bg-sunk p-0.5">
               {([["industry", "行业"], ["concept", "概念"]] as const).map(([key, label]) => (
@@ -200,9 +201,9 @@ export function MarketSignalsPanel({
                 return (
                   <div
                     key={`${flowTab}-${b.code}`}
-                    className="flex items-center justify-between gap-2 rounded-control bg-well px-3 py-2 text-ui-label"
+                    className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-control bg-well px-3 py-2 text-ui-label"
                   >
-                    <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       {b.xwlbSlug ? (
                         <IntentLink
                           to={`/stock/sectors?window=7d&slug=${encodeURIComponent(b.xwlbSlug)}`}
@@ -220,7 +221,7 @@ export function MarketSignalsPanel({
                       )}
                       {b.leader && <span className="truncate text-ui-caption text-ink-4">领涨：{b.leader}</span>}
                     </div>
-                    <div className="flex shrink-0 items-center gap-2.5 font-mono">
+                    <div className="ml-auto flex shrink-0 items-center gap-2.5 font-mono">
                       <span className={netPositive ? "font-semibold text-hot" : "font-semibold text-ok"}>
                         {netPositive ? "+" : ""}
                         {b.mainNetYi.toFixed(2)}亿
@@ -239,7 +240,7 @@ export function MarketSignalsPanel({
 
         {/* 右：同花顺题材归因 + 连板龙头（自动标注联播主线与重点关注） */}
         <div className="p-4">
-          <div className="mb-2.5 flex items-center justify-between gap-2">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <span className="text-ui-body-sm font-semibold text-ink-2">同花顺强势题材归因</span>
             <span className="text-ui-caption text-ink-4">带「联播」标签可点看政策证据</span>
           </div>
@@ -264,7 +265,7 @@ export function MarketSignalsPanel({
               {leaders.slice(0, 4).map((l) => (
                 <div
                   key={l.code}
-                  className="flex items-center justify-between gap-2 rounded-control bg-well px-3 py-2 text-ui-label"
+                  className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-control bg-well px-3 py-2 text-ui-label"
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <span className="font-semibold text-ink">{l.name}</span>

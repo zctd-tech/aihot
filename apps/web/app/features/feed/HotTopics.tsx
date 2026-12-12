@@ -19,34 +19,18 @@ function TrendMark({ trend }: { trend: HotStripEntry["trend"] }) {
   return <IconMinus size={14} strokeWidth={2.2} className="text-ink-4" aria-label="热度持平" />;
 }
 
-/**
- * The top of the hot ranking on the home page, kept quiet: a live dot, coloured ranks and titles, then
- * columns of fixed width so every row lines up — who is talking (精选组 faces, from sm), "N 热度" and an arrow for
- * where it is heading. The whole row lights up on hover. Phones show the top three in one line each, so
- * the feed starts on the first screen.
- */
+/** The full leaderboard has its own tab. Keep a compact preview alongside the feed. */
 export function HotTopics({ entries }: { entries: HotStripEntry[] }) {
   if (entries.length === 0) return null;
   return (
-    <section
-      aria-labelledby="hot-topics"
-      className="card relative mb-4 overflow-hidden bg-[radial-gradient(120%_90%_at_100%_0%,var(--hot-soft),transparent_55%)] px-3.5 pb-1 pt-2.5 lg:mb-6 lg:px-5 lg:pb-2 lg:pt-3.5"
-    >
-      <div className="flex items-center justify-between lg:mb-1">
-        <h2 id="hot-topics" className="flex items-center gap-2 text-ui-body-sm font-semibold text-ink">
-          <span className="relative flex size-2" aria-hidden="true">
-            <span className="absolute inline-flex size-full animate-ping rounded-full bg-hot opacity-40" />
-            <span className="relative inline-flex size-2 rounded-full bg-hot" />
-          </span>
-          当前热点
-        </h2>
-        <Link to="/hot" className="group -my-2 -mr-1.5 inline-flex h-10 items-center gap-1 px-1.5 text-ui-caption-lg text-ink-3 transition-colors hover:text-accent lg:my-0 lg:mr-0 lg:h-auto lg:px-0">
-          完整榜单 <IconArrowRight size={13} className="transition-transform duration-200 group-hover:translate-x-0.5" />
-        </Link>
-      </div>
+    <details className="card mb-4 px-3.5 lg:px-5">
+      <summary className="cursor-pointer py-3.5 text-ui-body-sm font-medium text-ink-2 hover:text-accent">
+        当前热点
+        <span className="ml-2 text-ui-label font-normal text-ink-3">查看热度前 {Math.min(entries.length, 5)} 名</span>
+      </summary>
       <ol>
         {entries.slice(0, 5).map((e, i) => (
-          <li key={e.storyPublicId ?? e.itemId ?? e.rank} className={i >= 3 ? "max-sm:hidden" : undefined}>
+          <li key={e.storyPublicId ?? e.itemId ?? e.rank}>
             <Link viewTransition
               to={hrefOf(e)}
               className="group -mx-2 grid min-h-10 sm:min-h-0 grid-cols-[20px_minmax(0,1fr)_auto] items-center gap-x-3 rounded-tile px-2 py-1.5 transition-colors hover:bg-bg-sunk/70 active:bg-bg-sunk sm:grid-cols-[20px_minmax(0,1fr)_120px_64px_20px] sm:gap-x-4 sm:py-2 dark:hover:bg-bg-muted/40"
@@ -68,6 +52,9 @@ export function HotTopics({ entries }: { entries: HotStripEntry[] }) {
           </li>
         ))}
       </ol>
-    </section>
+      <Link to="/hot" className="inline-flex min-h-11 items-center gap-1 text-ui-label font-medium text-accent-ink hover:underline">
+        完整榜单 <IconArrowRight size={13} />
+      </Link>
+    </details>
   );
 }

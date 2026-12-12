@@ -48,7 +48,7 @@ export function StockCard({
   );
 
   const sectorBadge = (
-    <Badge tone="accent">
+    <Badge tone="accent" className="max-w-full !h-auto !whitespace-normal py-0.5">
       {stock.sector}
       {stock.sub_concept ? ` · ${stock.sub_concept}` : ""}
       {sectorSlug ? " ↗" : ""}
@@ -62,7 +62,7 @@ export function StockCard({
         <span className="font-mono text-ui-caption-lg text-ink-3">{stock.code}</span>
         <Badge tone="neutral">{stock.market}</Badge>
         {sectorSlug ? (
-          <IntentLink to={`/stock/sectors?window=7d&slug=${encodeURIComponent(sectorSlug)}`}>
+          <IntentLink className="max-w-full" to={`/stock/sectors?window=7d&slug=${encodeURIComponent(sectorSlug)}`}>
             {sectorBadge}
           </IntentLink>
         ) : (

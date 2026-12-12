@@ -5,7 +5,7 @@ import { useContainedScroll } from "../ui/Page";
 import { SITE } from "@aihot/site";
 import { RingMark, Wordmark } from "@aihot/site/brand/Logo.tsx";
 import { useChangelogSeen } from "../../lib/local-state";
-import { activeSidebarItem, rail, railIsActive, sidebar, type NavItem } from "./nav";
+import { activeSidebarItem, activeTab, tabs, sidebar, type NavItem } from "./nav";
 import { useScreen } from "./screens";
 import { ThemeSwitch } from "./ThemeSwitch";
 import { Filings } from "./Filings";
@@ -48,6 +48,8 @@ function SideLink({ item, dot, active }: { item: NavItem; dot: boolean; active: 
 function Rail({ dot }: { dot: boolean }) {
   const { pathname } = useLocation();
   const { tab, home } = useScreen();
+  const items = tabs();
+  const active = activeTab(items, tab ?? home, pathname);
   const [railRef, railOverscroll] = useContainedScroll<HTMLElement>();
   return (
     <aside ref={railRef} className={`scrollbar-thin sticky top-0 hidden h-dvh w-16 shrink-0 flex-col items-center border-r border-line bg-sidebar px-1.5 pb-[max(14px,env(safe-area-inset-bottom))] pt-5 lg:flex wide:hidden short:overflow-y-auto short:pt-3 ${railOverscroll}`}>
@@ -55,8 +57,8 @@ function Rail({ dot }: { dot: boolean }) {
         <RingMark className="size-7" />
       </Link>
       <nav className="flex w-full flex-col gap-1" aria-label="主导航">
-        {rail().map((t) => {
-          const on = railIsActive(t, pathname, tab ?? home);
+        {items.map((t) => {
+          const on = t.key === active;
           const Icon = t.icon;
           return (
             <IntentLink

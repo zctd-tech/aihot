@@ -9,6 +9,8 @@ import { EmptyState } from "@aihot/web/components/ui/Page";
 import { HelpTip } from "./components/HelpTip";
 import {
   openRunQuantClient,
+  SLOT_LABELS,
+  type ReportSlot,
   type BacktestRunView,
   type QuantDashboardResponse,
 } from "./api";
@@ -25,7 +27,7 @@ export async function loader({ request }: { request: Request }) {
 export function meta() {
   return pageMeta({
     title: "A 股量化融合与策略回测",
-    description: "三模型融合选股、点时新闻情绪快照、T+1 组合回测与 AIHOT 历史研报实证验真。",
+    description: "三模型融合选股、点时新闻情绪快照、T+1 组合回测与历史时段研报验证。",
     path: "/stock/quant",
   });
 }
@@ -225,6 +227,7 @@ export default function StockQuantPage() {
   const navigate = useNavigate();
   const admin = useStockAdmin();
   const [runningMode, setRunningMode] = useState<string | null>(null);
+  const [showAllRanks, setShowAllRanks] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
@@ -331,95 +334,11 @@ export default function StockQuantPage() {
         <div className="rounded-card border border-line bg-surface px-4 py-2.5 text-ui-label text-warn">{errMsg}</div>
       )}
 
-      {/* 1. 模型矩阵与连续权重 */}
-      <section>
-        <h2 className="mb-3 flex items-center text-ui-heading-sm font-semibold text-ink">
-          模型矩阵与滚动权重分配
-          <HelpTip
-            title="模型矩阵与滚动权重"
-            term="Model Ensemble & Rolling Weights"
-            desc="系统会定期检验每个子模型近期选股准不准，表现越好的模型在最终综合打分里占的权重越高。"
-          />
-        </h2>
-        {quant.models.length === 0 ? (
-          <EmptyState title="尚未注册模型制品">点击上方「运行全量量化流水线」即可拉取行情并完成三模型训练与融合。</EmptyState>
-        ) : (
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-            {quant.models.map((m) => {
-              const info = getModelInfo(m.modelId);
-              const rankIc = Number(m.metrics?.rankIcMean ?? 0);
-              const top5 = Number(m.metrics?.top5ExcessMean ?? 0);
-              const deviceRaw = m.metrics?.device ? String(m.metrics.device).toLowerCase() : null;
-              const deviceLabel = deviceRaw ? DEVICE_LABELS[deviceRaw] ?? deviceRaw.toUpperCase() : null;
-              const algoLabel = ALGORITHM_LABELS[m.algorithm] ?? m.algorithm;
-              const featLabel = FEATURE_LABELS[m.featureSet] ?? m.featureSet;
-              const roleInfo = ROLE_MODE_LABELS[m.roleMode] ?? { label: m.roleMode, desc: "模型当前运行模式。" };
-              return (
-                <div key={m.modelId} className="rounded-card border border-line bg-surface p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex min-w-0 items-center text-ui-body font-bold text-ink">
-                      <span className="truncate">{info.label}</span>
-                      <HelpTip title={info.label} term={info.term} desc={info.desc} guide={info.guide} />
-                    </span>
-                    <Badge tone={m.roleMode === "ACTIVE" ? "accent" : "neutral"} title={roleInfo.desc}>
-                      {roleInfo.label}
-                    </Badge>
-                  </div>
-                  <p className="mt-1 text-ui-caption text-ink-4">
-                    {algoLabel} · {featLabel}
-                    {deviceLabel ? ` · ${deviceLabel}` : ""}
-                  </p>
-                  <div className="mt-3 grid grid-cols-3 gap-2 border-t border-line-soft pt-3">
-                    <div>
-                      <div className="flex items-center text-ui-caption text-ink-4">
-                        融合权重
-                        <HelpTip
-                          title="融合权重"
-                          term="Ensemble Weight"
-                          desc="该模型在最终综合选股分里占的话语权比例，由历史表现滚动计算得出。"
-                          guide="占比越高，说明该模型近期越受系统信赖。"
-                        />
-                      </div>
-                      <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">{(m.ensembleWeight * 100).toFixed(0)}%</div>
-                    </div>
-                    <div>
-                      <div className="flex items-center text-ui-caption text-ink-4">
-                        排序准确度
-                        <HelpTip
-                          title="排序准确度"
-                          term="RankIC"
-                          desc="衡量模型预测的股票排名与次日真实涨跌排名有多一致（范围 -1 到 +1）。"
-                          guide="A 股日频选股中，> 0.03 就算有效，> 0.05 非常优秀，越接近 0 说明越接近瞎猜。"
-                        />
-                      </div>
-                      <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">{rankIc.toFixed(4)}</div>
-                    </div>
-                    <div>
-                      <div className="flex items-center text-ui-caption text-ink-4">
-                        前5超额
-                        <HelpTip
-                          title="前 5 名超额收益"
-                          term="Top5 Excess Return"
-                          desc="每天买入模型最看好的前 5 只股票，平均比全市场平均水平多赚多少百分点。"
-                          guide="正数越大说明头部选股赚钱效应越强，负数表示跑输平均水平。"
-                        />
-                      </div>
-                      <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">{fmtPct(top5, 2)}</div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* 2. T+1 组合回测对比 + AIHOT 历史研报实证验真 */}
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div className="rounded-card border border-line bg-surface p-4.5">
-          <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0 rounded-card border border-line bg-surface p-4.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center text-ui-heading-sm font-semibold text-ink">
-              T+1 组合回测实证（毛/净双口径）
+              T+1 组合回测
               <HelpTip
                 title="T+1 组合回测（毛/净双口径）"
                 term="Gross / Net Backtest"
@@ -505,14 +424,14 @@ export default function StockQuantPage() {
           )}
         </div>
 
-        <div className="rounded-card border border-line bg-surface p-4.5">
-          <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0 rounded-card border border-line bg-surface p-4.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center text-ui-heading-sm font-semibold text-ink">
-              AIHOT 历史时段研报选股实证验真
+              时段研报回测
               <HelpTip
-                title="AIHOT 历史研报实证验真"
+                title="时段研报回测"
                 term="Report Audit"
-                desc="自动翻出 AIHOT 过去发过的股市研报里点名看好的股票，用后续真实行情逐一核对“到底准不准”，不做马后炮。"
+                desc="按研报日期和时段，核对当时提及的个股在后续交易日的表现。"
               />
             </h2>
             <span className="inline-flex items-center">
@@ -581,13 +500,14 @@ export default function StockQuantPage() {
                     </thead>
                     <tbody>
                       {(aihotAudit.summary.picks as Array<Record<string, unknown>>).slice(0, 12).map((p, idx) => {
+                        const slot = SLOT_LABELS[p.slot as ReportSlot];
                         const rawSource = String(p.signalSource || "");
                         const sourceLabel = SIGNAL_SOURCE_LABELS[rawSource] ?? (rawSource || "--");
                         return (
                           <tr key={`${p.reportDate}-${p.instrument}-${idx}`} className="border-b border-line-soft last:border-0">
                             <td className="py-2 pr-2 text-ink">
                               <span className="font-medium">{String(p.name)}</span>
-                              <span className="ml-1.5 font-mono text-ui-caption text-ink-4">{String(p.reportDate)}</span>
+                              <span className="ml-1.5 font-mono text-ui-caption text-ink-4">{String(p.reportDate)}{slot && " · " + slot}</span>
                             </td>
                             <td className="py-2 px-2 text-ink-3">{sourceLabel}</td>
                             <td className="num py-2 pl-2 text-right font-medium text-ink">
@@ -605,11 +525,10 @@ export default function StockQuantPage() {
         </div>
       </section>
 
-      {/* 3. 横截面融合排名 Top 30 */}
-      <section className="rounded-card border border-line bg-surface p-4.5">
+      <section className="min-w-0 rounded-card border border-line bg-surface p-4.5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 className="flex items-center text-ui-heading-sm font-semibold text-ink">
-            每日综合选股榜（前 30 名）
+            每日综合选股榜
             <HelpTip
               title="每日横截面综合选股榜"
               term="Cross-Sectional ENSEMBLE_FUSION Top 30"
@@ -625,7 +544,7 @@ export default function StockQuantPage() {
           <p className="text-ui-label text-ink-4">暂无排名数据</p>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-ui-label">
+            <table id="stock-rankings" className="w-full text-left text-ui-label">
               <thead>
                 <tr className="border-b border-line text-ui-caption text-ink-4">
                   <th className="py-2 pr-2 font-medium">#</th>
@@ -686,7 +605,7 @@ export default function StockQuantPage() {
                 </tr>
               </thead>
               <tbody>
-                {quant.rankings.map((r) => {
+                {(showAllRanks ? quant.rankings : quant.rankings.slice(0, 5)).map((r) => {
                   const lgbPct = Number(r.meta?.lgbPct ?? 0) * 100;
                   const xgbPct = Number(r.meta?.xgbPct ?? 0) * 100;
                   const lstmPct = Number(r.meta?.lstmPct ?? 0) * 100;
@@ -730,92 +649,191 @@ export default function StockQuantPage() {
             </table>
           </div>
         )}
+        {quant.rankings.length > 5 && (
+          <button
+            type="button"
+            aria-expanded={showAllRanks}
+            aria-controls="stock-rankings"
+            onClick={() => setShowAllRanks(value => !value)}
+            className="mt-2 min-h-11 w-full border-t border-line-soft text-ui-label-lg font-medium text-accent-ink hover:underline"
+          >
+            {showAllRanks ? "只看前 5 名" : `查看全部 ${quant.rankings.length} 名`}
+          </button>
+        )}
       </section>
 
-      {/* 4. 情感影子监控与自动调度任务状态 */}
-      <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div className="rounded-card border border-line bg-surface p-4.5">
+      <details className="rounded-card border border-line bg-surface px-4">
+        <summary className="cursor-pointer py-4 text-ui-body-sm font-semibold text-ink-2 hover:text-accent">
+          模型权重、新闻情绪与任务记录
+          {quant.sentiment.riskOnlyAlerts.length > 0 && (
+            <span className="ml-2 text-hot">高危拦截 {quant.sentiment.riskOnlyAlerts.length} 条</span>
+          )}
+        </summary>
+        <section>
           <h2 className="mb-3 flex items-center text-ui-heading-sm font-semibold text-ink">
-            双层新闻情绪模型与高危拦截
+            模型矩阵与滚动权重分配
             <HelpTip
-              title="双层情绪模型与高危拦截"
-              term="Active vs Shadow & RISK_ONLY"
-              desc="主力模型（生效中）负责给新闻打分，影子模型在后台同步打分做赛马对比；同时把立案、造假、退市等致命利空（RISK_ONLY）单独隔离，绝不被普通利好新闻冲淡，直接触发风控拦截。"
+              title="模型矩阵与滚动权重"
+              term="Model Ensemble & Rolling Weights"
+              desc="系统会定期检验每个子模型近期选股准不准，表现越好的模型在最终综合打分里占的权重越高。"
             />
           </h2>
-          <div className="space-y-2">
-            {quant.sentiment.models.map((sm) => {
-              const smMeta = SENTIMENT_MODEL_META[sm.modelId] ?? {
-                label: sm.modelId,
-                desc: "新闻与公告情绪打分模型。",
-              };
-              const roleInfo = ROLE_MODE_LABELS[sm.roleMode] ?? { label: sm.roleMode, desc: "模型运行模式。" };
-              return (
-                <div key={sm.modelId} className="flex items-center justify-between gap-2 rounded-control border border-line-soft px-3.5 py-2.5 text-ui-label">
-                  <div className="min-w-0">
-                    <span className="inline-flex items-center font-semibold text-ink">
-                      {smMeta.label}
-                      <HelpTip title={smMeta.label} term={sm.modelId} desc={smMeta.desc} />
-                    </span>
-                    <span className="ml-2 text-ui-caption text-ink-4">已评分 {sm.totalScored} 条</span>
+          {quant.models.length === 0 ? (
+            <EmptyState title="尚未注册模型制品">点击上方「运行全量量化流水线」即可拉取行情并完成三模型训练与融合。</EmptyState>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+              {quant.models.map((m) => {
+                const info = getModelInfo(m.modelId);
+                const rankIc = Number(m.metrics?.rankIcMean ?? 0);
+                const top5 = Number(m.metrics?.top5ExcessMean ?? 0);
+                const deviceRaw = m.metrics?.device ? String(m.metrics.device).toLowerCase() : null;
+                const deviceLabel = deviceRaw ? DEVICE_LABELS[deviceRaw] ?? deviceRaw.toUpperCase() : null;
+                const algoLabel = ALGORITHM_LABELS[m.algorithm] ?? m.algorithm;
+                const featLabel = FEATURE_LABELS[m.featureSet] ?? m.featureSet;
+                const roleInfo = ROLE_MODE_LABELS[m.roleMode] ?? { label: m.roleMode, desc: "模型当前运行模式。" };
+                return (
+                  <div key={m.modelId} className="rounded-card border border-line bg-surface p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center text-ui-body font-bold text-ink">
+                        <span className="truncate">{info.label}</span>
+                        <HelpTip title={info.label} term={info.term} desc={info.desc} guide={info.guide} />
+                      </span>
+                      <Badge tone={m.roleMode === "ACTIVE" ? "accent" : "neutral"} title={roleInfo.desc}>
+                        {roleInfo.label}
+                      </Badge>
+                    </div>
+                    <p className="mt-1 text-ui-caption text-ink-4">
+                      {algoLabel} · {featLabel}
+                      {deviceLabel ? ` · ${deviceLabel}` : ""}
+                    </p>
+                    <div className="mt-3 grid grid-cols-3 gap-2 border-t border-line-soft pt-3">
+                      <div>
+                        <div className="flex items-center text-ui-caption text-ink-4">
+                          融合权重
+                          <HelpTip
+                            title="融合权重"
+                            term="Ensemble Weight"
+                            desc="该模型在最终综合选股分里占的话语权比例，由历史表现滚动计算得出。"
+                            guide="占比越高，说明该模型近期越受系统信赖。"
+                          />
+                        </div>
+                        <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">{(m.ensembleWeight * 100).toFixed(0)}%</div>
+                      </div>
+                      <div>
+                        <div className="flex items-center text-ui-caption text-ink-4">
+                          排序准确度
+                          <HelpTip
+                            title="排序准确度"
+                            term="RankIC"
+                            desc="衡量模型预测的股票排名与次日真实涨跌排名有多一致（范围 -1 到 +1）。"
+                            guide="A 股日频选股中，> 0.03 就算有效，> 0.05 非常优秀，越接近 0 说明越接近瞎猜。"
+                          />
+                        </div>
+                        <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">{rankIc.toFixed(4)}</div>
+                      </div>
+                      <div>
+                        <div className="flex items-center text-ui-caption text-ink-4">
+                          前5超额
+                          <HelpTip
+                            title="前 5 名超额收益"
+                            term="Top5 Excess Return"
+                            desc="每天买入模型最看好的前 5 只股票，平均比全市场平均水平多赚多少百分点。"
+                            guide="正数越大说明头部选股赚钱效应越强，负数表示跑输平均水平。"
+                          />
+                        </div>
+                        <div className="num mt-0.5 text-ui-body-lg font-bold text-ink">{fmtPct(top5, 2)}</div>
+                      </div>
+                    </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="num text-ink-3">均值 {sm.avgScore.toFixed(3)} · 置信 {(sm.avgConf * 100).toFixed(0)}%</span>
-                    <Badge tone={sm.roleMode === "ACTIVE" ? "accent" : "neutral"} title={roleInfo.desc}>
-                      {roleInfo.label}
+                );
+              })}
+            </div>
+          )}
+        </section>
+        <section className="my-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="min-w-0 rounded-card border border-line bg-surface p-4.5">
+            <h2 className="mb-3 flex items-center text-ui-heading-sm font-semibold text-ink">
+              双层新闻情绪模型与高危拦截
+              <HelpTip
+                title="双层情绪模型与高危拦截"
+                term="Active vs Shadow & RISK_ONLY"
+                desc="主力模型（生效中）负责给新闻打分，影子模型在后台同步打分做赛马对比；同时把立案、造假、退市等致命利空（RISK_ONLY）单独隔离，绝不被普通利好新闻冲淡，直接触发风控拦截。"
+              />
+            </h2>
+            <div className="space-y-2">
+              {quant.sentiment.models.map((sm) => {
+                const smMeta = SENTIMENT_MODEL_META[sm.modelId] ?? {
+                  label: sm.modelId,
+                  desc: "新闻与公告情绪打分模型。",
+                };
+                const roleInfo = ROLE_MODE_LABELS[sm.roleMode] ?? { label: sm.roleMode, desc: "模型运行模式。" };
+                return (
+                  <div key={sm.modelId} className="flex items-center justify-between gap-2 rounded-control border border-line-soft px-3.5 py-2.5 text-ui-label">
+                    <div className="min-w-0">
+                      <span className="inline-flex items-center font-semibold text-ink">
+                        {smMeta.label}
+                        <HelpTip title={smMeta.label} term={sm.modelId} desc={smMeta.desc} />
+                      </span>
+                      <span className="ml-2 text-ui-caption text-ink-4">已评分 {sm.totalScored} 条</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="num text-ink-3">均值 {sm.avgScore.toFixed(3)} · 置信 {(sm.avgConf * 100).toFixed(0)}%</span>
+                      <Badge tone={sm.roleMode === "ACTIVE" ? "accent" : "neutral"} title={roleInfo.desc}>
+                        {roleInfo.label}
+                      </Badge>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {quant.sentiment.riskOnlyAlerts.length > 0 && (
+              <div className="mt-3.5 space-y-1.5 border-t border-line-soft pt-3">
+                <div className="flex items-center text-ui-caption font-semibold text-ink-3">
+                  近期高危负面事件（触发风控一票否决）
+                  <HelpTip
+                    title="高危负面事件隔离"
+                    term="RISK_ONLY"
+                    desc="一旦命中证监会立案、财务造假、债务违约、退市风险等重大雷区，相关股票会被直接移出买入候选名单。"
+                  />
+                </div>
+                {quant.sentiment.riskOnlyAlerts.slice(0, 5).map((a) => (
+                  <div key={a.id} className="text-ui-label leading-[1.6] text-ink-2">
+                    <span className="font-mono text-ui-caption text-ink-4">{a.publishedAt.slice(5, 16).replace("T", " ")}</span> · {a.title}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="min-w-0 rounded-card border border-line bg-surface p-4.5">
+            <h2 className="mb-3 flex items-center text-ui-heading-sm font-semibold text-ink">
+              近期量化自动任务记录
+              <HelpTip
+                title="量化自动调度任务"
+                term="DAG Idempotent Tasks"
+                desc="系统按「拉取行情 → 计算新闻情绪 → 模型训练排名 → 模拟盘撮合」的固定先后顺序自动执行；具备防重复（幂等）机制，同一天重跑也不会产生重复脏数据。"
+              />
+            </h2>
+            {quant.recentTasks.length === 0 ? (
+              <p className="text-ui-label text-ink-4">暂无任务运行记录</p>
+            ) : (
+              <div className="space-y-1.5">
+                {quant.recentTasks.slice(0, 8).map((t) => (
+                  <div key={t.businessKey} className="flex items-center justify-between rounded-control border border-line-soft px-3.5 py-2 text-ui-label">
+                    <div className="min-w-0 truncate">
+                      <span className="font-medium text-ink">{TASK_TYPE_LABELS[t.taskType] ?? t.taskType}</span>
+                      <span className="ml-2 text-ui-caption text-ink-4">{t.businessDate}</span>
+                    </div>
+                    <Badge tone={t.status === "SUCCESS" ? "ok" : t.status === "FAILED" ? "hot" : "neutral"}>
+                      {TASK_STATUS_LABELS[t.status] ?? t.status}
                     </Badge>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-          {quant.sentiment.riskOnlyAlerts.length > 0 && (
-            <div className="mt-3.5 space-y-1.5 border-t border-line-soft pt-3">
-              <div className="flex items-center text-ui-caption font-semibold text-ink-3">
-                近期高危负面事件（触发风控一票否决）
-                <HelpTip
-                  title="高危负面事件隔离"
-                  term="RISK_ONLY"
-                  desc="一旦命中证监会立案、财务造假、债务违约、退市风险等重大雷区，相关股票会被直接移出买入候选名单。"
-                />
+                ))}
               </div>
-              {quant.sentiment.riskOnlyAlerts.slice(0, 5).map((a) => (
-                <div key={a.id} className="text-ui-label leading-[1.6] text-ink-2">
-                  <span className="font-mono text-ui-caption text-ink-4">{a.publishedAt.slice(5, 16).replace("T", " ")}</span> · {a.title}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="rounded-card border border-line bg-surface p-4.5">
-          <h2 className="mb-3 flex items-center text-ui-heading-sm font-semibold text-ink">
-            近期量化自动任务记录
-            <HelpTip
-              title="量化自动调度任务"
-              term="DAG Idempotent Tasks"
-              desc="系统按「拉取行情 → 计算新闻情绪 → 模型训练排名 → 模拟盘撮合」的固定先后顺序自动执行；具备防重复（幂等）机制，同一天重跑也不会产生重复脏数据。"
-            />
-          </h2>
-          {quant.recentTasks.length === 0 ? (
-            <p className="text-ui-label text-ink-4">暂无任务运行记录</p>
-          ) : (
-            <div className="space-y-1.5">
-              {quant.recentTasks.slice(0, 8).map((t) => (
-                <div key={t.businessKey} className="flex items-center justify-between rounded-control border border-line-soft px-3.5 py-2 text-ui-label">
-                  <div className="min-w-0 truncate">
-                    <span className="font-medium text-ink">{TASK_TYPE_LABELS[t.taskType] ?? t.taskType}</span>
-                    <span className="ml-2 text-ui-caption text-ink-4">{t.businessDate}</span>
-                  </div>
-                  <Badge tone={t.status === "SUCCESS" ? "ok" : t.status === "FAILED" ? "hot" : "neutral"}>
-                    {TASK_STATUS_LABELS[t.status] ?? t.status}
-                  </Badge>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </section>
+            )}
+          </div>
+        </section>
+      </details>
     </div>
   );
 }

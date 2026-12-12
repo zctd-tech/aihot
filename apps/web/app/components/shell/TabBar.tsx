@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { useLocation, useRevalidator } from "react-router";
 import { IntentLink } from "../ui/IntentLink";
-import { tabs, type TabKey } from "./nav";
+import { activeTab, tabs, type TabKey } from "./nav";
 import { noteScreen, rememberedTab, useScreen } from "./screens";
 import { markBack } from "./transitions";
 import { scrollBehavior } from "../../lib/motion";
@@ -26,12 +26,7 @@ export function TabBar({ changelogVersion }: { changelogVersion: string | null }
   const restored = useSyncExternalStore(subscribe, () => rememberedTab(key), serverTab);
   const items = tabs();
   const requested = screen.tab ?? restored ?? last.current ?? screen.home;
-  const mapped = requested && !items.some((t) => t.key === requested)
-    ? ((requested === "hot" || requested === "daily") && items.some((t) => t.key === "featured")
-        ? "featured"
-        : (items[0]?.key ?? "featured"))
-    : requested;
-  const active = mapped;
+  const active = activeTab(items, requested, pathname);
   useIsoLayoutEffect(() => {
     // Do not overwrite a saved entry with the server fallback before hydration reads this browser's tab.
     if (restored === null) return;

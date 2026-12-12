@@ -15,6 +15,7 @@ import { IconChevronDown, IconInfo } from "../components/icons";
 import { Sparkline } from "../features/hot/Sparkline";
 import { Faces } from "../features/hot/Faces";
 import { Delta } from "../features/hot/Delta";
+import { FeedNav } from "../features/feed/Filters";
 import { PhoneBar } from "../components/shell/PhoneBar";
 import { Picture } from "../components/ui/Picture";
 import { navUp } from "../components/shell/nav";
@@ -265,6 +266,7 @@ export default function HotPage() {
           </button>
         }
       />
+      <FeedNav />
       <header className="pb-3 pt-0.5 lg:flex lg:flex-wrap lg:items-end lg:justify-between lg:gap-x-6 lg:gap-y-2 lg:pb-5 lg:pt-1">
         <div>
           <div className="hidden items-center gap-2 text-ui-caption font-semibold tracking-[0.08em] text-hot lg:flex">

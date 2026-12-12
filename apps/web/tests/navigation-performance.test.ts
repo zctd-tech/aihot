@@ -40,6 +40,10 @@ const api=fakeApi((url,res,req)=>{
   if(p==='/api/site/search/suggestions')return {topics:[{slug:'openai',name:'OpenAI',group:'company'}],hot:[{rank:1,title:'建议版本 '+suggestionsVersion,to:'/story/fixture'}]};
   if(p==='/api/site/topics')return {groups:[],topics:[{slug:'openai',name:'OpenAI',group:'company',definition:'Fixture',brand:null,total:0,recent:0,indexable:false,latest:null}]};
   if(p==='/api/site/hot')return {computedAt:at,windowHours:48,entries:[{rank:1,story:{publicId:'fixture',title:'建议版本 '+suggestionsVersion},heat:10,trend:'flat',trendPct:0,badges:[],participantCount:0,sourceCount:0,sourceNames:[],participants:[],spark:[],summary:null,latest:null,cover:null}]};
+  if(p==='/api/indie/items')return {
+    mode:url.searchParams.get('mode'),q:url.searchParams.get('q'),category:null,minScore:null,
+    items:[],categories:[],categoryCounts:{},total:0,todayCount:0,highScoreCount:0,page:1,pageCount:1,sync:{},
+  };
   if(p==='/api/site/timeline'){
     res.setHeader('X-Accel-Expires','@'+(Math.floor(Date.now()/1000)+ttl));
     const category=url.searchParams.get('category');
@@ -303,5 +307,25 @@ test('deep reading returns to its anchor, including folded dates',async()=>{
     await expect(page.locator('[data-card-key]')).toHaveCount(120);
     await expect.poll(readingCard).toBe(before);
     await expect(page.getByRole('button',{name:'展开10月4日',exact:true})).toBeVisible();
+  }finally{await context.close();}
+});
+
+test('switching feed views keeps the reader’s filters and resets pagination',async()=>{
+  const context=await safari.newContext({viewport:{width:375,height:812}});
+  const page=await context.newPage();
+  try{
+    await visit(page,origin+'/featured?category=ai-models');
+    const ai=page.getByRole('navigation',{name:'AI 资讯'});
+    await ai.getByRole('link',{name:'全部动态'}).click();
+    await expect(page).toHaveURL(origin+'/all?category=ai-models');
+    await visit(page,origin+'/indie?q=reader&page=2');
+    const indie=page.getByRole('navigation',{name:'独立开发者观察'});
+    await indie.getByRole('link',{name:'全部动态'}).click();
+    await expect(page).toHaveURL(origin+'/indie?mode=all&q=reader');
+    await expect(indie.getByRole('link',{name:'全部动态'})).toHaveAttribute('aria-current','page');
+    await indie.getByRole('link',{name:'精选观察'}).click();
+    await expect(page).toHaveURL(origin+'/indie?q=reader');
+    await page.getByRole('navigation',{name:'底部导航'}).getByRole('link',{name:'我的'}).click();
+    await expect(page.getByRole('link',{name:'收藏'})).toBeVisible();
   }finally{await context.close();}
 });

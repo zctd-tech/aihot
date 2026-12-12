@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { redirect, useLoaderData, useLocation, useNavigate, useSearchParams } from "react-router";
 import { SITE } from "@aihot/site";
 import { cachedPage, loadOr404, pagePathname } from "@aihot/web/lib/api.server";
@@ -87,6 +87,7 @@ export default function StockOverviewPage() {
   const [quotes, setQuotes] = useState<Record<string, StockQuoteView>>(initialQuotes);
   const [fundamentals, setFundamentals] = useState<Record<string, StockFundamentalView>>({});
   const [sectorWin, setSectorWin] = useState<SectorWindow>("7d");
+  const stocksPanel = useRef<HTMLDetailsElement>(null);
   const [fMarket, setFMarket] = useState("");
   const [fHorizon, setFHorizon] = useState("");
   const [fStrength, setFStrength] = useState("");
@@ -167,6 +168,17 @@ export default function StockOverviewPage() {
 
   const topSectors = overview.topSectors[sectorWin] ?? [];
   const maxCount = Math.max(...topSectors.map((s) => s.count), 1);
+
+  const filtering = Boolean(fMarket || fHorizon || fStrength || fSignal || fSector || fResonanceOnly);
+
+  const selectSector = (sector: string) => {
+    setFSector(sector);
+    if (stocksPanel.current) {
+      stocksPanel.current.open = true;
+      stocksPanel.current.querySelector("summary")?.focus({ preventScroll: true });
+      stocksPanel.current.scrollIntoView({ block: "start" });
+    }
+  };
 
   const switchParams = (nextDate: string, nextSlot?: ReportSlot) => {
     const base = location.pathname === "/stock" ? "/stock" : "/";
@@ -273,204 +285,204 @@ export default function StockOverviewPage() {
 
       {report?.selection && <InsightShortlist key={report.updatedAt} selection={report.selection} />}
 
-      {(indices.length > 0 || macro || riskRadar || signals) && (
-        <details className="mb-4 rounded-card border border-line bg-surface px-4">
-          <summary className="cursor-pointer py-3 text-ui-body-sm font-semibold text-ink-2 hover:text-accent">
-            最新市场行情{signals?.date ? " · " + signals.date : ""}　指数、宏观风险和板块资金
-          </summary>
-          <IndicesBar initial={indices} />
-          <MacroRiskBar macro={macro} riskRadar={riskRadar} />
-          <MarketSignalsPanel signals={signals} activeSector={fSector} onSelectSector={setFSector} />
-        </details>
-      )}
-
-      {/* 核心主线摘要卡 */}
-      {report && (
-        <section className="mb-4 rounded-card border border-line bg-surface px-4.5 py-4 shadow-[var(--shadow-card)]">
-          <div className="mb-2 flex flex-wrap items-center gap-2">
-            <h2 className="text-ui-body-lg font-semibold text-ink">时段研报</h2>
-            <Badge tone={report.marketMood === "偏多" ? "hot" : report.marketMood === "偏空" ? "ok" : "amber"}>
-              市场情绪：{report.marketMood || "震荡"}
-            </Badge>
-            <Badge tone="neutral">{report.date} · {SLOT_LABELS[report.slot]}</Badge>
-            {report.generatedBy === "admin" && <Badge tone="accent">管理员条件重算</Badge>}
-          </div>
-          <p className="text-ui-subheading-sm font-[650] leading-[1.55] text-ink">{report.summary}</p>
-        </section>
-      )}
-
-      {/* 多维本地筛选（零模型调用，统一胶囊风格） */}
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <FilterSelect aria-label="按市场筛选" value={fMarket} active={Boolean(fMarket)} onChange={(e) => setFMarket(e.target.value)}>
-          <option value="">全部市场</option>
-          <option value="主板">主板</option>
-          <option value="创业板">创业板</option>
-          <option value="科创板">科创板</option>
-          <option value="北交所">北交所</option>
-        </FilterSelect>
-        <FilterSelect aria-label="按周期筛选" value={fHorizon} active={Boolean(fHorizon)} onChange={(e) => setFHorizon(e.target.value)}>
-          <option value="">全部周期</option>
-          <option value="短线">短线</option>
-          <option value="中线">中线</option>
-        </FilterSelect>
-        <FilterSelect aria-label="按确定性筛选" value={fStrength} active={Boolean(fStrength)} onChange={(e) => setFStrength(e.target.value)}>
-          <option value="">全部确定性</option>
-          <option value="强">强</option>
-          <option value="中">中</option>
-          <option value="弱">弱</option>
-        </FilterSelect>
-        <FilterSelect aria-label="按驱动来源筛选" value={fSignal} active={Boolean(fSignal)} onChange={(e) => setFSignal(e.target.value)}>
-          <option value="">全部驱动来源</option>
-          <option value="双信号共振">双信号共振</option>
-          <option value="新闻联播政策">新闻联播政策</option>
-          <option value="财联社催化">财联社催化</option>
-        </FilterSelect>
-        <FilterToggle on={fResonanceOnly} onToggle={() => setFResonanceOnly((v) => !v)}>
-          只看资金/盘面验证
-        </FilterToggle>
-        {fSector && (
-          <button
-            type="button"
-            onClick={() => setFSector("")}
-            className="inline-flex h-9 shrink-0 items-center rounded-full border border-accent/40 bg-accent-soft px-3.5 text-ui-label font-medium text-accent transition-colors lg:h-8"
-          >
-            板块：{fSector} ×
-          </button>
-        )}
-        {(fMarket || fHorizon || fStrength || fSignal || fSector || fResonanceOnly) && (
-          <button
-            type="button"
-            onClick={() => {
-              setFMarket("");
-              setFHorizon("");
-              setFStrength("");
-              setFSignal("");
-              setFSector("");
-              setFResonanceOnly(false);
-            }}
-            className="inline-flex h-9 shrink-0 items-center rounded-full px-2.5 text-ui-label font-medium text-accent transition-colors hover:text-accent-ink lg:h-8"
-          >
-            重置筛选
-          </button>
-        )}
-      </div>
-
-      {/* 主栏：个股推荐 + 侧栏：新闻联播板块热度 Top5 */}
-      <div className="grid grid-cols-1 items-start gap-4 side:grid-cols-[minmax(0,1.6fr)_minmax(280px,1fr)]">
-        <section className="rounded-card border border-line bg-surface shadow-[var(--shadow-card)]">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
-            <div className="flex items-center gap-2">
-              <h2 className="text-ui-body-lg font-semibold text-ink">研报提及标的</h2>
-              <Badge tone="neutral">{filteredStocks.length} 只</Badge>
-            </div>
-            <span className="text-ui-caption text-ink-4">以下为模型解读 · 行情和风险为最新数据</span>
-          </div>
-          <div className="space-y-3 p-4">
-            {!report ? (
-              <EmptyState title="当前时段暂无已生成报告">
-                系统会在工作日盘前 08:30、午间 12:00、盘后 15:30 及每晚《新闻联播》解析后自动生成融合报告。
-              </EmptyState>
-            ) : !report.stocks.length ? (
-              <EmptyState title="本期研报未点名个股">优先研究名单单独筛选。</EmptyState>
-            ) : filteredStocks.length === 0 ? (
-              <EmptyState title="当前筛选条件下无匹配标的">可放宽市场、周期或确定性筛选条件。</EmptyState>
-            ) : (
-              filteredStocks.map((st) => {
-                const slug = signals?.sectorSlugByName?.[st.sector] ?? null;
-                const secSig = slug ? signals?.sectorSignalsBySlug?.[slug] ?? null : null;
-                return (
-                  <StockCard
-                    key={st.code}
-                    stock={st}
-                    quote={quotes[st.code]}
-                    sectorSlug={slug}
-                    sectorSignal={secSig}
-                    hotStockReason={signals?.hotStockReasonByCode?.[st.code] ?? null}
-                    riskBadge={riskRadar?.riskByCode?.[st.code] ?? null}
-                    fundamental={fundamentals[st.code] ?? null}
-                  />
-                );
-              })
-            )}
-          </div>
-        </section>
-
-        <aside className="rounded-card border border-line bg-surface shadow-[var(--shadow-card)]">
-          <div className="flex items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
-            <h2 className="text-ui-body-lg font-semibold text-ink">新闻联播板块排行</h2>
-            <div className="inline-flex rounded-control border border-line bg-bg-sunk p-0.5">
-              {(["7d", "30d", "1d"] as const).map((w) => (
-                <button
-                  key={w}
-                  type="button"
-                  onClick={() => setSectorWin(w)}
-                  className={`rounded-mark px-2.5 py-0.5 text-ui-caption-lg font-medium ${
-                    sectorWin === w ? "bg-surface text-ink shadow-[var(--shadow-thumb)]" : "text-ink-3 hover:text-ink"
-                  }`}
-                >
-                  {w === "7d" ? "近7天" : w === "30d" ? "近30天" : "今日"}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {topSectors.length === 0 ? (
-            <div className="p-5">
-              <EmptyState title="暂无板块排行数据">等待《新闻联播》分析入库后自动更新。</EmptyState>
-            </div>
-          ) : (
-            <div className="divide-y divide-line-soft">
-              {topSectors.map((sec, idx) => {
-                const secSig = signals?.sectorSignalsBySlug?.[sec.slug];
-                return (
+      <details className="mb-4 rounded-card border border-line bg-surface px-4 sm:px-5">
+        <summary className="cursor-pointer py-3.5 text-ui-body-sm font-semibold text-ink-2 hover:text-accent">
+          最新市场行情{signals?.date && " · " + signals.date}
+          <span className="ml-3 inline-block text-ui-label font-normal text-ink-3">指数、风险、资金和联播板块排行</span>
+        </summary>
+        <IndicesBar initial={indices} />
+        <MacroRiskBar macro={macro} riskRadar={riskRadar} />
+        <div className="grid grid-cols-1 items-start gap-x-4 side:grid-cols-[minmax(0,1.6fr)_minmax(280px,1fr)]">
+          <MarketSignalsPanel signals={signals} activeSector={fSector} onSelectSector={selectSector} />
+          <aside className="mb-4 min-w-0 rounded-card border border-line bg-surface">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
+              <h2 className="text-ui-body-lg font-semibold text-ink">新闻联播板块排行</h2>
+              <div className="inline-flex rounded-control border border-line bg-bg-sunk p-0.5">
+                {(["7d", "30d", "1d"] as const).map((w) => (
                   <button
-                    key={sec.slug}
+                    key={w}
                     type="button"
-                    onClick={() => { void navigate(`/stock/sectors?window=${sectorWin}&slug=${sec.slug}`); }}
-                    className="grid w-full grid-cols-[24px_minmax(0,1fr)_auto] items-center gap-2.5 px-4 py-3 text-left transition-colors hover:bg-bg-sunk"
+                    aria-pressed={sectorWin === w}
+                    onClick={() => setSectorWin(w)}
+                    className={`rounded-mark px-2.5 py-0.5 text-ui-caption-lg font-medium ${
+                      sectorWin === w ? "bg-surface text-ink shadow-[var(--shadow-thumb)]" : "text-ink-3 hover:text-ink"
+                    }`}
                   >
-                    <span className={`font-mono text-ui-body font-bold ${RANK_COLOR[idx] ?? "text-rank-rest"}`}>
-                      {idx + 1}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate text-ui-body-sm font-semibold text-ink">{sec.name}</span>
-                        {secSig?.resonanceLevel && <Badge tone="hot">共振</Badge>}
-                        {sec.topSubConcepts[0] && <Badge tone="neutral">{sec.topSubConcepts[0]}</Badge>}
-                      </div>
-                      {secSig && (secSig.mainNetYi !== null || secSig.hotStockCount > 0) && (
-                        <div className="mt-0.5 flex items-center gap-2 font-mono text-ui-caption text-ink-3">
-                          {secSig.mainNetYi !== null && (
-                            <span className={secSig.mainNetYi >= 0 ? "text-hot" : "text-ok"}>
-                              主力{secSig.mainNetYi >= 0 ? "+" : ""}
-                              {secSig.mainNetYi.toFixed(1)}亿
-                            </span>
-                          )}
-                          {secSig.hotStockCount > 0 && <span className="text-hot">强势{secSig.hotStockCount}只</span>}
-                        </div>
-                      )}
-                      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-bg-muted">
-                        <div className="h-full rounded-full bg-accent" style={{ width: `${Math.round((sec.count / maxCount) * 100)}%` }} />
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="font-mono text-ui-body-sm font-bold text-ink">{sec.count} 次</div>
-                      <div className={`text-ui-caption ${sec.trend.startsWith("↑") || sec.trend.includes("新") ? "text-hot" : "text-ink-4"}`}>
-                        {sec.trend}
-                      </div>
-                    </div>
+                    {w === "7d" ? "近7天" : w === "30d" ? "近30天" : "今日"}
                   </button>
-                );
-              })}
+                ))}
+              </div>
             </div>
-          )}
 
-          <div className="flex items-center justify-between border-t border-line-soft px-4 py-2.5 text-ui-caption text-ink-4">
-            <span>截至 {overview.topSectors.endDate}</span>
-            <MoreLink to={`/stock/sectors?window=${sectorWin}`}>完整榜单与原文证据</MoreLink>
+            {topSectors.length === 0 ? (
+              <div className="p-5">
+                <EmptyState title="暂无板块排行数据">等待《新闻联播》分析入库后自动更新。</EmptyState>
+              </div>
+            ) : (
+              <div className="divide-y divide-line-soft">
+                {topSectors.map((sec, idx) => {
+                  const secSig = signals?.sectorSignalsBySlug?.[sec.slug];
+                  return (
+                    <button
+                      key={sec.slug}
+                      type="button"
+                      onClick={() => { void navigate(`/stock/sectors?window=${sectorWin}&slug=${sec.slug}`); }}
+                      className="grid w-full grid-cols-[24px_minmax(0,1fr)_auto] items-center gap-2.5 px-4 py-3 text-left transition-colors hover:bg-bg-sunk"
+                    >
+                      <span className={`font-mono text-ui-body font-bold ${RANK_COLOR[idx] ?? "text-rank-rest"}`}>
+                        {idx + 1}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-ui-body-sm font-semibold text-ink">{sec.name}</span>
+                          {secSig?.resonanceLevel && <Badge tone="hot">共振</Badge>}
+                          {sec.topSubConcepts[0] && <Badge tone="neutral">{sec.topSubConcepts[0]}</Badge>}
+                        </div>
+                        {secSig && (secSig.mainNetYi !== null || secSig.hotStockCount > 0) && (
+                          <div className="mt-0.5 flex items-center gap-2 font-mono text-ui-caption text-ink-3">
+                            {secSig.mainNetYi !== null && (
+                              <span className={secSig.mainNetYi >= 0 ? "text-hot" : "text-ok"}>
+                                主力{secSig.mainNetYi >= 0 ? "+" : ""}
+                                {secSig.mainNetYi.toFixed(1)}亿
+                              </span>
+                            )}
+                            {secSig.hotStockCount > 0 && <span className="text-hot">强势{secSig.hotStockCount}只</span>}
+                          </div>
+                        )}
+                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-bg-muted">
+                          <div className="h-full rounded-full bg-accent" style={{ width: `${Math.round((sec.count / maxCount) * 100)}%` }} />
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="font-mono text-ui-body-sm font-bold text-ink">{sec.count} 次</div>
+                        <div className={`text-ui-caption ${sec.trend.startsWith("↑") || sec.trend.includes("新") ? "text-hot" : "text-ink-4"}`}>
+                          {sec.trend}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-1 border-t border-line-soft px-4 py-2.5 text-ui-caption text-ink-4">
+              <span>截至 {overview.topSectors.endDate}</span>
+              <MoreLink to={`/stock/sectors?window=${sectorWin}`}>完整榜单与原文证据</MoreLink>
+            </div>
+          </aside>
+        </div>
+      </details>
+
+      <section aria-label="时段研报" className="rounded-card border border-line bg-surface shadow-[var(--shadow-card)]">
+        {report ? (
+          <div className="px-4 py-4 sm:px-5">
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <h2 className="text-ui-body-lg font-semibold text-ink">时段研报</h2>
+              <Badge tone={report.marketMood === "偏多" ? "hot" : report.marketMood === "偏空" ? "ok" : "amber"}>
+                市场情绪：{report.marketMood || "震荡"}
+              </Badge>
+              <Badge tone="neutral">{report.date} · {SLOT_LABELS[report.slot]}</Badge>
+              {report.generatedBy === "admin" && <Badge tone="accent">管理员条件重算</Badge>}
+            </div>
+            <p className="text-ui-body leading-relaxed text-ink-2">{report.summary}</p>
           </div>
-        </aside>
-      </div>
+        ) : (
+          <EmptyState title="当前时段暂无已生成报告">
+            系统会在工作日盘前 08:30、午间 12:00、盘后 15:30 及每晚《新闻联播》解析后自动生成融合报告。
+          </EmptyState>
+        )}
+
+        {report && !report.stocks.length && (
+          <p className="px-4 pb-4 text-ui-body-sm text-ink-3 sm:px-5">本期研报未点名个股。优先研究名单单独筛选。</p>
+        )}
+        {(Boolean(report?.stocks.length) || admin.isAdmin) && (
+          <details ref={stocksPanel} className="scroll-mt-14 border-t border-line-soft px-4 sm:px-5 lg:scroll-mt-4">
+            <summary className="cursor-pointer py-3.5 text-ui-body-sm font-semibold text-ink-2 hover:text-accent">
+              {report?.stocks.length ? `研报提及标的 · ${filtering ? filteredStocks.length + "/" : ""}${report.stocks.length} 只` : "研报生成条件"}
+              <span className="ml-3 inline-block text-ui-label font-normal text-ink-3">{filtering ? "已筛选" : "筛选与个股解读"}</span>
+            </summary>
+            <div className="mb-4 flex flex-wrap items-center gap-2">
+              <FilterSelect aria-label="按市场筛选" value={fMarket} active={Boolean(fMarket)} onChange={(e) => setFMarket(e.target.value)}>
+                <option value="">全部市场</option>
+                <option value="主板">主板</option>
+                <option value="创业板">创业板</option>
+                <option value="科创板">科创板</option>
+                <option value="北交所">北交所</option>
+              </FilterSelect>
+              <FilterSelect aria-label="按周期筛选" value={fHorizon} active={Boolean(fHorizon)} onChange={(e) => setFHorizon(e.target.value)}>
+                <option value="">全部周期</option>
+                <option value="短线">短线</option>
+                <option value="中线">中线</option>
+              </FilterSelect>
+              <FilterSelect aria-label="按确定性筛选" value={fStrength} active={Boolean(fStrength)} onChange={(e) => setFStrength(e.target.value)}>
+                <option value="">全部确定性</option>
+                <option value="强">强</option>
+                <option value="中">中</option>
+                <option value="弱">弱</option>
+              </FilterSelect>
+              <FilterSelect aria-label="按驱动来源筛选" value={fSignal} active={Boolean(fSignal)} onChange={(e) => setFSignal(e.target.value)}>
+                <option value="">全部驱动来源</option>
+                <option value="双信号共振">双信号共振</option>
+                <option value="新闻联播政策">新闻联播政策</option>
+                <option value="财联社催化">财联社催化</option>
+              </FilterSelect>
+              <FilterToggle on={fResonanceOnly} onToggle={() => setFResonanceOnly((v) => !v)}>
+                只看资金/盘面验证
+              </FilterToggle>
+              {fSector && (
+                <button
+                  type="button"
+                  onClick={() => setFSector("")}
+                  className="inline-flex h-9 shrink-0 items-center rounded-full border border-accent/40 bg-accent-soft px-3.5 text-ui-label font-medium text-accent transition-colors lg:h-8"
+                >
+                  板块：{fSector} ×
+                </button>
+              )}
+              {filtering && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFMarket("");
+                    setFHorizon("");
+                    setFStrength("");
+                    setFSignal("");
+                    setFSector("");
+                    setFResonanceOnly(false);
+                  }}
+                  className="inline-flex h-9 shrink-0 items-center rounded-full px-2.5 text-ui-label font-medium text-accent transition-colors hover:text-accent-ink lg:h-8"
+                >
+                  重置筛选
+                </button>
+              )}
+            </div>
+            {!!report?.stocks.length && (
+              <div className="space-y-3 pb-4">
+                <p className="text-ui-caption text-ink-3">以下为模型解读 · 行情和风险为最新数据</p>
+                {filteredStocks.length === 0 ? (
+                  <EmptyState title="当前筛选条件下无匹配标的">可放宽市场、周期或确定性筛选条件。</EmptyState>
+                ) : (
+                  filteredStocks.map((st) => {
+                    const slug = signals?.sectorSlugByName?.[st.sector] ?? null;
+                    const secSig = slug ? signals?.sectorSignalsBySlug?.[slug] ?? null : null;
+                    return (
+                      <StockCard
+                        key={st.code}
+                        stock={st}
+                        quote={quotes[st.code]}
+                        sectorSlug={slug}
+                        sectorSignal={secSig}
+                        hotStockReason={signals?.hotStockReasonByCode?.[st.code] ?? null}
+                        riskBadge={riskRadar?.riskByCode?.[st.code] ?? null}
+                        fundamental={fundamentals[st.code] ?? null}
+                      />
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </details>
+        )}
+      </section>
     </div>
   );
 }

@@ -43,7 +43,12 @@ const api = fakeApi((url) => {
       executionDate: '2026-12-01',
       models: [],
       rankings: [],
-      backtests: [],
+      backtests: [{
+        sourceKind: 'AIHOT_REPORT', equityCurve: [], closedTrades: 0, winRate: 0,
+        summary: { picks: ['mid', 'post'].map(slot => ({
+          reportDate: '2026-11-30', slot, instrument: 'SH600406', name: '电网样本', status: 'PENDING_T1',
+        })) },
+      }],
       sentiment: { models: [], riskOnlyAlerts: [] },
       evaluations: [],
       recentTasks: [],
@@ -177,4 +182,41 @@ test('an insight links to the right event, separate stock and board flows, and f
   assert.match(article.text(), /-2.00 亿/);
   assert.match(article.text(), /电网样本.*[+]3.00 亿/s);
   assert.match(article.find('table').text(), /[+]1.80%.*待收盘/s);
+});
+
+test('an event keeps its broadcast issue across news views without carrying its board filter to unrelated pages', async () => {
+  const response = await fetch(web.origin + '/stock/events?date=2026-11-29&seq=2&sector=grid');
+  assert.equal(response.status, 200, web.logs());
+  const $ = cheerio.load(await response.text());
+  const news = $('nav[aria-label="新闻追踪"]');
+  assert.equal(news.find('[aria-current="page"]').text(), '事件追踪');
+  assert.equal(news.find('a:contains("新闻联播")').attr('href'), '/stock/xwlb?date=2026-11-29&seq=2');
+  assert.equal(news.find('a:contains("政策风向")').attr('href'), '/stock/policy?date=2026-11-29');
+  assert.equal(news.find('a:contains("实时电报")').attr('href'), '/stock/telegraph');
+  assert.equal($('nav[aria-label="底部导航"] [aria-current="page"]').attr('href'), '/');
+});
+
+test('archived reviews select only review, while the guide still belongs to insights', async () => {
+  for (const [path, href] of [['/stock/weekly/2026-W48', '/stock/daily'], ['/stock/guide', '/']] as const) {
+    const response = await fetch(web.origin + path);
+    assert.equal(response.status, 200, web.logs());
+    const $ = cheerio.load(await response.text());
+    for (const nav of $('nav[aria-label="主导航"],nav[aria-label="底部导航"]')) {
+      const current = $(nav).find('[aria-current="page"]');
+      assert.equal(current.length, 1);
+      assert.equal(current.attr('href'), href);
+    }
+  }
+});
+
+test('same-day research records show their separate time slots alongside links to trading and the journal', async () => {
+  const response = await fetch(web.origin + '/stock/quant');
+  assert.equal(response.status, 200, web.logs());
+  const $ = cheerio.load(await response.text());
+  const records = $('tr:contains("电网样本")');
+  assert.match(records.eq(0).text(), /午间/);
+  assert.match(records.eq(1).text(), /盘后/);
+  const strategy = $('nav[aria-label="策略验证"]');
+  assert.equal(strategy.find('a:contains("开放验证")').attr('href'), '/stock/trading');
+  assert.equal(strategy.find('a:contains("投资心得")').attr('href'), '/stock/journal');
 });

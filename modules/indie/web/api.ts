@@ -1,6 +1,23 @@
 export type IndieFeedMode = "selected" | "all";
 export type IndieReportKind = "daily" | "weekly" | "monthly";
 
+export function buildFeedHref(params: {
+  mode: IndieFeedMode;
+  category?: string | null;
+  q?: string | null;
+  minScore?: number | null;
+  page?: number;
+}): string {
+  const qs = new URLSearchParams();
+  if (params.mode === "all") qs.set("mode", "all");
+  if (params.category) qs.set("category", params.category);
+  if (params.q) qs.set("q", params.q);
+  if (params.minScore) qs.set("minScore", String(params.minScore));
+  if (params.page && params.page > 1) qs.set("page", String(params.page));
+  const s = qs.toString();
+  return s ? `/indie?${s}` : "/indie";
+}
+
 export interface IndieCategoryDef {
   key: string;
   label: string;

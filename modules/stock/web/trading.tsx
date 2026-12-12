@@ -294,7 +294,7 @@ export default function StockTradingPage() {
             {account.killSwitchActive && <Badge tone="hot">回撤熔断已激活</Badge>}
           </div>
           <p className="mt-1.5 text-ui-label leading-relaxed text-ink-3 lg:text-ui-label-lg">
-            仅在检测到强烈买入/卖出信号（≥{buyThreshold}/{sellThreshold}分）时由 AI 自动决策执行，人工不干预；买入后与卖出后自动融合「投资洞察、每日复盘、投资板块、新闻联播」进行长期持续跟踪分析（交易日 11:35 / 21:40 自动更新）。
+            仅在检测到强烈买入/卖出信号（≥{buyThreshold}/{sellThreshold}分）时由 AI 自动决策执行，人工不干预；买入后与卖出后自动融合「投资洞察、股市复盘、投资板块、新闻联播」进行长期持续跟踪分析（交易日 11:35 / 21:40 自动更新）。
           </p>
         </div>
 

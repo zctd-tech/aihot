@@ -36,9 +36,9 @@ export function IndicesBar({ initial = [] }: { initial?: IndexQuoteView[] }) {
           return (
             <div
               key={idx.key}
-              className="flex items-baseline justify-between gap-2 rounded-tile border border-line bg-surface px-3.5 py-2.5 shadow-[var(--shadow-card)]"
+              className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-tile border border-line bg-surface px-3.5 py-2.5 shadow-[var(--shadow-card)]"
             >
-              <div className="min-w-0">
+              <div className="max-w-full">
                 <div className="truncate text-ui-caption-lg font-medium text-ink-3">{idx.name}</div>
                 <div className="font-mono text-ui-body-lg font-semibold text-ink">{idx.value}</div>
               </div>

@@ -1,22 +1,18 @@
 import { defineWebModule } from "@aihot/web/modules";
-import { IconCode, IconDoc, IconFlame } from "@aihot/web/components/icons";
+import { IconCode } from "@aihot/web/components/icons";
 
 export const indieWebModule = defineWebModule({
   name: "indie",
   sidebar: {
-    sectionKey: "indie",
-    section: "独立开发者观察",
-    items: [
-      { to: "/indie", label: "精选观察", icon: IconCode, end: true },
-      { to: "/indie/hot", label: "热门创造", icon: IconFlame },
-      { to: "/indie/daily", label: "独立开发日报", icon: IconDoc },
-    ],
+    sectionKey: "content",
+    section: "行业观察",
+    items: [{ to: "/indie", label: "独立开发", icon: IconCode }],
   },
   tabs: [
     {
       key: "indie",
       to: "/indie",
-      label: "独开",
+      label: "独立开发",
       icon: IconCode,
       covers: ["/indie/hot", "/indie/daily"],
     },

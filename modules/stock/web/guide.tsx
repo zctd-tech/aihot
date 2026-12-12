@@ -26,7 +26,7 @@ const firstSteps = [
   },
   {
     title: "核对依据和风险",
-    text: "下方「时段研报」保留模型解读。按市场、周期和驱动来源筛选研报提及的个股，核对风险提示。展开「最新市场行情」查当前盘面。",
+    text: "展开「时段研报」里的「研报提及标的」，按市场、周期和驱动来源筛选个股，核对风险提示。展开「最新市场行情」查盘面和联播板块排行。",
   },
 ];
 
@@ -57,8 +57,8 @@ const sections = [
   { title: "实时电报", to: "/stock/telegraph", text: "盘中有新消息？筛选 A 级或 B 级，先读电报，再展开 AI 解读。" },
   { title: "投资板块", to: "/stock/sectors", text: "切换今日、近 7 天和近 30 天，点板块名查联播提及次数和原文摘录。" },
   { title: "核心估值", to: "/stock/valuation", text: "搜指数名称或基金代码，展开看数据日和历史分位。切到「联播联动」查相关报道。" },
-  { title: "每日复盘", to: "/stock/daily", text: "收盘后看日报里的「股市风向」，切到周报、月报，找连续出现的主线。" },
-  { title: "量化回测", to: "/stock/quant", text: "先看胜率对应多少笔交易，再比较同一测试区间内的净收益和最大回撤。" },
+  { title: "股市复盘", to: "/stock/daily", text: "收盘后看日报里的「股市风向」，切到周报、月报，找连续出现的主线。" },
+  { title: "量化回测", to: "/stock/quant", text: "先看胜率对应多少笔交易，再比较同一测试区间内的净收益和最大回撤。选股榜默认显示前 5 名，可展开全部。" },
   { title: "开放验证", to: "/stock/trading", text: "按股票代码对照模拟计划和委托流水，查哪些委托已成交，哪些被拒绝。" },
   { title: "投资心得", to: "/stock/journal", text: "在「复盘归档」选日期，再用股票名或代码查决策档案，核对当时的理由和后续结果。" },
 ];
@@ -75,6 +75,10 @@ export default function StockGuidePage() {
           返回投资洞察
         </IntentLink>
       </header>
+
+      <p className="mb-5 text-ui-body-sm leading-relaxed text-ink-2">
+        在「新闻追踪」查事件、电报、联播和政策，在「市场分析」看资金、板块和估值。看完「股市复盘」，可以到「策略验证」对照回测、模拟交易和心得。手机上点右上角的栏目名切换。
+      </p>
 
       <ol aria-label="第一次使用投资洞察" className="grid gap-5 rounded-card border border-accent/20 bg-accent-softer p-5 lg:grid-cols-3 lg:gap-6">
         {firstSteps.map((step, i) => (
