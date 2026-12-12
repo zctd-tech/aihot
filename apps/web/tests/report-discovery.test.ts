@@ -14,12 +14,18 @@ const api = fakeApi((url) => {
     date: '2026-12-01', availableDates: ['2026-12-01'], availableSlots: ['pre', 'mid'],
     topSectors: { '7d': [], '30d': [], '1d': [], endDate: '2026-11-29' },
     report: {
-      date: '2026-12-01', slot: url.searchParams.get('slot'), marketMood: '震荡', summary: '午间样例', stocks: [],
+      date: '2026-12-01', slot: url.searchParams.get('slot'), marketMood: '震荡', summary: '时段样例',
+      stocks: url.searchParams.get('slot') === 'pre' ? [{
+        code: '600406', name: '电网样本', sector: '电网设备', market: '主板', strength: '中', horizon: '中线',
+        signal_source: '新闻联播政策', logic: '工程投运', risk: '进度不确定',
+      }] : [],
       selection: { rankDate: '2026-11-30', replayed: true, cutoff: '2026-12-01T04:01:00Z', radar: '缺失',
         items: [{ name: '电网样本', code: '600406', rank: 1, sector: '电网设备',
           status: url.searchParams.get('slot') === 'mid' ? '优先研究' : '待验证',
           policy: { date: '2026-11-29', seq: 2, excerpt: '工程投运' },
-          headline: url.searchParams.get('slot') === 'mid' ? { id: 1, title: '电网样本：项目中标', time: 1796089200 } : null }] },
+          headline: url.searchParams.get('slot') === 'mid' ? { id: 1, title: '电网样本：项目中标', time: 1796089200 } : null },
+        { name: '设备样本', code: '600001', rank: 2, sector: '专用设备', status: '待验证',
+          policy: { date: '2026-11-29', seq: 3, excerpt: '设备更新' } }] },
     },
   };
   if (url.pathname === '/api/stock/events') {
@@ -34,6 +40,7 @@ const api = fakeApi((url) => {
           board: { name: '电网设备', net: -2, changes: [{ change: -1, excess: -2 }, null, null] },
           stocks: [{ code: '600406', name: '电网样本', net: 3, changes: [{ change: 1.8, excess: 0.8 }, null, null] }] }] } };
   }
+  if (url.pathname === '/api/stock/quotes') return { quotes: {} };
   if (url.pathname === '/api/stock/indices') return { items: [] };
   if (['signals', 'risk-radar', 'macro'].includes(url.pathname.split('/').at(-1)!)) return null;
   if (url.pathname === '/api/stock/quant') {
@@ -42,7 +49,10 @@ const api = fakeApi((url) => {
       predictionDate: '2026-11-30',
       executionDate: '2026-12-01',
       models: [],
-      rankings: [],
+      rankings: Array.from({ length: 6 }, (_, i) => ({
+        instrument: `SH60000${i}`, code: `60000${i}`, stockName: `排名样本${i + 1}`, rank: i + 1,
+        score: 0.9 - i / 10, expectedReturn: 0.01, downsideQuantile: -0.02, sentimentScore: 0,
+      })),
       backtests: [{
         sourceKind: 'AIHOT_REPORT', equityCurve: [], closedTrades: 0, winRate: 0,
         summary: { picks: ['mid', 'post'].map(slot => ({
@@ -158,6 +168,9 @@ test('stock insight shows the independent shortlist and the original broadcast e
     assert.match(section.text(), /电网样本：项目中标/);
     assert.match(section.text(), /600406/);
     assert.match(section.text(), /历史回放/);
+    assert.match(section.find('details[open] article').text(), /设备样本/);
+    assert.match(section.find('details[open] summary').text(), /筛选依据/);
+    assert.match($('details[open] h2').text(), /新闻联播板块排行/);
     assert.ok(section.find('a[href="/stock/xwlb?date=2026-11-29&seq=2#segment-2"]').length);
   }
 });
@@ -167,6 +180,8 @@ test('stock insight reveals the pending names when no company is corroborated', 
   assert.equal(response.status, 200, web.logs());
   const $ = cheerio.load(await response.text());
   assert.match($('section[aria-label="选股结果"] details[open]').text(), /等待个股催化或板块资金验证/);
+  assert.ok($('details[open] [aria-label="按市场筛选"]').length);
+  assert.match($('details[open] article').text(), /进度不确定/);
 });
 
 test('an insight links to the right event, separate stock and board flows, and fixed follow-up dates', async () => {
@@ -207,6 +222,14 @@ test('archived reviews select only review, while the guide still belongs to insi
       assert.equal(current.attr('href'), href);
     }
   }
+});
+
+test('the full ranking and model details are visible on the initial quant page', async () => {
+  const response = await fetch(web.origin + '/stock/quant');
+  assert.equal(response.status, 200, web.logs());
+  const $ = cheerio.load(await response.text());
+  assert.match($('tbody').text(), /排名样本6/);
+  assert.match($('details[open] h2').text(), /模型矩阵与滚动权重分配/);
 });
 
 test('same-day research records show their separate time slots alongside links to trading and the journal', async () => {

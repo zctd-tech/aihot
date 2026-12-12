@@ -285,7 +285,7 @@ export default function StockOverviewPage() {
 
       {report?.selection && <InsightShortlist key={report.updatedAt} selection={report.selection} />}
 
-      <details className="mb-4 rounded-card border border-line bg-surface px-4 sm:px-5">
+      <details open className="mb-4 rounded-card border border-line bg-surface px-4 sm:px-5">
         <summary className="cursor-pointer py-3.5 text-ui-body-sm font-semibold text-ink-2 hover:text-accent">
           最新市场行情{signals?.date && " · " + signals.date}
           <span className="ml-3 inline-block text-ui-label font-normal text-ink-3">指数、风险、资金和联播板块排行</span>
@@ -396,7 +396,7 @@ export default function StockOverviewPage() {
           <p className="px-4 pb-4 text-ui-body-sm text-ink-3 sm:px-5">本期研报未点名个股。优先研究名单单独筛选。</p>
         )}
         {(Boolean(report?.stocks.length) || admin.isAdmin) && (
-          <details ref={stocksPanel} className="scroll-mt-14 border-t border-line-soft px-4 sm:px-5 lg:scroll-mt-4">
+          <details ref={stocksPanel} open className="scroll-mt-14 border-t border-line-soft px-4 sm:px-5 lg:scroll-mt-4">
             <summary className="cursor-pointer py-3.5 text-ui-body-sm font-semibold text-ink-2 hover:text-accent">
               {report?.stocks.length ? `研报提及标的 · ${filtering ? filteredStocks.length + "/" : ""}${report.stocks.length} 只` : "研报生成条件"}
               <span className="ml-3 inline-block text-ui-label font-normal text-ink-3">{filtering ? "已筛选" : "筛选与个股解读"}</span>

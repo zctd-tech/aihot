@@ -227,7 +227,7 @@ export default function StockQuantPage() {
   const navigate = useNavigate();
   const admin = useStockAdmin();
   const [runningMode, setRunningMode] = useState<string | null>(null);
-  const [showAllRanks, setShowAllRanks] = useState(false);
+  const [showAllRanks, setShowAllRanks] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
@@ -662,7 +662,7 @@ export default function StockQuantPage() {
         )}
       </section>
 
-      <details className="rounded-card border border-line bg-surface px-4">
+      <details open className="rounded-card border border-line bg-surface px-4">
         <summary className="cursor-pointer py-4 text-ui-body-sm font-semibold text-ink-2 hover:text-accent">
           模型权重、新闻情绪与任务记录
           {quant.sentiment.riskOnlyAlerts.length > 0 && (

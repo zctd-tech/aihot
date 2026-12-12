@@ -94,7 +94,7 @@ export function InsightShortlist({ selection }: { selection: InsightSelection })
         </p>
       )}
       {waiting.length > 0 && (
-        <details open={!focus.length} className="border-t border-line-soft">
+        <details open className="border-t border-line-soft">
           <summary className="cursor-pointer px-4 py-3 text-ui-label-lg text-ink-2 hover:text-accent sm:px-5">
             待验证 {waiting.length} 只　{waiting.map(p => p.name).join("、")}
           </summary>
@@ -103,7 +103,7 @@ export function InsightShortlist({ selection }: { selection: InsightSelection })
           </div>
         </details>
       )}
-      <details className="rounded-b-card border-t border-line-soft bg-bg-sunk px-4 py-2.5 text-ui-label leading-relaxed text-ink-3 sm:px-5">
+      <details open className="rounded-b-card border-t border-line-soft bg-bg-sunk px-4 py-2.5 text-ui-label leading-relaxed text-ink-3 sm:px-5">
         <summary className="cursor-pointer hover:text-accent">
           筛选依据　近 7 天联播 × 量化排名 × 个股或板块证据　·　风险雷达{selection.radar}
         </summary>

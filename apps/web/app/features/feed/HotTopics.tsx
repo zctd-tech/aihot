@@ -23,10 +23,10 @@ function TrendMark({ trend }: { trend: HotStripEntry["trend"] }) {
 export function HotTopics({ entries }: { entries: HotStripEntry[] }) {
   if (entries.length === 0) return null;
   return (
-    <details className="card mb-4 px-3.5 lg:px-5">
+    <details open className="card mb-4 px-3.5 lg:px-5">
       <summary className="cursor-pointer py-3.5 text-ui-body-sm font-medium text-ink-2 hover:text-accent">
         当前热点
-        <span className="ml-2 text-ui-label font-normal text-ink-3">查看热度前 {Math.min(entries.length, 5)} 名</span>
+        <span className="ml-2 text-ui-label font-normal text-ink-3">热度前 {Math.min(entries.length, 5)} 名</span>
       </summary>
       <ol>
         {entries.slice(0, 5).map((e, i) => (
