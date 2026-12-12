@@ -62,6 +62,8 @@ MCP 默认接受 `SITE_URL` 的主机以及 `localhost`、`127.0.0.1`、`[::1]`�
 
 ### 更新
 
+**A 股事件追踪**　此功能沿用现有数据表和[资金任务](stock-funds.md#运行维护)，无需新迁移或模型密钥。按下方流程更新 API、网页和 worker。先在 `/stock/events` 核对事件列表，再对照[接口](stock-events.md#接口与维护)的 `through` 和 `checked`。首次采集前可有新闻而无行情。若主快照已有数据但个股快照未更新，检查 worker 的采集开关、任务返回值及[共享目录](#股票模块快照)。回退时可保留个股快照，旧版不会读取它。
+
 **投资洞察选股**　启用股票模块时，先应用 [0259_stock_report_selection.sql](../modules/stock/migrations/0259_stock_report_selection.sql)。Compose 由 setup 执行迁移，本机运行用 `npm run db:migrate`。迁移新增可空的 `stock_reports.selection_json`，无需回填或新增环境变量。按[本机部署](#不用-docker)重建网页并重启 API、网页和 worker，或执行下方 Compose 更新流程。用[选股接口](stock-insights.md#查询与回放)检查有报告的时段，核对网页名单与接口一致。回退代码可保留该列，旧版不会更新名单，回退期间避免重算已有名单的报告。
 
 **2026 年 10 月 31 日的引擎同步**有三个数据库迁移（`0090`–`0092`），照下面的命令更新时 setup 会跑它们：信源多一列可选的类别 `selection_class`，反馈多了 `kind`（类型）和 `idea`（归入的建议）两列，都可以为空，旧数据不用改。没有必填的新环境变量。要注意的变化：
