@@ -250,7 +250,7 @@ MCP 的 `subscriptions/listen` 现在立即返回 HTTP 404 和 JSON-RPC `-32601 
 
 在 `.env` 里配置 `DB_BACKUP_STORE_*`（任何 S3 兼容的对象存储），每天 04:10 自动备份到那里。`DB_BACKUP_STORE_SECRET_ID`、`DB_BACKUP_STORE_SECRET_KEY`、`DB_BACKUP_STORE_BUCKET`、`DB_BACKUP_STORE_REGION` 四项都要填；不填 `DB_BACKUP_STORE_DOMAIN` 时按腾讯云 COS 拼地址（`<桶名>.cos.<地域>.myqcloud.com`），用其他 S3 兼容存储时，把这个存储桶的访问域名（含桶名，例如 AWS S3 的 `<桶名>.s3.<地域>.amazonaws.com`）填进 `DB_BACKUP_STORE_DOMAIN`。
 
-一次完整备份包含同一时间戳的数据库 `.dump` 和文件包 `.tar.gz`，文件名取自数据库名：Docker 里数据库叫 `aihot`，所以是 `aihot-<时间>.dump` 和 `aihot-files-<时间>.tar.gz`。文件包保留 `uploads/` 以及仍存本地的 `feedback-screenshots/`，不包含图片缓存或本地备份目录；这些目录里没有文件时只有 `.dump`。已经转发到飞书的图片只保留数据库中的外部引用，文件包不保存飞书上的图片。
+自动备份按同一时间戳生成数据库 `.dump` 和文件包 `.tar.gz`，文件名取自数据库名：Docker 里数据库叫 `aihot`，所以是 `aihot-<时间>.dump` 和 `aihot-files-<时间>.tar.gz`。文件包保留 `uploads/` 以及仍存本地的 `feedback-screenshots/`，不包含图片缓存或本地备份目录；这些目录里没有文件时只有 `.dump`。已经转发到飞书的图片只保留数据库中的外部引用，文件包不保存飞书上的图片。
 
 每个文件只上传一次，放在一个前缀下：每月 1 日放 `monthly/`，周日放 `weekly/`，其他日子放 `daily/`。可以在对象存储里按前缀设不同的过期时间。
 
@@ -262,7 +262,19 @@ MCP 的 `subscriptions/listen` 现在立即返回 HTTP 404 和 JSON-RPC `-32601 
 docker compose exec -T db pg_dump -U aihot aihot | gzip > myhot-$(date +%F).sql.gz
 ```
 
-数据都在三个 Docker 卷里：`db`（数据库）、`data`（上传的图片、图片缓存、本地备份）、`caddy`（证书）。`docker compose down` 不会删除它们；`docker compose down -v` 会。
+Docker 使用 `db`（数据库）、`data`（上传的图片、缓存、发布快照、本地备份）和 `caddy`（证书）三个卷。`docker compose down` 会保留它们，`docker compose down -v` 会删除它们。
+
+### 股票模块快照
+
+API 和 worker 必须共享同一个数据目录。Compose 把 `data` 卷挂到 `/data`。本机运行时，两个进程的 `AIHOT_DATA_DIR` 应指向同一目录，默认是仓库根目录下的 `.data`。worker 将完整快照写入 `publication/`，API 只读。若能打开页面却没有当期数据，先检查这两个进程的目录、文件权限和最近采集时间。
+
+**上面的数据库备份和附件包都不包含 `publication/`。** 另行备份该目录下已生成的 `stock-*.json`，与同一时点的数据库一起保存。迁移前暂停写入，恢复时按原相对路径放回，确保 API 可读、worker 可写，再启动服务。只导入央视目录无法重建联播当晚冻结的估值、标签和权重。
+
+| 快照用途 | `publication/` 中的文件 |
+| --- | --- |
+| [核心估值与联播记录](stock-valuation.md) | `stock-valuation.json`、`stock-broadcast.json`、`stock-broadcast-market.json`、`stock-broadcast-weights.json` |
+| [资金追踪与历史回测](stock-funds.md) | `stock-funds.json`、`stock-funds-study.json` |
+| [央视节目目录](stock-policy.md) | `stock-policy-directory.json` |
 
 ### 看日志
 
@@ -295,7 +307,7 @@ docker compose logs -f --tail 100 api worker web
 
 ## 不用 Docker
 
-需要 Node.js 24.11 以上和 PostgreSQL 16 或 17，系统用 Linux 或 macOS；Windows 上请在 WSL2 里运行，或者用上面的 Docker 方式。
+按 [package.json](../package.json) 的 `engines.node` 安装 Node.js 24.22.1 或以上版本，数据库使用 PostgreSQL 16 或 17。支持 Linux 和 macOS，Windows 可在 WSL2 里运行，或使用上面的 Docker 方式。
 
 ```bash
 npm ci

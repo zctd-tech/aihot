@@ -2,7 +2,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-176b75?style=flat-square" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Node.js-%E2%89%A524.22-176b75?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 24.22">
+  <img src="https://img.shields.io/badge/Node.js-%E2%89%A524.22.1-176b75?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 24.22.1">
   <img src="https://img.shields.io/badge/PostgreSQL-17-176b75?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL 17">
   <img src="https://img.shields.io/badge/Python-%E2%89%A53.11-176b75?style=flat-square&logo=python&logoColor=white" alt="Python >= 3.11">
   <img src="https://img.shields.io/badge/Docker-Compose-176b75?style=flat-square&logo=docker&logoColor=white" alt="Docker Compose">
@@ -24,8 +24,11 @@
 |---|---|
 | `/`、`/stock` | **投资洞察**：大盘指数、市场信号、板块热度与核心结论总览 |
 | `/stock/daily`、`/stock/weekly`、`/stock/monthly` | **股市复盘**：日报 / 周报 / 月报，含跨日关联、股市风向、联播偏离度与短中长三周期策略 |
+| `/stock/policy` | **政策风向**。按联播日期查看产业热度、资金背离、低估观察池及政策进展，检索近一年央视标题 |
+| `/stock/funds` | **资金追踪**。查看市场体检、联播验证（`?view=news`）和历史回测（`?view=study`） |
+| `/stock/valuation` | **核心估值**。查看全球指数分位、原图核验、4% 分批试算和联播证据（`?view=broadcast`） |
 | `/stock/quant` | **量化回测**：Python 量化侧车（[`modules/stock/quant`](modules/stock/quant/)，`aihot-quant` CLI）驱动的数据湖、情绪校准、LightGBM + Ranking-LSTM 集成排序与 T+1 回测控制台 |
-| `/stock/trading` | **开放验证**：基于冻结证据的交易计划生成、决策模型二元门禁（`stockJevGate`）、`L1–L4` 四层风控与可审计模拟盘撮合（含公司行动处理） |
+| `/stock/trading` | **开放验证**。模拟计划冻结[联播资金证据](docs/stock-funds.md#开放验证)，保留决策模型二元门禁（`stockJevGate`）、`L1–L4` 四层风控及模拟盘撮合与公司行动记录 |
 | `/stock/journal` | **投资心得**：每日投资复盘、决策档案归档、盈亏归因与提炼规则（Review Insights） |
 | `/stock/telegraph` | **实时电报**：财联社电报分钟级轮询与 AI 预解读 / 按需流式解析 |
 | `/stock/sectors` | **投资板块**：同花顺标准板块同步、实体映射与提及热度追踪 |
@@ -98,7 +101,7 @@
 
 ### 方式一：Docker Compose 一键启动（推荐）
 
-需要已安装 [Docker](https://docs.docker.com/get-started/get-docker/) 与 [Node.js 24](https://nodejs.org/)（用于运行 `init-env.ts` 生成 `.env`）：
+需要已安装 [Docker](https://docs.docker.com/get-started/get-docker/) 与 [Node.js](https://nodejs.org/)（版本要求见[本机部署](docs/deploy.md#不用-docker)）。以下命令用 `init-env.ts` 生成 `.env`。
 
 ```bash
 git clone git@github.com:zctd-tech/aihot.git
@@ -117,7 +120,7 @@ docker compose up -d --build
 
 ### 方式二：本机开发运行
 
-1. **安装 Node 依赖与初始化数据库**（需本地 PostgreSQL 17）：
+1. **安装 Node 依赖与初始化数据库**（[环境要求](docs/deploy.md#不用-docker)）
    ```bash
    npm ci
    cp .env.example .env   # 填入 DATABASE_URL、ADMIN_PASSWORD 与模型密钥
@@ -174,6 +177,9 @@ node scripts/smoke.ts --base http://localhost:3000
 | 文档 | 说明 |
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | 仓库协作规范、运行检查要求与变更红线 |
+| [政策风向](docs/stock-policy.md) | 联播正文与央视标题的覆盖范围、资金背离判定、目录查询与导入 |
+| [资金追踪](docs/stock-funds.md) | 播后首日验证、历史回测、模拟计划的证据与后续表现 |
+| [核心估值](docs/stock-valuation.md) | 指数来源、原图比对与离线复算、联播映射及成分权重 |
 | [`docs/architecture.md`](docs/architecture.md) | 多进程架构、目录职责、模块机制、数据库迁移与对外出口约定 |
 | [`docs/customize.md`](docs/customize.md) | 站点文案、分类、信源、提示词与品牌定制指南 |
 | [`docs/selection.md`](docs/selection.md) | 精选评分流程、门槛校准与成刊规则 |
