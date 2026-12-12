@@ -1,5 +1,6 @@
 import { acquireStockTaskLock } from "./stock-task-lock.ts";
 import { sql } from "@aihot/backend/db";
+import { currentPublication } from "@aihot/backend/publication/current";
 import { addDays, beijingAt, beijingDate, beijingTime, isValidDate } from "@aihot/contracts/time";
 import { sanitizeReportStocks } from "./code-validator.ts";
 import type { InsightSelection } from "../insights.ts";
@@ -201,6 +202,11 @@ export async function generateSlotReport(
 
 /** 获取「投资洞察」总览页数据：最新或指定日期/时段报告、可用时段、近 30 天历史日期与近 7 天板块 Top5。 */
 export async function getOverviewData(opts: { date?: string; slot?: ReportSlot } = {}) {
+  await ensureStandardSectors();
+  return overview(opts.date && isValidDate(opts.date) ? opts.date : undefined, opts.slot, beijingDate(Date.now()));
+}
+
+const overview = currentPublication(async (date: string | undefined, requestedSlot: ReportSlot | undefined, today: string) => {
   const recentDatesRows = await sql<{ d: string }[]>`
     SELECT DISTINCT to_char(report_date, 'YYYY-MM-DD') AS d
     FROM stock_reports
@@ -208,9 +214,7 @@ export async function getOverviewData(opts: { date?: string; slot?: ReportSlot }
     LIMIT 30
   `;
   const availableDates = recentDatesRows.map((r) => r.d);
-  const targetDate = opts.date && isValidDate(opts.date)
-    ? opts.date
-    : (availableDates[0] ?? beijingDate(Date.now()));
+  const targetDate = date ?? availableDates[0] ?? today;
 
   const dayReports = await sql<{
     id: string;
@@ -230,8 +234,8 @@ export async function getOverviewData(opts: { date?: string; slot?: ReportSlot }
     ORDER BY CASE slot WHEN 'evening' THEN 0 WHEN 'post' THEN 1 WHEN 'mid' THEN 2 ELSE 3 END
   `;
 
-  const picked = (opts.slot ? dayReports.find((r) => r.slot === opts.slot) : dayReports[0]) ?? null;
-  const slot = picked?.slot ?? opts.slot;
+  const picked = (requestedSlot ? dayReports.find((r) => r.slot === requestedSlot) : dayReports[0]) ?? null;
+  const slot = picked?.slot ?? requestedSlot;
   const broadcastDate = !slot || slot === "evening" ? targetDate : addDays(targetDate, -1);
   const [rank7d, rank30d, rank1d, selection] = await Promise.all([
     getSectorRanking("7d", broadcastDate),
@@ -267,4 +271,4 @@ export async function getOverviewData(opts: { date?: string; slot?: ReportSlot }
       endDate: rank7d.endDate,
     },
   };
-}
+});

@@ -15,17 +15,38 @@ export function eventDays(date: string, sessions: Point[]) {
   return { base, after: base ? sessions.filter(d => d.date > date).slice(0, 5) : [] };
 }
 
-export function compareBroadcast(mentions: BroadcastMention[], observations: BoardDay[], base: Point | undefined, after: Point[]) {
+// Build one name index per session, with exact names taking precedence over unique aliases.
+export function boardLookup(observations: BoardDay[]) {
   const boards = new Map(observations.map(d => [d.day, d.boards]));
+  const aliases = new Map<string, Map<string, string[]>>();
+  return {
+    boards,
+    resolve(day: string, name: string) {
+      const first = boards.get(day);
+      if (!first) return;
+      if (Object.hasOwn(first, name)) return name;
+      const core = normalizeBoardCore(name);
+      if (core.length < 2) return;
+      let names = aliases.get(day);
+      if (!names) {
+        names = Map.groupBy(Object.keys(first), normalizeBoardCore);
+        aliases.set(day, names);
+      }
+      const matches = names.get(core);
+      return matches?.length === 1 ? matches[0] : undefined;
+    },
+  };
+}
+
+export function compareBroadcast(mentions: BroadcastMention[], observations: BoardDay[] | ReturnType<typeof boardLookup>, base: Point | undefined, after: Point[]) {
+  const { boards, resolve } = Array.isArray(observations) ? boardLookup(observations) : observations;
   const first = after[0] && boards.get(after[0].date);
   // Resolve conservatively, then count each observed market series only once.
   const labels = new Map<string, string>();
   for (const { name, slug } of mentions) {
     if (!first) break;
-    const core = normalizeBoardCore(name);
-    const candidates = core.length >= 2 ? Object.keys(first).filter(k => normalizeBoardCore(k) === core) : [];
-    if (Object.hasOwn(first, name)) labels.set(slug, name);
-    else if (candidates.length === 1) labels.set(slug, candidates[0]);
+    const label = resolve(after[0].date, name);
+    if (label !== undefined) labels.set(slug, label);
   }
   const grouped = Map.groupBy(mentions, r => labels.has(r.slug) ? "board:" + labels.get(r.slug) : "sector:" + r.slug);
   return [...grouped.values()].map(items => {
@@ -60,7 +81,7 @@ export function compareBroadcast(mentions: BroadcastMention[], observations: Boa
 }
 
 export async function fundsPage(selected?: string, withStudy = false): Promise<FundsPage> {
-  const [funds, valuation, dates] = await Promise.all([fundsPublication.read(), valuationPage(), broadcastDates()]);
+  const [funds, valuation, dates] = await Promise.all([fundsPublication.view(), valuationPage(), broadcastDates()]);
   const newsDate = selected ?? dates[0];
   const { base, after } = eventDays(newsDate ?? "", funds?.sessions ?? []);
   const [mentions, boards] = newsDate ? await Promise.all([

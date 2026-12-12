@@ -20,7 +20,7 @@ const schema = z.object({
 const publication = moduleSnapshot<Snapshot>("stock-valuation", (raw) => schema.parse(raw));
 
 export async function valuationPage() {
-  return { today: beijingDate(Date.now()), universe, snapshot: await publication.read() };
+  return { today: beijingDate(Date.now()), universe, snapshot: await publication.view() };
 }
 
 type Point = { date: string; value: number };

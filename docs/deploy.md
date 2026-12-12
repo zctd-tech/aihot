@@ -62,6 +62,10 @@ MCP 默认接受 `SITE_URL` 的主机以及 `localhost`、`127.0.0.1`、`[::1]`�
 
 ### 更新
 
+**观澜行情查询与电报写入**　启用股票模块时按下方流程应用 [0260](../modules/stock/migrations/0260_stock_prediction_ranks_event_idx.sql) 和 [0261](../modules/stock/migrations/0261_stock_telegraphs_notice_idx.sql) 两个并发索引，然后重启 API 和 worker。回退代码时可保留索引。事件、政策和洞察总览只在查询条件、日期、依赖的行情文件和数据库快照都未变时复用计算结果。其他表的写入也可能触发重算。验证时分别测连续切换事件和写入后首个请求，并核对详情及统计随改稿更新。模型输入去重保留原始归档和风险审核记录，无需重跑历史任务。
+
+电报定时任务每次都查当前快讯。三轮抓取及首轮加红回扫成功后，worker 将本轮开始前已到期、无参数的重复触发标为完成。查看 `job_runs.detail.coalesced` 可核对合并数量，原任务的 `output.coveredByPollAt` 记录对应的轮询时间。重试、延时和执行期间到达的任务仍单独处理。Kimi 明确返回周额度耗尽时，沿用现有模型冷却和备用模型策略。普通限流仍按原规则处理。
+
 **A 股事件追踪**　此功能沿用现有数据表和[资金任务](stock-funds.md#运行维护)，无需新迁移或模型密钥。按下方流程更新 API、网页和 worker。先在 `/stock/events` 核对事件列表，再对照[接口](stock-events.md#接口与维护)的 `through` 和 `checked`。首次采集前可有新闻而无行情。若主快照已有数据但个股快照未更新，检查 worker 的采集开关、任务返回值及[共享目录](#股票模块快照)。回退时可保留个股快照，旧版不会读取它。
 
 **投资洞察选股**　启用股票模块时，先应用 [0259_stock_report_selection.sql](../modules/stock/migrations/0259_stock_report_selection.sql)。Compose 由 setup 执行迁移，本机运行用 `npm run db:migrate`。迁移新增可空的 `stock_reports.selection_json`，无需回填或新增环境变量。按[本机部署](#不用-docker)重建网页并重启 API、网页和 worker，或执行下方 Compose 更新流程。用[选股接口](stock-insights.md#查询与回放)检查有报告的时段，核对网页名单与接口一致。回退代码可保留该列，旧版不会更新名单，回退期间避免重算已有名单的报告。

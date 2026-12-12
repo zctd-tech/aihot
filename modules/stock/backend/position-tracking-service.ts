@@ -8,7 +8,7 @@ import { fetchMarketSignals } from "./market-signals-fetcher.ts";
 import { listDistilledInsights, type DistilledInsightView } from "./review-insights-service.ts";
 import { fetchTencentQuotes } from "./tencent-quote-fetcher.ts";
 
-export const TRACKING_ANALYSIS_PROMPT_VERSION = "stock-longterm-tracking-v2";
+export const TRACKING_ANALYSIS_PROMPT_VERSION = "stock-longterm-tracking-v3";
 const POST_SELL_TRACK_CALENDAR_DAYS = 30;
 
 export type TrackingWatchStatus = "HOLDING" | "POST_SELL" | "ARCHIVED";
@@ -590,7 +590,6 @@ export async function collectStockIntelligenceContext(opts: {
 
   return {
     effectiveSector,
-    quantHistory,
     sectorContext: {
       sectorName: effectiveSector || "未分类",
       industryFlow: matchedIndustry
@@ -743,7 +742,8 @@ async function updateTrackingWatches(opts: { trackDate?: string; attemptTag?: st
       sectorName: w.sector_name,
       trackDate,
     });
-    const latestQuant = intel.quantHistory[0] ?? null;
+    const { quantHistory } = intel.insightContext;
+    const latestQuant = quantHistory[0] ?? null;
 
     // 确定性基线研判（无 LLM 或失败时保底）
     let stance: TrackingStance = w.status === "HOLDING" ? "WATCH" : "POST_SELL_TRACKING";
@@ -759,7 +759,7 @@ async function updateTrackingWatches(opts: { trackDate?: string; attemptTag?: st
 
     const fmtSigned = (v: number | null | undefined) =>
       v === null || v === undefined || !Number.isFinite(v) ? "--" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`;
-    const prevQuant = intel.quantHistory[1] ?? null;
+    const prevQuant = quantHistory[1] ?? null;
     const rankDeltaText =
       latestQuant && prevQuant
         ? prevQuant.rank === latestQuant.rank
@@ -940,12 +940,10 @@ ${JSON.stringify(
     sinceExitPct: w.since_exit_pct,
     trackingDays: w.tracking_days,
   },
-  null,
-  2,
 )}
 
 【全维度情报（量化 / 投资板块 / 新闻联播 / 投资洞察与历史复盘 / 电报）】
-${JSON.stringify(intel, null, 2)}`,
+${JSON.stringify(intel)}`,
           schema: trackingNoteSchema(isHolding, stance),
           maxTokens: 2600,
           temperature: 0.2,

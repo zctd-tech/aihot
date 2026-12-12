@@ -10,6 +10,7 @@ import { type EventPage } from "../events.ts";
 import { makeEventPage } from "../backend/events.ts";
 import { decodeCloses, eventPrices, reconcileCandles, requiredEventPrices } from "../backend/event-prices.ts";
 import { fundsPublication } from "../backend/funds-service.ts";
+import { ensureStandardSectors } from "../backend/sectors-seed.ts";
 import { decodeHistory } from "../backend/funds-study-service.ts";
 import { type Bars } from "../backend/funds-study.ts";
 
@@ -116,8 +117,7 @@ test("public API binds a published segment and company notice to their own evide
   const day = addDays(beijingDate(Date.now()), -6);
   const at = beijingAt(day, "20:20");
   const anchor = beijingAt(day, "13:00");
-  await sql`INSERT INTO stock_sectors(slug,name,category_group,scope_hint,sort_order)
-    VALUES ('test-wind','风电设备','样本','',1),('test-sun','光伏设备','样本','',2)`;
+  await ensureStandardSectors();
   await sql`INSERT INTO stock_xwlb_days(report_date,status,source_mode,analyzed_at,stocks_json)
     VALUES (${day},'done','auto',${at},'[{"code":"601615","name":"明阳智能","sector":"风电设备","logic":"内部说明"},
       {"code":"600999","name":"无关公司","sector":"其他"}]'::jsonb),
@@ -125,7 +125,8 @@ test("public API binds a published segment and company notice to their own evide
   await sql`INSERT INTO stock_xwlb_items(report_date,seq,title,body,created_at)
     SELECT report_date,1,'风电平台','新增100兆瓦，未公开全文',${at} FROM stock_xwlb_days`;
   await sql`INSERT INTO stock_sector_mentions(report_date,xwlb_item_id,sector_slug,sub_concepts,direction,excerpt,created_at)
-    SELECT report_date,id,'test-wind','[]'::jsonb,'利好','新增100兆瓦。',${at} FROM stock_xwlb_items`;
+    SELECT report_date,id,(SELECT slug FROM stock_sectors WHERE name='风电设备'),
+      '[]'::jsonb,'利好','新增100兆瓦。',${at} FROM stock_xwlb_items`;
   for (const [sector, clock] of [["风电设备","12:00"],["光伏设备","14:00"]]) {
     const [model] = await sql`INSERT INTO stock_model_versions(model_id,artifact_hash,algorithm,feature_set,role_mode,ensemble_weight,contract_hash)
       VALUES ('ENSEMBLE_FUSION',${clock},'Test','Test','ACTIVE',1,'test') RETURNING id`;
@@ -147,6 +148,23 @@ test("public API binds a published segment and company notice to their own evide
   assert.equal((await get("?date=" + addDays(day,1))).json<EventPage>().detail,null);
   assert.equal(await eventPrices.read(),null);
   assert.equal(await fundsPublication.read(),null);
+  // A write in an older transaction must invalidate the projection even if a newer one committed first.
+  await sql.begin(async tx => {
+    await tx`UPDATE stock_telegraphs SET title='明阳智能：项目更正' WHERE id=101`;
+    await sql`UPDATE stock_telegraphs SET title='更正：错误代码' WHERE id=102`;
+    assert.equal((await get("?wire=101")).json<EventPage>().detail?.title, "明阳智能：新项目");
+  });
+  assert.equal((await get("?wire=101")).json<EventPage>().detail?.title, "明阳智能：项目更正");
+  await eventPrices.publish(prices);
+  assert.equal((await get("")).json<EventPage>().checked, prices.checked);
+  const changed = { ...prices, checked: "2026-12-11T10:00:00.000Z" };
+  await eventPrices.publish(changed);
+  assert.equal((await get("")).json<EventPage>().checked, changed.checked);
+  const editable = (await eventPrices.read())!;
+  editable.stocks["601615"].name = "未发布";
+  assert.equal((await eventPrices.view())?.stocks["601615"].name, "明阳智能");
+  await sql`UPDATE stock_sectors SET enabled=false WHERE name='风电设备'`;
+  assert.deepEqual((await get("")).json<EventPage>().items, []);
 });
 
 test("untagged candles require the right ticker, closing date, time, price and volume and never supply flow", () => {

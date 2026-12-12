@@ -11,7 +11,7 @@ import path from "node:path";
 import { z } from "zod";
 import { sql, closeDb } from "@aihot/backend/db";
 import { chatJson } from "@aihot/backend/providers/llm";
-import { BudgetExceededError, failureKind, ModelOutputError, ReceiptUnknownError } from "@aihot/backend/providers/receipts";
+import { BudgetExceededError, failureKind, ModelOutputError, providerStopKey, ReceiptUnknownError } from "@aihot/backend/providers/receipts";
 import { autoReleaseUnknownReceipts } from "@aihot/backend/operations/recover";
 import { collectFindings } from "@aihot/backend/operations/alerts";
 import { navCounts } from "@aihot/backend/admin/navigation";
@@ -256,11 +256,14 @@ const fs = require("node:fs");
 fs.appendFileSync(process.env.AIHOT_TEST_ALERT_OUT, process.argv[2] + "\\n---\\n");
 `, { mode: 0o755 });
 
-  let kimiMode: "ok" | "fail" | "hang" | "truncated" = "ok";
+  let kimiMode: "ok" | "fail" | "hang" | "truncated" | "weekly" = "ok";
   let lastKimiBody: Record<string, unknown> | null = null;
   const kimiServer = await stub((_hit, req) => {
     lastKimiBody = JSON.parse(req.body) as Record<string, unknown>;
     if (kimiMode === "hang") return new Promise(() => {});
+    if (kimiMode === "weekly") return new Reply(429, {
+      code: "exceeded_current_quota_error", message: "You've reached your weekly (7-day) usage limit.",
+    });
     if (kimiMode === "fail") return new Reply(429, { error: { message: "rate limited" } });
     if (kimiMode === "truncated") {
       return { choices: [{ message: { content: "{\"value\": \"cut" }, finish_reason: "length" }] };
@@ -348,7 +351,19 @@ fs.appendFileSync(process.env.AIHOT_TEST_ALERT_OUT, process.argv[2] + "\\n---\\n
     assert.equal((await chatJson(kimi3Request("deepseek-3"))).model, "deepseek-flash");
     const k3Alert = await readFile(alertFile, "utf8");
     assert.match(k3Alert, /Kimi（k3）近 15 分钟内已累计降级 3 次/);
+
+    kimiMode = "weekly";
+    const before = kimiServer.hits();
+    assert.equal((await chatJson(kimi3Request("weekly-1"))).model, "deepseek-flash");
+    assert.equal((await chatJson(kimi3Request("weekly-2"))).model, "deepseek-flash");
+    assert.equal(kimiServer.hits(), before + 1, "new work uses the configured backup during the per-model cooldown");
+    const earlier = await chatJson(kimi3Request("primary"));
+    assert.equal(earlier.receiptId, k3Primary.receiptId);
+    assert.equal(earlier.reused, true);
+    kimiMode = "ok";
+    assert.equal((await chatJson(kimiRequest("unaffected"))).model, "kimi-3.1-pro");
   } finally {
+    await sql`DELETE FROM settings WHERE key=${providerStopKey("kimi", "k3")}`;
     for (const name of names) {
       const value = saved[name];
       if (value === undefined) delete process.env[name]; else process.env[name] = value;

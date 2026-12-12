@@ -3,9 +3,11 @@ import { monthlyProxy, parsePercentiles, summarize, treasuryPair, universe, week
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import timers from "node:timers/promises";
 import { after, before, test } from "node:test";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
+import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 import { installModules } from "@aihot/backend/modules";
 import { buildApp } from "../../../apps/api/src/app.ts";
 import { stockServerModule } from "../server.ts";
@@ -17,7 +19,7 @@ import { aggregateHotThemes, parseSinaBoardFlowJson } from "../backend/market-si
 import { createSectorMatcher, enrichMarketSignalsWithXwlb, matchExternalLabelToSectors } from "../backend/resonance-matcher.ts";
 import { ensureStandardSectors, resetSectorSeedCache, STANDARD_SECTORS } from "../backend/sectors-seed.ts";
 import { getSectorDetail, getSectorRanking } from "../backend/sector-service.ts";
-import { mergeClsBatch, saveTelegraphs, listTelegraphs } from "../backend/telegraph-service.ts";
+import { mergeClsBatch, saveTelegraphs, listTelegraphs, pollClsMinuteWindow } from "../backend/telegraph-service.ts";
 import { parseTencentQuoteText, toTencentPrefixedCode } from "../backend/tencent-quote-fetcher.ts";
 import { computeMacroExposureCap, evaluateTradePlanRisk } from "../backend/risk-engine.ts";
 import {
@@ -47,7 +49,7 @@ import { evaluateStrongSellSignal, executeScheduledPlanSide, generateEvidenceFro
 import { studyReport } from "../backend/funds-study.ts";
 import { selectInsights } from "../backend/insight-selection.ts";
 import { generateSlotReport, getOverviewData } from "../backend/report-service.ts";
-import { DailyEditionSchema } from "../backend/prompts.ts";
+import { buildSlotReportPrompt, buildTelegraphAnalyzePrompt, buildTelegraphStreamPrompt, DailyEditionSchema } from "../backend/prompts.ts";
 import { evaluateCandidatesWithQwenJev, parseNoulBool, resolveSystemOneUrl } from "../backend/qwen-decision-client.ts";
 import { splitManualXwlbText } from "../backend/xwlb-fetcher.ts";
 import { shouldTriggerXwlbAnalysis } from "../backend/xwlb-service.ts";
@@ -75,7 +77,7 @@ before(async () => {
   await ensureStandardSectors();
 });
 
-after(closeDb);
+after(async () => { await stopBoss(); await closeDb(); });
 
 test("Tonghuashun standard sector snapshot contains full industries and concepts", async () => {
   assert.ok(STANDARD_SECTORS.length >= 400, `expected >= 400 sectors, got ${STANDARD_SECTORS.length}`);
@@ -856,7 +858,7 @@ test("long-term tracking update writes detailed multi-section retrospective and 
   assert.equal(qh[0]!.rank, 1);
 });
 
-test("daily investment review distills & reinforces insights across days and feeds them into open verification", async () => {
+test("daily investment review distills & reinforces insights across days and feeds them into open verification", async t => {
   await sql`DELETE FROM stock_review_insights`;
   await sql`DELETE FROM stock_investment_reviews WHERE review_date IN ('2026-11-26', '2026-11-27')`;
 
@@ -898,7 +900,34 @@ test("daily investment review distills & reinforces insights across days and fee
   assert.equal(stayedArchived?.reinforceCount, 1);
 
   // A fallback plan can read the library without claiming that a rule was executed.
+  const prompts: string[] = [];
+  const provider = await stub((_hit, req) => {
+    prompts.push(JSON.parse(req.body).messages.find((m: { role: string }) => m.role === "user").content);
+    return { choices: [{ message: { content: "invalid reply" } }] };
+  });
+  const env = {
+    STOCK_TRADE_PLAN_MODEL: "default", STOCK_REVIEW_MODEL: "default",
+    LLM_BASE_URL: provider.url + "/v1", LLM_API_KEY: "test-key", LLM_MODEL: "test-evidence",
+  };
+  const original = Object.keys(env).map(key => [key, process.env[key]] as const);
+  t.after(async () => {
+    for (const [key, value] of original) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await provider.close();
+  });
+  Object.assign(process.env, env);
+  t.mock.property(config, "modelCallsEnabled", true);
   const plan = await generateEvidenceFrozenTradePlan({ businessDate: "2026-11-27", generatedBy: "open-arena" });
+  const [stored] = await sql`SELECT evidence_json FROM stock_trade_plans WHERE plan_id = ${plan.plan_id}`;
+  assert.ok(prompts[0], "the plan must reach the model with frozen evidence");
+  const sections = prompts[0].split(/\n【[^\n]+】\n/);
+  const insights = JSON.parse(sections.at(-4)!);
+  const bundle = JSON.parse(sections.at(-1)!);
+  assert.ok(insights.some((i: { title: string }) => i.title === rules[0]!.title));
+  assert.ok(!("distilledReviewInsights" in bundle));
+  assert.deepEqual({ ...bundle, distilledReviewInsights: insights }, stored.evidence_json);
   const audit = plan.risk_audit_json as { appliedReviewInsights?: Array<{ insightKey: string }> };
   assert.deepEqual(audit.appliedReviewInsights, []);
   const afterPlan = await listDistilledInsights({ status: "ACTIVE", limit: 20 });
@@ -910,6 +939,10 @@ test("daily investment review distills & reinforces insights across days and fee
   const held = dash.holding.find((w) => w.instrument === "SH600050");
   const trackInsights = (held?.notes[0]?.insightContext as { distilledInsights?: unknown[] } | undefined)?.distilledInsights;
   assert.ok(Array.isArray(trackInsights) && trackInsights.length >= 1, "expected distilledInsights inside tracking insightContext");
+  const tracking = prompts.find(p => p.includes("【标的档案】") && p.includes("SH600050"));
+  const intel = JSON.parse(tracking!.split(/\n【[^\n]+】\n/).at(-1)!);
+  assert.ok(!("quantHistory" in intel));
+  assert.deepEqual(intel.insightContext, held!.notes[0]!.insightContext);
 
   // Public journal, insights & trading APIs expose distilledInsights
   const app = await buildApp();
@@ -1123,6 +1156,84 @@ test("CLS telegraph upsert syncs post-publish level upgrades (C -> B -> A) and p
     (config as { modelCallsEnabled: boolean }).modelCallsEnabled = prevModelCalls;
     await sql`DELETE FROM stock_telegraphs WHERE id = 900102`;
   }
+});
+
+test("mixed telegraph batches preserve edits, original times and one job per newly eligible item", async t => {
+  t.mock.property(config, "modelCallsEnabled", true);
+  const raw = { id: 900201, ctime: 1795500100, level: "C" as const, title: "初稿", content: "初始内容" };
+  const promoted = { ...raw, level: "B" as const, ctime: raw.ctime + 1, title: null, content: "修订" };
+  const other = { ...raw, id: 900202, level: "A" as const };
+  await saveTelegraphs([other], { autoQueueAB: false });
+  const batch = [raw, other, { ...raw, id: 900203 }, promoted, { ...promoted, level: "A" as const }];
+  assert.deepEqual(await saveTelegraphs(batch), { inserted: 2, updated: 3, queued: 2 });
+  assert.deepEqual(await saveTelegraphs([batch[4], other]), { inserted: 0, updated: 0, queued: 0 });
+  const [saved] = await sql`SELECT title,ctime,content,level,ai_status FROM stock_telegraphs WHERE id=900201`;
+  assert.deepEqual({ ...saved }, { title: raw.title, ctime: raw.ctime, content: "修订", level: "A", ai_status: "pending" });
+  const jobs = await sql`SELECT data FROM pgboss.job WHERE name='stock.telegraph-analyze' ORDER BY data->>'telegraphId'`;
+  assert.deepEqual(jobs.map(j => j.data.telegraphId), [900201, 900202]);
+
+  const simultaneous = { ...other, id: 900204 };
+  const polls = await Promise.all([saveTelegraphs([simultaneous]), saveTelegraphs([simultaneous])]);
+  assert.deepEqual(polls.sort((a,b) => b.inserted - a.inserted), [
+    { inserted: 1, updated: 0, queued: 1 },
+    { inserted: 0, updated: 0, queued: 0 },
+  ]);
+});
+
+test("only a complete live poll covers earlier empty ticks without consuming retries or new arrivals", async t => {
+  const boss = await getBoss();
+  const queue = "cron.stock.cls-poll";
+  await boss.createQueue(queue, { policy: "singleton" });
+  const old = await boss.send(queue, {});
+  const retry = await boss.send(queue, {});
+  await sql`UPDATE pgboss.job SET state='retry' WHERE name=${queue} AND id=${retry}`;
+  const later = await boss.send(queue, {}, { startAfter: "2099-01-01" });
+  const special = await boss.send(queue, { instrument: "fixture" });
+  let redFails = true;
+  let arrivals = 0;
+  t.mock.method(timers, "setTimeout", async () => {});
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    if (new URL(input).searchParams.get("category") === "red") {
+      if (redFails) return new Response(null, { status: 503 });
+      await boss.send(queue, {});
+      arrivals++;
+    }
+    return Response.json({ errno: 0, data: { roll_data: [
+      { id: 900206, ctime: Math.floor(Date.now()/1000), level: "C", content: "轮询测试" },
+    ] } });
+  });
+  await pollClsMinuteWindow();
+  assert.equal((await boss.findJobs(queue, { id: old! }))[0]?.state, "created");
+  redFails = false;
+  const result = await pollClsMinuteWindow();
+  assert.equal(result.rounds, 3);
+  assert.equal(arrivals, 1);
+  assert.equal((await boss.findJobs(queue, { id: old! }))[0]?.state, "completed");
+  const pending = await boss.findJobs(queue, { queued: true });
+  assert.equal(pending.length, 4);
+  for (const id of [retry, later, special]) assert.ok(pending.some(j => j.id === id));
+});
+
+test("telegraph prompts keep all evidence and only fold complete, identical leading titles", () => {
+  const title = "项目进展";
+  const content = "【项目进展】一期试产。二期尚未开工。";
+  for (const build of [buildTelegraphAnalyzePrompt, buildTelegraphStreamPrompt]) {
+    const { user } = build(title, content);
+    assert.ok(user.endsWith(content));
+    assert.equal(user.split(title).length, 2);
+    assert.ok(build("更正公告", content).user.endsWith("标题：更正公告\n内容：" + content));
+    assert.ok(build(null, content).user.endsWith(content));
+  }
+  const long = "标题".repeat(65);
+  const { user } = buildSlotReportPrompt({
+    date: "2026-12-11", slot: "mid", topSectors: [], xwlbSummary: null,
+    telegraphs: [
+      { title, content, time: "10:00", level: "A" },
+      { title: long, content: "【" + long + "】长文", time: "10:05", level: "B" },
+    ],
+  });
+  assert.ok(user.includes("[10:00][A级] " + content));
+  assert.ok(user.includes("[10:05][B级] 【" + long + "】"));
 });
 
 test("DailyReviewInsightsSchema normalizes and clamps out-of-range or percentage confidence without rejecting payload", () => {

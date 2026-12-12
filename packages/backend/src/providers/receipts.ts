@@ -112,6 +112,9 @@ export function providerAccessRefused(service: string, error: string): boolean {
   if ([401, 402, 403].includes(status)) return true;
   if (status !== 429) return false;
   const { code, message } = rejectionDetail(http[2]!);
+  // Kimi also uses 429 for ordinary throttling. Only an explicit exhausted weekly allowance
+  // should enter the existing per-model spending cooldown.
+  if (service === "kimi" && code === "exceeded_current_quota_error" && message.includes("reached your weekly (7-day) usage limit")) return true;
   if (["GoUsageLimitError", "FreeUsageLimitError", "CreditLimitExceeded", "credit_balance_exhausted", "organization_usage_limit_exceeded", "organization_spend_limit_exceeded", "project_spend_limit_exceeded"].includes(code)) return true;
   if (service === "zhipu" && ["1113", "1308", "1309", "1310", "1311", "1314", "1315", "1316", "1317", "1318", "1319", "1320", "1321"].includes(code)) return true;
   if (service === "dashscope") {

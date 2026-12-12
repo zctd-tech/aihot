@@ -22,7 +22,7 @@ import {
   type DistilledInsightView,
 } from "./review-insights-service.ts";
 
-export const TRADE_PLAN_PROMPT_VERSION = "stock-trade-plan-v3-distilled-insights";
+export const TRADE_PLAN_PROMPT_VERSION = "stock-trade-plan-v5";
 
 /** 强买入 / 强卖出信号门槛（0–100，宁缺毋滥；达标才允许开仓或平仓） */
 export const STRONG_BUY_SIGNAL_THRESHOLD = Number(process.env.STOCK_STRONG_BUY_THRESHOLD || 72);
@@ -848,6 +848,8 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     try {
       const promptSystem =
         "你是极其克制、宁缺毋滥的 A 股 AI 量化组合总监。你必须严格遵循「强信号才买入、强信号才卖出、无强信号空仓/继续持有跟踪」的铁律，综合冻结的量化排名、AI 准入裁决、投资板块资金、新闻联播政策、股市日报投资洞察、已沉淀的长期复盘心得库以及持仓/卖后长期跟踪结论，制定次日交易计划。严禁编造列表之外的股票代码，只输出合法 JSON。";
+      // Keep the complete bundle for hashing and audit. The prompt already has a dedicated insight section.
+      const { distilledReviewInsights, ...planEvidence } = evidence;
       const promptUser = `请结合【EvidenceBundle（含投资洞察/复盘/板块/新闻联播/长期跟踪档案）】、【已沉淀的长期复盘心得库】、【强信号预评估结果】与【AI 二元准入裁决】生成次日交易计划草案（输出 JSON）：
 {
   "summary": "65字内核心执行概要（若今日无强买入信号请明确说明空仓观望或维持持仓跟踪）",
@@ -874,22 +876,22 @@ export async function generateEvidenceFrozenTradePlan(opts: {
 
 ${fundsObservation ? "5. 仅供模拟验证。对照 fundsObservation 中的联播方向、市场环境与首日资金，仅使用 instruments 明确匹配的板块。若相关，在理由中说明是否同向。板块信号不能重复计分、放宽准入、改变仓位上限或单独触发买卖。数据缺失不作反向判断。" : ""}
 【已沉淀的长期复盘心得库（开放验证必须对照遵守）】
-${JSON.stringify(evidence.distilledReviewInsights, null, 2)}
+${JSON.stringify(distilledReviewInsights)}
 
 【强信号预评估结果（强买阈值=${STRONG_BUY_SIGNAL_THRESHOLD}，强卖阈值=${STRONG_SELL_SIGNAL_THRESHOLD}）】
-${JSON.stringify(Object.fromEntries(signalEvalByInst), null, 2)}
+${JSON.stringify(Object.fromEntries(signalEvalByInst))}
 
 【AI 二元准入裁决结果】
-${JSON.stringify(jevMap, null, 2)}
+${JSON.stringify(jevMap)}
 
 【EvidenceBundle（含新闻联播、板块共振、股市日报洞察、历史复盘与长期跟踪档案）】
-${JSON.stringify(evidence, null, 2)}`;
+${JSON.stringify(planEvidence)}`;
 
       const llmRes = await runStockChatJson({
         capability: "stockTradePlan",
         purpose: "stock_trade_plan_generate",
         subject: `trade_plan:${businessDate}`,
-        promptVersion: fundsObservation ? "stock-trade-plan-v4-paper-funds" : TRADE_PLAN_PROMPT_VERSION,
+        promptVersion: fundsObservation ? "stock-trade-plan-v5-paper-funds" : TRADE_PLAN_PROMPT_VERSION,
         system: promptSystem,
         user: promptUser,
         schema: AgentTradePlanSchema,

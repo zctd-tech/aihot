@@ -31,6 +31,8 @@ after(async () => {
 // temporary TPM throttling at DashScope. A generic quota match gets both decisions wrong.
 test("429 distinguishes documented spending refusals from request and token rate limits", () => {
   const cases: [string, unknown, "refused" | "outage"][] = [
+    ["kimi", { error: { code: "exceeded_current_quota_error", message: "You've reached your weekly (7-day) usage limit." } }, "refused"],
+    ["kimi", { code: "exceeded_current_quota_error", message: "Rate limit reached. Try again in a minute." }, "outage"],
     ["llm", { type: "GoUsageLimitError", message: "Go usage limit exceeded" }, "refused"],
     ["llm", { type: "error", error: { type: "GoUsageLimitError", message: "Go usage limit exceeded" } }, "refused"],
     ["llm", { error: { type: "FreeUsageLimitError", message: "Rate limit exceeded. Please try again later." } }, "refused"],

@@ -266,7 +266,7 @@ function reviewJson(value: unknown) {
   return JSON.stringify(value, (_key, field) => {
     if (field === null || (typeof field === "number" && !Number.isFinite(field))) return undefined;
     return field;
-  }, 2);
+  });
 }
 
 /**
@@ -583,7 +583,7 @@ ${historical ? "这是历史复盘。distilled_insights 留空，只写复盘观
 }
 
 【上一步已生成的今日复盘前半段（请承接此内容续写）】
-${JSON.stringify({ headline, daily_review_md: dailyReviewMd, insights_md: insightsMd, decision_reflections: decisionReflections }, null, 2)}
+${JSON.stringify({ headline, daily_review_md: dailyReviewMd, insights_md: insightsMd, decision_reflections: decisionReflections })}
 
 【账本、账户与市场】
 ${evidenceSummary}
@@ -601,8 +601,6 @@ ${JSON.stringify(
     applied_count: ins.appliedCount,
     last_review_date: ins.lastReviewDate,
   })),
-  null,
-  2,
 )}
 
 【最近历史复盘（用于连续进化，避免重复废话）】

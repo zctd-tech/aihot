@@ -1,9 +1,10 @@
 import { addDays, beijingDate, beijingTime } from "@aihot/contracts/time";
+import { currentPublication } from "@aihot/backend/publication/current";
 import { publishedBoardDays, type BoardDay } from "@aihot/backend/publication/stock-broadcast";
 import { publishedMarketEvents, type MarketMention } from "@aihot/backend/publication/stock-events";
 import { type EventBoard, type EventDetail, type EventPage, type Headline, type Reaction, windows } from "../events.ts";
 import { eventPrices, eventStart, relatedStocks, sameCompany, type EventPrices } from "./event-prices.ts";
-import { compareBroadcast, eventDays } from "./funds-page.ts";
+import { boardLookup, compareBroadcast, eventDays } from "./funds-page.ts";
 import type { Point } from "./funds-model.ts";
 import { fundsPublication } from "./funds-service.ts";
 import type { Bars, StudyLedger } from "./funds-study.ts";
@@ -45,7 +46,7 @@ function reaction(name: string, code: string, bars: Bars, base: Point | undefine
   return { name, code, net: after.length ? bars[after[0].date]?.net ?? null : null, changes };
 }
 
-function sectorResult(row: MarketMention, data: Inputs, base: Point | undefined, after: Point[]) {
+function sectorResult(row: MarketMention, data: Inputs, lookup: ReturnType<typeof boardLookup>, base: Point | undefined, after: Point[]) {
   // Prefer the frozen mapping for this exact episode. Never splice two providers within a window.
   const episode = row.wire ? null : data.study?.episodes.find(d => d.date === row.date && d.timely);
   const ref = episode?.items.find(s => s.name === row.name && s.direction === row.direction)?.board;
@@ -53,7 +54,7 @@ function sectorResult(row: MarketMention, data: Inputs, base: Point | undefined,
   if (ref && bars && base && after.length && bars[base.date] && bars[after[0].date]) {
     return { board: reaction(ref.name, ref.code, bars, base, after), source: "东财日线" as const };
   }
-  const [r] = compareBroadcast([{ ...row, seq: row.seq ?? 0 }], data.boards, base, after);
+  const [r] = compareBroadcast([{ ...row, seq: row.seq ?? 0 }], lookup, base, after);
   return {
     board: { name: r.label ?? row.name, net: r.flow, changes: [r.one, r.three, r.five] },
     source: r.label ? "收盘快照" as const : null,
@@ -79,8 +80,9 @@ function byScore(events: EventDetail[]): EventPage["stats"] {
   }));
 }
 
-export function makeEventPage(input: Inputs, query: EventQuery = {}): EventPage {
+function eventIndex(input: Inputs) {
   const { today, sessions, prices } = input;
+  const lookup = boardLookup(input.boards);
   const entries = [...Map.groupBy(input.mentions, eventKey)].map(([id, rows]) => ({
     id, rows: rows.map(r => ({ ...r, stocks: relatedStocks(r) })), date: rows[0].date,
     observed: Math.max(...rows.map(r => r.observed)), timely: rows.every(r => r.timely),
@@ -110,7 +112,7 @@ export function makeEventPage(input: Inputs, query: EventQuery = {}): EventPage 
         return { ...reaction(s.name, s.code, mismatch ? {} : history?.bars ?? {}, base, after), mismatch };
       });
       return { name: row.name, slug: row.slug, excerpt: row.excerpt, direction: row.direction, stocks,
-        recent: recent.length, previous: known.length - recent.length, related, ...sectorResult(row, input, base, after) };
+        recent: recent.length, previous: known.length - recent.length, related, ...sectorResult(row, input, lookup, base, after) };
     }).sort((a,b) => Number(!!b.stocks.length) - Number(!!a.stocks.length));
     const parts = impact(rows, coverage.size);
     const score = parts.reduce((n, p) => n + p.points, 0);
@@ -121,20 +123,34 @@ export function makeEventPage(input: Inputs, query: EventQuery = {}): EventPage 
       observed: boards.some(b => b.board.net != null && b.board.changes[0] && b.stocks.some(s => s.net != null && s.changes[0])),
     };
   }).sort((a,b) => b.date.localeCompare(a.date) || b.score - a.score || a.id.localeCompare(b.id));
+  const items = events.map<Headline>(({ parts, boards, base, horizons, ...headline }) => headline);
+  return { through: sessions.at(-1)?.date ?? null, checked: prices?.checked ?? null, items, events, stats: byScore(events) };
+}
+
+function selectEvent({ events, ...page }: ReturnType<typeof eventIndex>, query: EventQuery): EventPage {
   const selected = events.find(e => (!query.date || query.date === e.date) && (!query.seq || query.seq === e.seq)
     && (!query.source || (query.source === "wire") === !!e.wire)
     && (!query.wire || query.wire === e.wire) && (!query.verified || e.observed));
-  const items = events.map<Headline>(({ parts, boards, base, horizons, ...headline }) => headline);
-  return { through: sessions.at(-1)?.date ?? null, checked: prices?.checked ?? null,
-    items, detail: selected ?? null, stats: byScore(events) };
+  return { through: page.through, checked: page.checked, items: page.items, detail: selected ?? null, stats: page.stats };
 }
 
-export async function eventPage(query: EventQuery) {
-  const today = beijingDate(Date.now()), start = eventStart(today);
-  const [mentions, funds, prices, study] = await Promise.all([
-    publishedMarketEvents(addDays(start, -13), today), fundsPublication.read(), eventPrices.read(), studyPublication.read(),
+export function makeEventPage(input: Inputs, query: EventQuery = {}): EventPage {
+  return selectEvent(eventIndex(input), query);
+}
+
+// All filters select one detail from the same list, coverage windows and full-sample statistics.
+const publishedIndex = currentPublication(async (
+  today: string, sessions: Point[] | undefined, prices: EventPrices | null, study: StudyLedger | null,
+) => {
+  const start = eventStart(today);
+  const [mentions, boards] = await Promise.all([
+    publishedMarketEvents(addDays(start, -13), today),
+    publishedBoardDays((sessions ?? []).filter(s => s.date > start).map(s => s.date)),
   ]);
-  const sessions = funds?.sessions ?? [];
-  const boards = await publishedBoardDays(sessions.filter(s => s.date > start).map(s => s.date));
-  return makeEventPage({ today, mentions, sessions, boards, prices, study }, query);
+  return eventIndex({ today, mentions, sessions: sessions ?? [], boards, prices, study });
+});
+
+export async function eventPage(query: EventQuery) {
+  const [funds, prices, study] = await Promise.all([fundsPublication.view(), eventPrices.view(), studyPublication.view()]);
+  return selectEvent(await publishedIndex(beijingDate(Date.now()), funds?.sessions, prices, study), query);
 }

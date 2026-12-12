@@ -12,6 +12,15 @@ export type MarketMention = {
 export async function publishedMarketEvents(start: string, end: string): Promise<MarketMention[]> {
   const [episodes, wires] = await Promise.all([
     sql<MarketMention[]>`
+      WITH picks AS (
+        SELECT d.report_date, p->>'sector' AS sector,
+          jsonb_agg(jsonb_build_object('name', left(p->>'name', 32), 'code', p->>'code') ORDER BY ord) AS stocks
+        FROM stock_xwlb_days d
+        CROSS JOIN LATERAL jsonb_array_elements(d.stocks_json) WITH ORDINALITY AS pick(p, ord)
+        WHERE d.report_date BETWEEN ${start}::date AND ${end}::date AND d.status = 'done'
+          AND p->>'code' ~ '^[0-9]{6}$' AND length(trim(p->>'name')) > 0
+        GROUP BY d.report_date, p->>'sector'
+      )
       SELECT to_char(d.report_date, 'YYYY-MM-DD') AS date, i.seq, null::bigint AS wire, i.title,
         extract(epoch FROM greatest(d.analyzed_at, m.created_at, i.created_at))::bigint AS observed,
         coalesce(d.source_mode = 'auto' AND (d.analyzed_at AT TIME ZONE ${BEIJING_TIMEZONE})::date = d.report_date
@@ -22,23 +31,23 @@ export async function publishedMarketEvents(start: string, end: string): Promise
         CASE WHEN position(m.excerpt IN i.body) > 0 THEN left(m.excerpt, 100)
           WHEN position(rtrim(m.excerpt, '，。！？；,. ') IN i.body) > 0
             THEN left(rtrim(m.excerpt, '，。！？；,. '), 100) ELSE '' END AS excerpt,
-        to_jsonb(ARRAY(SELECT jsonb_build_object('name', left(p->>'name', 32), 'code', p->>'code')
-          FROM jsonb_array_elements(d.stocks_json) p WHERE p->>'sector' = s.name
-            AND p->>'code' ~ '^[0-9]{6}$' AND length(trim(p->>'name')) > 0)) AS stocks
+        coalesce(picks.stocks, '[]'::jsonb) AS stocks
       FROM stock_xwlb_days d
       JOIN stock_xwlb_items i ON i.report_date = d.report_date
       JOIN stock_sector_mentions m ON m.xwlb_item_id = i.id AND m.report_date = d.report_date
       JOIN stock_sectors s ON s.slug = m.sector_slug AND s.enabled
+      LEFT JOIN picks ON picks.report_date = d.report_date AND picks.sector = s.name
       WHERE d.report_date BETWEEN ${start}::date AND ${end}::date AND d.status = 'done'
       ORDER BY d.report_date, i.seq, s.name
     `,
     sql<MarketMention[]>`
-      WITH notices AS (
+      WITH notices AS MATERIALIZED (
         SELECT id, ctime, created_at, title, content,
           (regexp_match(content, '[(]([0-9]{6})[.](SH|SZ|BJ)[)]')) AS ticker
         FROM stock_telegraphs
         WHERE ctime >= ${beijingMidnight(start).getTime()/1000}
           AND ctime < ${beijingMidnight(addDays(end, 1)).getTime()/1000} AND title LIKE '%：%'
+          AND (content LIKE '%.SH)%' OR content LIKE '%.SZ)%' OR content LIKE '%.BJ)%')
       )
       SELECT to_char(to_timestamp(t.ctime) AT TIME ZONE ${BEIJING_TIMEZONE},'YYYY-MM-DD') AS date,
         null::integer AS seq, t.id AS wire, left(t.title, 150) AS title, t.ctime AS published,

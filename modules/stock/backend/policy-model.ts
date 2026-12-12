@@ -4,7 +4,7 @@ import type { Milestone, PolicyPage } from "../policy.ts";
 import { coverage, relatedCodes } from "../broadcast.ts";
 import { band, type ValuationPage } from "../valuation.ts";
 import { buildPulses, type Edition } from "./broadcast-model.ts";
-import { compareBroadcast, eventDays } from "./funds-page.ts";
+import { boardLookup, compareBroadcast, eventDays } from "./funds-page.ts";
 import type { Point } from "./funds-model.ts";
 import type { Program } from "./policy-history.ts";
 
@@ -42,6 +42,7 @@ const dailyKey = (date: string, seq: number) => date + "/" + seq;
 
 export function policyFlows(editions: Edition[], sessions: Point[], snapshots: BoardDay[], cutoff: string) {
   const days = sessions.filter((s) => s.date <= cutoff);
+  const lookup = boardLookup(snapshots);
   const groups = new Map<string, {
     name: string; board: string | null; net: number | null; excess: number | null;
     state: string; traded: string | null; directions: Set<string>;
@@ -54,7 +55,7 @@ export function policyFlows(editions: Edition[], sessions: Point[], snapshots: B
     const mentions = e.stories.flatMap((s) => s.tags.map((t) => ({
       name: t.sector, slug: t.sector, seq: s.seq, title: s.title, direction: t.direction,
     })));
-    for (const r of compareBroadcast(mentions, snapshots, base, after)) {
+    for (const r of compareBroadcast(mentions, lookup, base, after)) {
       const traded = after[0]?.date ?? null;
       const key = (traded ?? e.date) + "/" + (r.label ?? r.name);
       const group = groups.get(key) ?? {

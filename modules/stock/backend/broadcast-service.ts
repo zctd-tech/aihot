@@ -77,11 +77,11 @@ export async function publishBroadcast() {
 }
 
 export async function broadcastEditions(): Promise<Edition[]> {
-  return (await archive.read())?.editions ?? [];
+  return (await archive.view())?.editions ?? [];
 }
 
 export async function broadcastPage(options: { date?: string; summary?: boolean; code?: string; themed?: boolean }) {
-  const [snapshot, market, weights] = await Promise.all([archive.read(), marketStore.read(), weightStore.read()]);
+  const [snapshot, market, weights] = await Promise.all([archive.view(), marketStore.view(), weightStore.view()]);
   if (!snapshot?.editions.length) return null;
   const page = buildPulses(snapshot.editions, market ?? emptyMarket(), weights ?? {}, options.date, options.themed);
   if (!page) return null;

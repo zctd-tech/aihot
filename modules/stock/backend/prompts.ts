@@ -14,10 +14,10 @@ import type {
   StockPeriodKind,
 } from "./types.ts";
 
-export const TELEGRAPH_ANALYZE_PROMPT_VERSION = "stock-telegraph-v1";
+export const TELEGRAPH_ANALYZE_PROMPT_VERSION = "stock-telegraph-v2";
 export const XWLB_PARSE_PROMPT_VERSION = "stock-xwlb-v2";
-export const SLOT_REPORT_PROMPT_VERSION = "stock-slot-report-v3";
-export const DAILY_EDITION_PROMPT_VERSION = "stock-daily-edition-v1";
+export const SLOT_REPORT_PROMPT_VERSION = "stock-slot-report-v4";
+export const DAILY_EDITION_PROMPT_VERSION = "stock-daily-edition-v2";
 export const PERIOD_EDITION_PROMPT_VERSION = "stock-period-edition-v1";
 
 export const TelegraphAnalyzeSchema = z.object({
@@ -142,8 +142,14 @@ export const DailyEditionSchema = z.object({
   })).default([]),
 });
 
+// Check the exact text we send, after a report's excerpt limit. Never drop a partial or edited heading.
+function telegraphText(title: string | null, content: string, report = false) {
+  if (!title || content.startsWith(`【${title}】`)) return content;
+  return report ? `【${title}】${content}` : `标题：${title}\n内容：${content}`;
+}
+
 export function buildTelegraphAnalyzePrompt(title: string | null, content: string): { system: string; user: string } {
-  const text = title ? `标题：${title}\n内容：${content}` : content;
+  const text = telegraphText(title, content);
   return {
     system: "你是深耕A股市场的资深宏观与行业策略分析师。只输出合法JSON，不要markdown代码块以外的额外说明。",
     user: `请基于以下【财联社电报原文】，进行客观、专业、简洁的A股投研解读，严格输出 JSON：
@@ -163,7 +169,7 @@ ${text}`,
 }
 
 export function buildTelegraphStreamPrompt(title: string | null, content: string): { system: string; user: string } {
-  const text = title ? `标题：${title}\n内容：${content}` : content;
+  const text = telegraphText(title, content);
   return {
     system: "你是深耕A股市场的资深宏观与行业策略分析师，客观中立、结构清晰。",
     user: `请基于以下【财联社电报原文】，输出结构化 Markdown 深度解读（第一行请以「结论摘要：…」给出45字内核心结论，随后分五段输出）：
@@ -352,7 +358,7 @@ export function buildSlotReportPrompt(opts: {
     : "（暂无近 7 天新闻联播板块数据）";
 
   const teleLines = opts.telegraphs.length
-    ? opts.telegraphs.map((t) => `[${t.time}][${t.level}级] ${t.title ? `【${t.title}】` : ""}${t.content.slice(0, 120)}`).join("\n")
+    ? opts.telegraphs.map((t) => `[${t.time}][${t.level}级] ${telegraphText(t.title, t.content.slice(0, 120), true)}`).join("\n")
     : "（当前窗口暂无新增财联社电报）";
 
   let signal3Block = "";
@@ -554,7 +560,7 @@ export function buildDailyEditionPrompt(opts: {
   const teleLines = opts.telegraphs.length > 0
     ? opts.telegraphs
         .slice(0, 26)
-        .map((t) => `[${t.time}][${t.level}] ${t.title ? `【${t.title}】` : ""}${t.content.slice(0, 110)}`)
+        .map((t) => `[${t.time}][${t.level}] ${telegraphText(t.title, t.content.slice(0, 110), true)}`)
         .join("\n")
     : "（当日暂无重点财联社电报）";
 

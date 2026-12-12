@@ -1,7 +1,7 @@
-import { setTimeout as sleep } from "node:timers/promises";
+import timers from "node:timers/promises";
 import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
-import { enqueueOn, shutdownSignal } from "@aihot/backend/jobs/queue";
+import { enqueueOn, getBoss, shutdownSignal } from "@aihot/backend/jobs/queue";
 import { failureKind } from "@aihot/backend/providers/receipts";
 import { fetchClsList, type ClsRawItem } from "./cls-fetcher.ts";
 import { runStockChatJson, runStockStreamChat } from "./llm.ts";
@@ -129,51 +129,61 @@ export async function saveTelegraphs(
   items: ClsRawItem[],
   opts: { autoQueueAB?: boolean } = {},
 ): Promise<{ inserted: number; updated: number; queued: number }> {
-  if (!items.length) return { inserted: 0, updated: 0, queued: 0 };
   const autoQueue = opts.autoQueueAB !== false;
   let inserted = 0;
   let updated = 0;
   let queued = 0;
 
-  for (const item of items) {
-    const initialAiStatus = autoQueue && (item.level === "A" || item.level === "B") ? "pending" : "none";
-    const rows = await sql<{ id: string; was_inserted: boolean; should_queue: boolean }[]>`
-      WITH prev AS (
-        SELECT id, ai_status FROM stock_telegraphs WHERE id = ${item.id}
-      ),
-      upserted AS (
-        INSERT INTO stock_telegraphs (id, ctime, level, title, content, ai_status)
-        VALUES (${item.id}, ${item.ctime}, ${item.level}, ${item.title}, ${item.content}, ${initialAiStatus})
-        ON CONFLICT (id) DO UPDATE SET
-          level = EXCLUDED.level,
-          title = COALESCE(EXCLUDED.title, stock_telegraphs.title),
-          content = EXCLUDED.content,
-          ai_status = CASE
-            WHEN stock_telegraphs.ai_status = 'none' AND EXCLUDED.ai_status = 'pending' THEN 'pending'
-            ELSE stock_telegraphs.ai_status
-          END
-        WHERE stock_telegraphs.level IS DISTINCT FROM EXCLUDED.level
-           OR stock_telegraphs.title IS DISTINCT FROM COALESCE(EXCLUDED.title, stock_telegraphs.title)
-           OR stock_telegraphs.content IS DISTINCT FROM EXCLUDED.content
-           OR (stock_telegraphs.ai_status = 'none' AND EXCLUDED.ai_status = 'pending')
-        RETURNING id, ai_status
-      )
-      SELECT
-        u.id,
-        (p.id IS NULL) AS was_inserted,
-        (u.ai_status = 'pending' AND COALESCE(p.ai_status, 'none') = 'none') AS should_queue
-      FROM upserted u
-      LEFT JOIN prev p ON p.id = u.id
-    `;
-    const row = rows[0];
-    if (row) {
-      if (row.was_inserted) inserted++;
-      else updated++;
-      if (row.should_queue && config.modelCallsEnabled) {
-        await enqueueOn(stockTelegraphQueue, { telegraphId: item.id }, { singletonKey: `tele:${item.id}` });
+  // ON CONFLICT cannot update an id twice in one statement. Keep successive edits in order.
+  for (let start = 0; start < items.length;) {
+    const ids = new Set<number>();
+    let end = start;
+    while (end < items.length && !ids.has(items[end].id)) ids.add(items[end++].id);
+    const batch = items.slice(start, end).map(({ id, ctime, level, title, content }) => ({ id, ctime, level, title, content }));
+    start = end;
+
+    await sql.begin(async tx => {
+      const changed = await tx<{ id: number; was_inserted: boolean; should_queue: boolean }[]>`
+        WITH incoming AS (
+          SELECT i.*, CASE WHEN ${autoQueue} AND i.level IN ('A','B') THEN 'pending' ELSE 'none' END AS initial
+          FROM jsonb_to_recordset(${tx.json(batch)}::jsonb)
+            AS i(id bigint, ctime bigint, level text, title text, content text)
+        ), changes AS (
+          SELECT i.*, p.ai_status AS previous
+          FROM incoming i LEFT JOIN stock_telegraphs p USING (id)
+          WHERE p.id IS NULL OR p.level IS DISTINCT FROM i.level
+            OR (i.title IS NOT NULL AND p.title IS DISTINCT FROM i.title)
+            OR p.content IS DISTINCT FROM i.content
+            OR (p.ai_status = 'none' AND i.initial = 'pending')
+        ), saved AS (
+          INSERT INTO stock_telegraphs AS t (id, ctime, level, title, content, ai_status)
+          SELECT id, ctime, level, title, content, initial FROM changes ORDER BY id
+          ON CONFLICT (id) DO UPDATE SET
+            level = EXCLUDED.level,
+            title = COALESCE(EXCLUDED.title, t.title),
+            content = EXCLUDED.content,
+            ai_status = CASE WHEN t.ai_status = 'none' THEN EXCLUDED.ai_status ELSE t.ai_status END
+          -- Another poll can commit the same edit after the initial filter, while we wait for its lock.
+          WHERE t.level IS DISTINCT FROM EXCLUDED.level
+             OR t.title IS DISTINCT FROM COALESCE(EXCLUDED.title, t.title)
+             OR t.content IS DISTINCT FROM EXCLUDED.content
+             OR (t.ai_status = 'none' AND EXCLUDED.ai_status = 'pending')
+          RETURNING id, ai_status
+        )
+        SELECT s.id, c.previous IS NULL AS was_inserted,
+          s.ai_status = 'pending' AND COALESCE(c.previous, 'none') = 'none' AS should_queue
+        FROM saved s JOIN changes c USING (id)
+      `;
+      inserted += changed.filter(r => r.was_inserted).length;
+      updated += changed.filter(r => !r.was_inserted).length;
+      if (!config.modelCallsEnabled) return;
+      const pending = new Set(changed.filter(r => r.should_queue).map(r => r.id));
+      for (const id of ids) {
+        if (!pending.has(id)) continue;
+        await enqueueOn(stockTelegraphQueue, { telegraphId: id }, { singletonKey: `tele:${id}` }, tx);
         queued++;
       }
-    }
+    });
   }
   return { inserted, updated, queued };
 }
@@ -181,8 +191,8 @@ export async function saveTelegraphs(
 /** 单次增量抓取（保留最近窗口内修订与后置标红，includeRed=true 时并拉取加红流以捕获晚于全量窗口的 A/B 升级）。 */
 export async function pollClsOnce(
   opts: { includeRed?: boolean } = {},
-): Promise<{ fetched: number; inserted: number; updated: number; queued: number }> {
-  if (Date.now() < lastBackoffUntil) return { fetched: 0, inserted: 0, updated: 0, queued: 0 };
+): Promise<{ fetched: number; inserted: number; updated: number; queued: number; complete: boolean }> {
+  if (Date.now() < lastBackoffUntil) return { fetched: 0, inserted: 0, updated: 0, queued: 0, complete: false };
 
   const [latest] = await sql<{ max_ctime: string | null }[]>`SELECT max(ctime) AS max_ctime FROM stock_telegraphs`;
   const maxCtime = latest?.max_ctime ? Number(latest.max_ctime) : null;
@@ -191,14 +201,14 @@ export async function pollClsOnce(
   try {
     const batchSize = !maxCtime || nowSec - maxCtime > 900 ? 30 : 20;
     const rawMain = await fetchClsList(batchSize, undefined, "");
-    const rawRed = opts.includeRed ? await fetchClsList(20, undefined, "red").catch(() => [] as ClsRawItem[]) : [];
+    const rawRed = opts.includeRed ? await fetchClsList(20, undefined, "red").catch(() => null) : [];
 
     // 保留最近 2 小时内的全部电报（含刚被财联社编辑从 C 升级为 B/A 的条目），不再按 maxCtime 截断旧条更新。
     const floor = !maxCtime ? 0 : nowSec - 7200;
     const mainFiltered = floor > 0 ? rawMain.filter((i) => i.ctime >= floor) : rawMain;
     // 加红流窗口更宽（24 小时），确保跨数小时后置升级为 A/B 级加红的电报也能同步升级入库。
     const redFloor = !maxCtime ? 0 : nowSec - 86400;
-    const redFiltered = redFloor > 0 ? rawRed.filter((i) => i.ctime >= redFloor) : rawRed;
+    const redFiltered = (rawRed ?? []).filter(i => i.ctime >= redFloor);
     const items = mergeClsBatch([mainFiltered, redFiltered]);
 
     const { inserted, updated, queued } = await saveTelegraphs(items, { autoQueueAB: true });
@@ -207,7 +217,7 @@ export async function pollClsOnce(
     lastPollError = null;
     lastBackoffUntil = 0;
     healthCache = null;
-    return { fetched: items.length, inserted, updated, queued };
+    return { fetched: items.length, inserted, updated, queued, complete: rawMain.length > 0 && rawRed !== null };
   } catch (error) {
     consecutivePollFailures++;
     lastPollError = error instanceof Error ? error.message : String(error);
@@ -219,9 +229,11 @@ export async function pollClsOnce(
 }
 
 /** 每分钟 cron 内部运行 3 次间隔 15s 的轮询（首轮同步回扫加红流，总时长 ~31s，留足 15s 调度拾取余量防止队列积压）。 */
-export async function pollClsMinuteWindow(): Promise<{ rounds: number; inserted: number; updated: number; queued: number }> {
+export async function pollClsMinuteWindow() {
+  const started = new Date();
   let rounds = 0;
   let succeeded = 0;
+  let complete = 0;
   let inserted = 0;
   let updated = 0;
   let queued = 0;
@@ -232,6 +244,7 @@ export async function pollClsMinuteWindow(): Promise<{ rounds: number; inserted:
       const r = await pollClsOnce({ includeRed: i === 0 });
       rounds++;
       succeeded++;
+      if (r.complete) complete++;
       inserted += r.inserted;
       updated += r.updated;
       queued += r.queued;
@@ -241,11 +254,25 @@ export async function pollClsMinuteWindow(): Promise<{ rounds: number; inserted:
       break;
     }
     if (i < 2) {
-      await sleep(15_000, undefined, { signal: shutdownSignal.signal }).catch(() => {});
+      await timers.setTimeout(15_000, undefined, { signal: shutdownSignal.signal }).catch(() => {});
     }
   }
   if (succeeded === 0 && lastErr) throw lastErr;
-  return { rounds, inserted, updated, queued };
+  // This singleton reads the live feed, never a historical minute. Only a full window covers
+  // earlier empty ticks. Preserve retries, future ticks and everything arriving during the run.
+  const result = { rounds, inserted, updated, queued };
+  if (complete === 3 && !shutdownSignal.signal.aborted) {
+    const boss = await getBoss();
+    const queue = "cron.stock.cls-poll";
+    const pending = await boss.findJobs(queue, { queued: true });
+    const covered = pending.filter(j => j.state === "created" && !j.blocked && j.singletonKey === null
+      && j.createdOn < started && j.startAfter < started && JSON.stringify(j.data) === "{}").map(j => j.id);
+    if (covered.length) {
+      await boss.complete(queue, covered, { coveredByPollAt: started.toISOString() }, { includeQueued: true });
+      return { ...result, coalesced: covered.length };
+    }
+  }
+  return result;
 }
 
 /** 后台队列消费：为 A/B 级电报自动生成 1 行摘要 + 5 段完整解读。 */
