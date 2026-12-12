@@ -1791,6 +1791,11 @@ test("valuation sources preserve metric identity, dates and missing cells", () =
 test("core valuation separates published readings from reference values", async (t) => {
   const app = await buildApp();
   t.after(() => app.close());
+  const unavailable = await app.inject({ method: "GET", url: "/api/stock/valuation/broadcast?summary=1" });
+  assert.equal(unavailable.statusCode, 200);
+  assert.deepEqual(unavailable.json(), { data: null });
+  const invalid = await app.inject({ method: "GET", url: "/api/stock/valuation/broadcast?date=2026-02-30" });
+  assert.equal(invalid.statusCode, 400);
   const res = await app.inject({ method: "GET", url: "/api/stock/valuation" });
   assert.equal(res.statusCode, 200);
   const page = res.json<ValuationPage>();

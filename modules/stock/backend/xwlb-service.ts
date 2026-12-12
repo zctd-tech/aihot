@@ -1,3 +1,4 @@
+import { publishBroadcast } from "./broadcast-service.ts";
 import { isConfirmedTradingDay } from "./trading-calendar.ts";
 import { acquireStockTaskLock } from "./stock-task-lock.ts";
 import { audit } from "@aihot/backend/audit";
@@ -283,6 +284,7 @@ async function analyzeXwlbDayWithLock(
       await enqueueOn(stockReportQueue, { reportDate, slot: "evening", attemptTag: opts.attemptTag }, { singletonKey: `report:${reportDate}:evening` }).catch(() => {});
     }
 
+    await publishBroadcast().catch((error) => console.warn("[stock/broadcast] refresh failed", error));
     return { status: "done", mentionsCount: mentionsToInsert.length, stocksCount: stocks.length };
   } catch (error) {
     const msg = (error instanceof Error ? error.message : String(error)).slice(0, 500);

@@ -4,6 +4,7 @@ import { sessionPrincipal, type AdminPrincipal } from "@aihot/backend/admin/auth
 import { PUBLIC_API_CORS } from "@aihot/contracts/http-policy";
 import { beijingDate } from "@aihot/contracts/time";
 import { marketFromCode } from "../backend/code-validator.ts";
+import { broadcastPage } from "../backend/broadcast-service.ts";
 import { valuationPage } from "../backend/valuation-service.ts";
 import { fetchIndices } from "../backend/indices-fetcher.ts";
 import { fetchStockFundamental, fetchStockFundamentalsBatch } from "../backend/fundamentals-fetcher.ts";
@@ -126,6 +127,17 @@ function parseLevel(raw: unknown): TelegraphLevel | undefined {
 
 export function registerStockRoutes(app: FastifyInstance): void {
   // ── 公开只读接口 ──────────────────────────────────────────────────────────
+
+  app.get("/api/stock/valuation/broadcast", async (req, reply) => {
+    const parsed = z.object({
+      date: z.iso.date().optional(), code: z.string().regex(/^[A-Za-z0-9-]{1,24}$/).optional(),
+      summary: z.literal("1").optional(), scope: z.literal("theme").optional(),
+    }).safeParse(req.query);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_query" });
+    const { date, code, summary } = parsed.data;
+    const data = await broadcastPage({ date, code, summary: summary === "1", themed: parsed.data.scope === "theme" });
+    return reply.header("Cache-Control", "public, max-age=60").send({ data });
+  });
 
   app.get("/api/stock/valuation", async (_req, reply) => {
     return reply.header("Cache-Control", "public, max-age=300").send(await valuationPage());

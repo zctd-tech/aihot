@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useLoaderData, useNavigate, useNavigation } from "react-router";
+import { Link, useLoaderData, useNavigate, useNavigation, useSearchParams } from "react-router";
 import { beijingDate } from "@aihot/contracts/time";
 import { apiGet, cachedPage, loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
@@ -15,6 +15,8 @@ import {
 } from "./api";
 import { MarkdownContent } from "./components/MarkdownContent";
 import { StockCard } from "./components/StockCard";
+import type { ValuationPage } from "../valuation";
+import { broadcastUrl, relatedCodes, themes } from "../broadcast";
 import { useStockAdmin } from "./layout";
 
 export const handle: Screen = { tab: "stock-xwlb", name: "新闻联播" };
@@ -35,7 +37,23 @@ export async function loader({ request }: { request: Request }) {
       detailError = (error as { status?: number }).status === 404 ? "暂无该项详情" : "新闻联播详情加载失败，请重试";
     }
   }
-  return cachedPage(detailError ? 0 : 60, { list, detail, detailError, activeDate });
+  const indices: Record<number, { code: string; text: string }[]> = {};
+  if (detail?.status === "done") {
+    const quotes = await apiGet<ValuationPage>("/api/stock/valuation", { signal: request.signal }).catch((error) => {
+      if (request.signal.aborted) throw error;
+      return null;
+    });
+    if (quotes) {
+      for (const seg of detail.segments) {
+        const codes = relatedCodes(seg.mentions.map((m) => m.sectorName));
+        indices[seg.seq] = quotes.universe.filter((r) => codes.includes(r.code)).map((r) => {
+          const v = quotes.snapshot?.readings[r.code];
+          return { code: r.code, text: r.name + (v ? " · " + r.metric + " 分位 " + v.rank.toFixed(1) + "%（" + v.date + "）" : "") };
+        });
+      }
+    }
+  }
+  return cachedPage(detailError ? 0 : 60, { list, detail, detailError, activeDate, indices });
 }
 
 export function meta() {
@@ -46,8 +64,21 @@ export function meta() {
   });
 }
 
+function Transcript({ body, focused }: { body: string; focused: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const foldable = body.length > 150 && !focused;
+  return <>
+    <p className={"whitespace-pre-wrap text-ui-body-sm-plus leading-[1.7] text-ink-3 lg:text-ui-body lg:leading-[1.75]" +
+      (foldable && !expanded ? " line-clamp-3" : "")}>{body}</p>
+    {foldable && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
+      className="mt-1 text-ui-label text-accent">{expanded ? "收起原文" : "展开原文"}</button>}
+  </>;
+}
+
 export default function StockXwlbPage() {
-  const { list, detail, activeDate, detailError } = useLoaderData<typeof loader>();
+  const { list, detail, activeDate, detailError, indices } = useLoaderData<typeof loader>();
+  const [search] = useSearchParams();
+  const focus = Number(search.get("seq"));
   const admin = useStockAdmin();
   const navigate = useNavigate();
   const navigation = useNavigation();
@@ -114,6 +145,9 @@ export default function StockXwlbPage() {
           </p>
         </div>
 
+        <div className="flex flex-wrap gap-4 text-ui-label font-semibold text-accent">
+          <Link to="/stock/valuation?view=broadcast">查看指数联动 →</Link>
+        </div>
         {admin.isAdmin && (
           <button
             type="button"
@@ -215,7 +249,7 @@ export default function StockXwlbPage() {
                   </div>
                   <div className="divide-y divide-line-soft">
                     {detail.segments.map((seg) => (
-                      <article key={seg.id} className="px-4.5 py-4">
+                      <article key={seg.id} id={"segment-" + seg.seq} className="scroll-mt-32 px-4.5 py-4 target:bg-accent-softer">
                         <div className="mb-2 flex flex-wrap items-center gap-1.5">
                           <span className="font-mono text-ui-body-sm text-ink-4">{seg.seq}.</span>
                           {seg.sourceUrl ? (
@@ -246,7 +280,13 @@ export default function StockXwlbPage() {
                             ))}
                           </div>
                         )}
-                        <p className="line-clamp-3 text-ui-body-sm-plus leading-[1.7] text-ink-3 lg:text-ui-body lg:leading-[1.75]">{seg.body}</p>
+                        {!!indices[seg.seq]?.length && <div className="my-3 flex flex-wrap items-center gap-2 text-ui-label">
+                          <span className="text-ink-3">相关指数 · 最新估值</span>
+                          {indices[seg.seq].map((r) => <Link key={r.code} className="rounded-mark bg-accent-soft px-2 py-1 font-semibold text-accent-ink"
+                            to={broadcastUrl(r.code, detail.date, seg.seq, search.get("scope") === "theme" &&
+                              seg.mentions.some((m) => themes[r.code]?.includes(m.sectorName))) + "#lb-story-" + seg.seq}>{r.text} →</Link>)}
+                        </div>}
+                        <Transcript body={seg.body} focused={seg.seq === focus} />
                       </article>
                     ))}
                   </div>
