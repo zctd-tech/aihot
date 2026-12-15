@@ -6,7 +6,11 @@ import { z } from "zod";
 import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
 import { BEIJING_TIMEZONE, beijingDate } from "@aihot/contracts/time";
-import { recordDecisionLog, syncDecisionOutcomesFromLedger } from "./investment-journal-service.ts";
+import {
+  recordDecisionExecutionResult,
+  recordDecisionLog,
+  syncDecisionOutcomesFromLedger,
+} from "./investment-journal-service.ts";
 import { runStockChatJson } from "./llm.ts";
 import { fetchMacroRadar } from "./macro-fetcher.ts";
 import { getReportMarketSignals } from "./market-signals-fetcher.ts";
@@ -1298,6 +1302,132 @@ export async function reviewTradePlan(opts: {
   return updated;
 }
 
+type QuantSkippedEntry = {
+  instrument?: string;
+  reason?: string;
+  stock_name?: string;
+  quantity?: number;
+  available_quantity?: number;
+  avg_cost?: number;
+  last_price?: number;
+  pnl_pct?: number | null;
+  hold_days?: number;
+  cur_rank?: number | null;
+};
+
+type QuantExecutionResult = {
+  status?: string;
+  reason?: string;
+  executionMode?: string;
+  riskTemp?: number;
+  maxExposureRatio?: number;
+  orders?: Array<Record<string, unknown>>;
+  skipped?: QuantSkippedEntry[];
+  deferred?: unknown[];
+  pendingCount?: number;
+};
+
+export async function persistHoldExecutionReceipts(opts: {
+  planId: string;
+  today: string;
+  intraday: boolean;
+  activeItems: Array<Pick<TradePlanItem, "instrument" | "stockName" | "action">>;
+  orders: Array<Record<string, unknown>>;
+  result: QuantExecutionResult;
+}): Promise<void> {
+  if (opts.result.status !== "SUCCESS") return;
+  const holdItems = opts.activeItems.filter((item) => item.action === "HOLD");
+  if (holdItems.length === 0) return;
+
+  const executionMode = opts.result.executionMode ?? (process.env.STOCK_EXECUTION_MODE || "paper");
+  const checkedAt = new Date().toISOString();
+  const orderByInst = new Map<string, Record<string, unknown>>();
+  for (const o of opts.orders) {
+    const inst = String(o.instrument ?? "");
+    if (inst) orderByInst.set(inst, o);
+  }
+  const skippedByInst = new Map<string, QuantSkippedEntry>();
+  for (const s of opts.result.skipped ?? []) {
+    if (s.instrument) skippedByInst.set(s.instrument, s);
+  }
+  const deferredInsts = new Set(
+    (opts.result.deferred ?? [])
+      .map((d) => (d && typeof d === "object" ? String((d as { instrument?: unknown }).instrument ?? "") : ""))
+      .filter(Boolean),
+  );
+
+  for (const item of holdItems) {
+    const decisionKey = `plan:${opts.planId}:${item.instrument}:HOLD`;
+    const order = orderByInst.get(item.instrument);
+    if (order) {
+      if (order.status === "PENDING") continue;
+      await recordDecisionExecutionResult(decisionKey, {
+        status: "OVERRIDDEN_BY_SELL",
+        reason: "SELL_TRIGGERED",
+        side: "SELL",
+        plan_id: opts.planId,
+        instrument: item.instrument,
+        stock_name: String(order.stock_name ?? item.stockName),
+        business_date: opts.today,
+        execution_mode: executionMode,
+        client_order_id: order.client_order_id ?? null,
+        order_status: order.status ?? null,
+        quantity: order.quantity ?? null,
+        filled_quantity: order.filled_quantity ?? null,
+        price: order.price ?? null,
+        average_fill_price: order.average_fill_price ?? null,
+        fee_total: order.fee_total ?? null,
+        last_price: order.average_fill_price ?? order.price ?? null,
+        intraday: opts.intraday,
+        checked_at: checkedAt,
+      });
+      continue;
+    }
+
+    if (deferredInsts.has(item.instrument)) continue;
+
+    const skip = skippedByInst.get(item.instrument);
+    if (skip) {
+      await recordDecisionExecutionResult(decisionKey, {
+        status: "RETAINED",
+        reason: skip.reason ?? "PLAN_HOLD_RETAINED",
+        side: "HOLD",
+        plan_id: opts.planId,
+        instrument: item.instrument,
+        stock_name: skip.stock_name || item.stockName,
+        business_date: opts.today,
+        execution_mode: executionMode,
+        quantity: skip.quantity ?? null,
+        available_quantity: skip.available_quantity ?? null,
+        avg_cost: skip.avg_cost ?? null,
+        last_price: skip.last_price ?? null,
+        pnl_pct: skip.pnl_pct ?? null,
+        hold_days: skip.hold_days ?? null,
+        cur_rank: skip.cur_rank ?? null,
+        risk_temp: opts.result.riskTemp ?? null,
+        max_exposure_ratio: opts.result.maxExposureRatio ?? null,
+        intraday: opts.intraday,
+        checked_at: checkedAt,
+      });
+      continue;
+    }
+
+    await recordDecisionExecutionResult(decisionKey, {
+      status: "NO_HELD_POSITION",
+      reason: "NO_HELD_POSITION",
+      side: "HOLD",
+      plan_id: opts.planId,
+      instrument: item.instrument,
+      stock_name: item.stockName,
+      business_date: opts.today,
+      execution_mode: executionMode,
+      last_price: null,
+      intraday: opts.intraday,
+      checked_at: checkedAt,
+    });
+  }
+}
+
 export async function executeTradePlanNow(opts: {
   planId: string;
   side: "BUY" | "SELL";
@@ -1379,9 +1509,9 @@ export async function executeTradePlanNow(opts: {
       ];
       if (opts.intraday) cliArgs.push("--intraday");
 
-      const result = opts.side === "BUY" && activeItems.length === 0
-        ? { status: "SKIPPED", reason: "PLAN_NO_BUY_SIGNALS", orders: [] as Array<Record<string, unknown>>, deferred: [] as unknown[], pendingCount: 0 }
-        : await runQuantCli<{ status?: string; reason?: string; orders?: Array<Record<string, unknown>>; deferred?: unknown[]; pendingCount?: number }>(cliArgs);
+      const result: QuantExecutionResult = opts.side === "BUY" && activeItems.length === 0
+        ? { status: "SKIPPED", reason: "PLAN_NO_BUY_SIGNALS", orders: [], skipped: [], deferred: [], pendingCount: 0 }
+        : await runQuantCli<QuantExecutionResult>(cliArgs);
       // A retry can find the positions already changed. Read all persisted attempts for this window.
       const orders = await sql<Record<string, unknown>[]>`
         SELECT *, to_char(business_date, 'YYYY-MM-DD') AS business_date
@@ -1405,6 +1535,16 @@ export async function executeTradePlanNow(opts: {
           reasoningMd: `执行状态 **${String(o.status)}** · ${String(o.urgency_stage ?? "NORMAL")}/${String(o.price_level ?? "")} · 委托 ${String(o.quantity)} 股 @ ¥${String(o.price)}，成交 ${String(o.filled_quantity ?? 0)} 股 @ ¥${String(o.average_fill_price ?? 0)}（费用 ¥${String(o.fee_total ?? 0)}）${o.error_message ? ` · 原因：${String(o.error_message)}` : ""}`,
           riskVerdict: o.status === "REJECTED" ? "BLOCK" : "ALLOW",
           executionResult: o,
+        });
+      }
+      if (opts.side === "SELL") {
+        await persistHoldExecutionReceipts({
+          planId: opts.planId,
+          today,
+          intraday: Boolean(opts.intraday),
+          activeItems,
+          orders,
+          result,
         });
       }
       if (plan.risk_audit_json?.insightApplication === "explicit-model" && orders.some((order) => order.status === "FILLED")) {

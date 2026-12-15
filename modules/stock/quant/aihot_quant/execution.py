@@ -635,6 +635,31 @@ def should_retain_position(
     return False, None
 
 
+def _skipped_position_entry(
+    pos: dict[str, Any],
+    reason: str,
+    *,
+    avail: int | None = None,
+    avg_cost: float | None = None,
+    live_px: float | None = None,
+    pnl_pct: float | None = None,
+    hold_days: int | None = None,
+    cur_rank: int | None = None,
+) -> dict[str, Any]:
+    return {
+        "instrument": str(pos["instrument"]),
+        "reason": reason,
+        "stock_name": str(pos.get("stock_name") or ""),
+        "quantity": int(pos.get("quantity") or 0),
+        "available_quantity": int(pos.get("available_quantity") or 0) if avail is None else avail,
+        "avg_cost": float(pos.get("avg_cost") or 0.0) if avg_cost is None else avg_cost,
+        "last_price": float(pos.get("last_price") or 0.0) if live_px is None else live_px,
+        "pnl_pct": round(pnl_pct, 6) if pnl_pct is not None else None,
+        "hold_days": hold_days,
+        "cur_rank": cur_rank,
+    }
+
+
 def mark_paper_positions(db: QuantDatabase, account_key: str, positions: list[dict[str, Any]]) -> dict[str, FiveLevelQuote]:
     if not positions:
         return {}
@@ -730,11 +755,11 @@ def execute_paper_window(
             inst = str(pos["instrument"])
             avail = int(pos["available_quantity"])
             if avail <= 0:
-                skipped.append({"instrument": inst, "reason": "T1_LOCKED"})
+                skipped.append(_skipped_position_entry(pos, "T1_LOCKED", avail=avail))
                 continue
             quote = position_quotes.get(inst)
             if quote is None or quote.is_stale:
-                skipped.append({"instrument": inst, "reason": "NO_QUOTE"})
+                skipped.append(_skipped_position_entry(pos, "NO_QUOTE", avail=avail))
                 continue
             buy_dt = date.fromisoformat(str(pos["buy_date"]))
             hold_days = (business_date - buy_dt).days
@@ -743,7 +768,7 @@ def execute_paper_window(
             meta = (pred or {}).get("meta_json") or {}
             has_risk_veto = inst in risk_vetoes or bool(meta.get("riskOnlyVeto"))
             if inst in pending_actions and not has_risk_veto:
-                skipped.append({"instrument": inst, "reason": "CORPORATE_ACTION_UNCONFIRMED"})
+                skipped.append(_skipped_position_entry(pos, "CORPORATE_ACTION_UNCONFIRMED", avail=avail, hold_days=hold_days, cur_rank=cur_rank))
                 continue
             avg_cost = float(pos.get("avg_cost") or 0.0)
             live_px = quote.price if quote.price > 0 else float(pos.get("last_price") or 0.0)
@@ -759,7 +784,16 @@ def execute_paper_window(
                 risk_only_veto=has_risk_veto,
             )
             if retain:
-                skipped.append({"instrument": inst, "reason": retain_reason or "RETAINED"})
+                skipped.append(_skipped_position_entry(
+                    pos,
+                    retain_reason or "RETAINED",
+                    avail=avail,
+                    avg_cost=avg_cost,
+                    live_px=live_px,
+                    pnl_pct=pnl_pct,
+                    hold_days=hold_days,
+                    cur_rank=cur_rank,
+                ))
                 continue
 
             coid = f"{cfg.execution_mode.upper()}:SELL:{business_date.isoformat()}:{inst}:A1"

@@ -145,6 +145,29 @@ export async function recordDecisionLog(input: DecisionLogInput): Promise<void> 
   `;
 }
 
+/** 仅回写既有决策档案的执行结果回执，保留原决策的推理、Jev 裁决与风控结论。 */
+export async function recordDecisionExecutionResult(
+  decisionKey: string,
+  executionResult: Record<string, unknown>,
+): Promise<number> {
+  const status = String(executionResult.status ?? "");
+  const reason = String(executionResult.reason ?? "");
+  const lastPrice = executionResult.last_price == null ? null : String(executionResult.last_price);
+  const res = await sql`
+    UPDATE stock_decision_logs
+    SET execution_result_json = ${sql.json(executionResult as never)},
+        updated_at = now()
+    WHERE decision_key = ${decisionKey}
+      AND (
+        execution_result_json = '{}'::jsonb
+        OR execution_result_json->>'status' IS DISTINCT FROM ${status}
+        OR execution_result_json->>'reason' IS DISTINCT FROM ${reason}
+        OR execution_result_json->>'last_price' IS DISTINCT FROM ${lastPrice}
+      )
+  `;
+  return res.count;
+}
+
 function ledgerOutcomes(asOf: string | null) {
   return sql`
     SELECT decision.id, sum(trade.net_profit) AS net_profit,

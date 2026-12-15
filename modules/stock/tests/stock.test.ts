@@ -45,7 +45,7 @@ import { persistDistilledReviewInsights } from "../backend/review-insights-servi
 import { acquireStockTaskLock } from "../backend/stock-task-lock.ts";
 import { getTrackingDashboardData, runLongTermTrackingUpdate } from "../backend/position-tracking-service.ts";
 import { dueStockMonthly, dueStockWeekly } from "../backend/period-edition-service.ts";
-import { evaluateStrongSellSignal, executeScheduledPlanSide, generateEvidenceFrozenTradePlan, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
+import { evaluateStrongSellSignal, executeScheduledPlanSide, generateEvidenceFrozenTradePlan, persistHoldExecutionReceipts, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
 import { studyReport } from "../backend/funds-study.ts";
 import { selectInsights } from "../backend/insight-selection.ts";
 import { generateSlotReport, getOverviewData } from "../backend/report-service.ts";
@@ -2176,4 +2176,144 @@ test("insight displays only the archived sector figures and never treats a risk 
   const [p] = selectInsights({ ranks: [rank], policies: [policySignal], market: { boards: { 电网设备: board }, hot: {} } });
   assert.equal(p.status, "待验证");
   assert.deepEqual(p.board, { mainNetYi: 2, changePct: 0.5 });
+});
+
+test("persistHoldExecutionReceipts backfills HOLD_DECISION execution_result_json without clobbering original rationale or outcome", async () => {
+  const planId = "plan_hold_receipt_test";
+  const businessDate = "2099-06-05";
+  const holdInst = "SH601800";
+  const overriddenInst = "SH600585";
+  const missingInst = "SH600000";
+
+  await recordDecisionLog({
+    decisionKey: `plan:${planId}:${holdInst}:HOLD`,
+    businessDate,
+    decisionType: "HOLD_DECISION",
+    planId,
+    instrument: holdInst,
+    stockName: "中国交建",
+    action: "HOLD",
+    modelUsed: "kimi-3 + decision-model",
+    jevDecision: { verdict: "YES", yesProb: 0.82 },
+    reasoningMd: "原始持仓续跟理由",
+    riskVerdict: "CAP",
+  });
+  await recordDecisionLog({
+    decisionKey: `plan:${planId}:${overriddenInst}:HOLD`,
+    businessDate,
+    decisionType: "HOLD_DECISION",
+    planId,
+    instrument: overriddenInst,
+    stockName: "海螺水泥",
+    action: "HOLD",
+    modelUsed: "kimi-3 + decision-model",
+    reasoningMd: "海螺持仓续跟理由",
+    riskVerdict: "ALLOW",
+  });
+  await recordDecisionLog({
+    decisionKey: `plan:${planId}:${missingInst}:HOLD`,
+    businessDate,
+    decisionType: "HOLD_DECISION",
+    planId,
+    instrument: missingInst,
+    stockName: "浦发银行",
+    action: "HOLD",
+    modelUsed: "kimi-3 + decision-model",
+    reasoningMd: "空仓样本",
+    riskVerdict: "ALLOW",
+  });
+
+  const activeItems = [
+    { instrument: holdInst, stockName: "中国交建", sectorName: "建筑", action: "HOLD" as const, targetWeightPct: 0, priceBand: "", invalidationRule: "跌破5.70", rationale: "续持", quantScore: 0.5, sentimentScore: 0.1, rank: 10, signalScore: 60, signalLevel: "HOLD_TRACK" as const, signalReasons: [], riskBlocked: false },
+    { instrument: overriddenInst, stockName: "海螺水泥", sectorName: "水泥", action: "HOLD" as const, targetWeightPct: 0, priceBand: "", invalidationRule: "跌破17.34", rationale: "续持", quantScore: 0.5, sentimentScore: 0.1, rank: 12, signalScore: 60, signalLevel: "HOLD_TRACK" as const, signalReasons: [], riskBlocked: false },
+    { instrument: missingInst, stockName: "浦发银行", sectorName: "银行", action: "HOLD" as const, targetWeightPct: 0, priceBand: "", invalidationRule: "", rationale: "续持", quantScore: 0.5, sentimentScore: 0.1, rank: 15, signalScore: 55, signalLevel: "HOLD_TRACK" as const, signalReasons: [], riskBlocked: false },
+  ];
+
+  try {
+    // Non-SUCCESS (e.g. OUTSIDE_TRADING_HOURS) must leave execution_result_json untouched.
+    await persistHoldExecutionReceipts({
+      planId,
+      today: businessDate,
+      intraday: true,
+      activeItems,
+      orders: [],
+      result: { status: "SKIPPED", reason: "OUTSIDE_TRADING_HOURS", orders: [], skipped: [], deferred: [] },
+    });
+    const [beforeRow] = await sql<{ execution_result_json: Record<string, unknown> }[]>`
+      SELECT execution_result_json FROM stock_decision_logs WHERE decision_key = ${`plan:${planId}:${holdInst}:HOLD`}
+    `;
+    assert.deepEqual(beforeRow?.execution_result_json, {});
+
+    await persistHoldExecutionReceipts({
+      planId,
+      today: businessDate,
+      intraday: true,
+      activeItems,
+      orders: [{
+        client_order_id: `PAPER:SELL:${businessDate}:${overriddenInst}:A1`,
+        instrument: overriddenInst,
+        stock_name: "海螺水泥",
+        status: "FILLED",
+        quantity: 1700,
+        filled_quantity: 1700,
+        price: 17.0,
+        average_fill_price: 17.0,
+        fee_total: 15.0,
+      }],
+      result: {
+        status: "SUCCESS",
+        executionMode: "paper",
+        riskTemp: 36,
+        maxExposureRatio: 0.5,
+        skipped: [{
+          instrument: holdInst,
+          reason: "PLAN_HOLD_RETAINED",
+          stock_name: "中国交建",
+          quantity: 5200,
+          available_quantity: 5200,
+          avg_cost: 5.92,
+          last_price: 6.47,
+          pnl_pct: 0.092905,
+          hold_days: 14,
+          cur_rank: 10,
+        }],
+        deferred: [],
+      },
+    });
+
+    const rows = await sql<{
+      decision_key: string;
+      model_used: string;
+      reasoning_md: string;
+      risk_verdict: string;
+      outcome_status: string;
+      execution_result_json: Record<string, unknown>;
+    }[]>`
+      SELECT decision_key, model_used, reasoning_md, risk_verdict, outcome_status, execution_result_json
+      FROM stock_decision_logs
+      WHERE plan_id = ${planId}
+      ORDER BY decision_key
+    `;
+    const byKey = new Map(rows.map((r) => [r.decision_key, r]));
+
+    const retained = byKey.get(`plan:${planId}:${holdInst}:HOLD`);
+    assert.equal(retained?.model_used, "kimi-3 + decision-model");
+    assert.equal(retained?.reasoning_md, "原始持仓续跟理由");
+    assert.equal(retained?.risk_verdict, "CAP");
+    assert.equal(retained?.outcome_status, "PENDING");
+    assert.equal(retained?.execution_result_json.status, "RETAINED");
+    assert.equal(retained?.execution_result_json.reason, "PLAN_HOLD_RETAINED");
+    assert.equal(retained?.execution_result_json.quantity, 5200);
+    assert.equal(retained?.execution_result_json.last_price, 6.47);
+
+    const overridden = byKey.get(`plan:${planId}:${overriddenInst}:HOLD`);
+    assert.equal(overridden?.execution_result_json.status, "OVERRIDDEN_BY_SELL");
+    assert.equal(overridden?.execution_result_json.order_status, "FILLED");
+    assert.equal(overridden?.execution_result_json.filled_quantity, 1700);
+
+    const noPos = byKey.get(`plan:${planId}:${missingInst}:HOLD`);
+    assert.equal(noPos?.execution_result_json.status, "NO_HELD_POSITION");
+  } finally {
+    await sql`DELETE FROM stock_decision_logs WHERE plan_id = ${planId}`;
+  }
 });

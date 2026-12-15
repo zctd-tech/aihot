@@ -971,3 +971,80 @@ def test_intraday_buy_progresses_from_deferred_to_pending_then_fills_on_dip(monk
             conn.execute("DELETE FROM stock_order_attempts WHERE account_key = %s", (account,))
             conn.execute("DELETE FROM stock_trading_accounts WHERE account_key = %s", (account,))
 
+
+def test_execute_paper_window_hold_skipped_includes_receipt_metadata(monkeypatch):
+    from dataclasses import replace
+    from datetime import datetime
+    import os
+    from urllib.parse import urlparse
+    from uuid import uuid4
+    import pytest
+    from aihot_quant.config import SHANGHAI_TZ
+    from aihot_quant.db import QuantDatabase
+    from aihot_quant.execution import execute_paper_window
+
+    dsn = os.environ.get("AIHOT_PAPER_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("requires a migrated throwaway database")
+    assert urlparse(dsn).path.endswith(("_test", "_ci"))
+    monkeypatch.setenv("DATABASE_URL", dsn)
+
+    account = f"paper:hold_receipt:{uuid4().hex}"
+    inst = "SH601800"
+    exec_date = date(2099, 6, 3)
+    db = QuantDatabase(dsn)
+    cfg = replace(QuantConfig.from_env(), account_key=account, initial_cash=100_000)
+    db.ensure_trading_account(cfg)
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO stock_trading_positions (
+              account_key, instrument, stock_name, quantity, available_quantity, avg_cost, last_price, buy_date
+            )
+            VALUES (%s, %s, '中国交建', 5200, 5200, 5.92, 6.47, %s)
+            ON CONFLICT (account_key, instrument) DO UPDATE SET
+              quantity = EXCLUDED.quantity, available_quantity = EXCLUDED.available_quantity,
+              avg_cost = EXCLUDED.avg_cost, last_price = EXCLUDED.last_price, buy_date = EXCLUDED.buy_date
+            """,
+            (account, inst, date(2099, 6, 1)),
+        )
+        conn.commit()
+    monkeypatch.setattr(
+        "aihot_quant.execution.fetch_tencent_five_level_quotes",
+        lambda instruments: {
+            inst: FiveLevelQuote(
+                instrument=inst, name="中国交建", price=6.47, last_close=6.55,
+                open_price=6.50, high=6.58, low=6.42, volume_hands=100_000, amount_wan=6470,
+                turnover_pct=0.5, pe_ttm=8.0, pb=0.6, mcap_yi=1000.0, limit_up=7.21, limit_down=5.90,
+                bids=(6.46,) * 5, bid_vols=(100,) * 5, asks=(6.47,) * 5, ask_vols=(100,) * 5,
+                is_stale=False, is_st=False,
+            )
+        },
+    )
+    try:
+        res = execute_paper_window(
+            cfg, db, "SELL", exec_date,
+            plan_id="plan_hold_receipt",
+            plan_items=[{"instrument": inst, "action": "HOLD"}],
+            intraday=True,
+            now_dt=datetime(2099, 6, 3, 10, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert res["status"] == "SUCCESS"
+        assert res["orders"] == []
+        assert len(res["skipped"]) == 1
+        entry = res["skipped"][0]
+        assert entry["instrument"] == inst
+        assert entry["reason"] == "PLAN_HOLD_RETAINED"
+        assert entry["stock_name"] == "中国交建"
+        assert entry["quantity"] == 5200
+        assert entry["available_quantity"] == 5200
+        assert entry["avg_cost"] == 5.92
+        assert entry["last_price"] == 6.47
+        assert entry["hold_days"] == 2
+        assert abs(entry["pnl_pct"] - ((6.47 / 5.92) - 1.0)) < 1e-5
+    finally:
+        with db.connect() as conn:
+            conn.execute("DELETE FROM stock_trading_positions WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_order_attempts WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_trading_accounts WHERE account_key = %s", (account,))
+

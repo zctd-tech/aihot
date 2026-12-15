@@ -56,6 +56,9 @@ const ORDER_STATUS_META: Record<string, { label: string; tone: "ok" | "hot" | "a
   REJECTED: { label: "已拒绝", tone: "hot" },
   CANCELLED: { label: "已撤单", tone: "neutral" },
   SUBMITTED: { label: "已报单", tone: "neutral" },
+  RETAINED: { label: "按计划续持", tone: "ok" },
+  OVERRIDDEN_BY_SELL: { label: "风控/止损转卖出", tone: "amber" },
+  NO_HELD_POSITION: { label: "无对应持仓", tone: "neutral" },
 };
 
 function asObj(v: unknown): Record<string, unknown> {
@@ -286,6 +289,13 @@ export function DecisionEvidenceDrawer({
   const execStage = asStr(exec.urgency_stage);
   const execLevel = asStr(exec.price_level);
   const execError = asStr(exec.error_message);
+  const execReason = asStr(exec.reason);
+  const execLastPrice = asNum(exec.last_price);
+  const execAvgCost = asNum(exec.avg_cost);
+  const execHoldDays = asNum(exec.hold_days);
+  const execPnlPct = asNum(exec.pnl_pct);
+  const execCheckedAt = asStr(exec.checked_at);
+  const isHoldReceipt = execStatus === "RETAINED" || execStatus === "NO_HELD_POSITION";
   const execOrderId = asStr(exec.client_order_id) ?? shown.clientOrderId;
 
   const hasSignalSection =
@@ -779,36 +789,78 @@ export function DecisionEvidenceDrawer({
                 <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                   {execSide && (
                     <div className="rounded-control bg-bg-sunk p-3">
-                      <div className="text-ui-label text-ink-4">委托方向</div>
+                      <div className="text-ui-label text-ink-4">执行动作</div>
                       <div className="mt-0.5 text-ui-body font-bold text-ink">
-                        {execSide === "BUY" ? "买入" : execSide === "SELL" ? "卖出" : execSide}
+                        {execSide === "BUY" ? "买入" : execSide === "SELL" ? "卖出" : execSide === "HOLD" ? "继续持有" : execSide}
                       </div>
                     </div>
                   )}
-                  {(execFilledQty !== null || execQty !== null) && (
-                    <div className="rounded-control bg-bg-sunk p-3">
-                      <div className="text-ui-label text-ink-4">成交 / 委托股数</div>
-                      <div className="num mt-0.5 text-ui-body font-bold text-ink">
-                        {execFilledQty ?? 0} / {execQty ?? "--"}
-                      </div>
-                    </div>
-                  )}
-                  {(execAvgFill !== null || execPrice !== null) && (
-                    <div className="rounded-control bg-bg-sunk p-3">
-                      <div className="text-ui-label text-ink-4">成交均价 / 委托价</div>
-                      <div className="num mt-0.5 text-ui-body font-bold text-ink">
-                        {execAvgFill !== null && execAvgFill > 0 ? `¥${execAvgFill.toFixed(2)}` : "--"} /{" "}
-                        {execPrice !== null ? `¥${execPrice.toFixed(2)}` : "--"}
-                      </div>
-                    </div>
-                  )}
-                  {execFee !== null && (
-                    <div className="rounded-control bg-bg-sunk p-3">
-                      <div className="text-ui-label text-ink-4">合计费用</div>
-                      <div className="num mt-0.5 text-ui-body font-bold text-ink">{fmtMoney(execFee)}</div>
-                    </div>
+                  {isHoldReceipt ? (
+                    <>
+                      {execQty !== null && (
+                        <div className="rounded-control bg-bg-sunk p-3">
+                          <div className="text-ui-label text-ink-4">持有股数</div>
+                          <div className="num mt-0.5 text-ui-body font-bold text-ink">{execQty}</div>
+                        </div>
+                      )}
+                      {(execLastPrice !== null || execAvgCost !== null) && (
+                        <div className="rounded-control bg-bg-sunk p-3">
+                          <div className="text-ui-label text-ink-4">核验价 / 持仓成本</div>
+                          <div className="num mt-0.5 text-ui-body font-bold text-ink">
+                            {execLastPrice !== null && execLastPrice > 0 ? `¥${execLastPrice.toFixed(2)}` : "--"} /{" "}
+                            {execAvgCost !== null && execAvgCost > 0 ? `¥${execAvgCost.toFixed(2)}` : "--"}
+                          </div>
+                        </div>
+                      )}
+                      {(execPnlPct !== null || execHoldDays !== null) && (
+                        <div className="rounded-control bg-bg-sunk p-3">
+                          <div className="text-ui-label text-ink-4">浮盈亏 / 持仓天数</div>
+                          <div className="num mt-0.5 text-ui-body font-bold text-ink">
+                            {execPnlPct !== null ? fmtPctRatio(execPnlPct) : "--"}
+                            {execHoldDays !== null ? ` · ${execHoldDays}天` : ""}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {(execFilledQty !== null || execQty !== null) && (
+                        <div className="rounded-control bg-bg-sunk p-3">
+                          <div className="text-ui-label text-ink-4">成交 / 委托股数</div>
+                          <div className="num mt-0.5 text-ui-body font-bold text-ink">
+                            {execFilledQty ?? 0} / {execQty ?? "--"}
+                          </div>
+                        </div>
+                      )}
+                      {(execAvgFill !== null || execPrice !== null) && (
+                        <div className="rounded-control bg-bg-sunk p-3">
+                          <div className="text-ui-label text-ink-4">成交均价 / 委托价</div>
+                          <div className="num mt-0.5 text-ui-body font-bold text-ink">
+                            {execAvgFill !== null && execAvgFill > 0 ? `¥${execAvgFill.toFixed(2)}` : "--"} /{" "}
+                            {execPrice !== null ? `¥${execPrice.toFixed(2)}` : "--"}
+                          </div>
+                        </div>
+                      )}
+                      {execFee !== null && (
+                        <div className="rounded-control bg-bg-sunk p-3">
+                          <div className="text-ui-label text-ink-4">合计费用</div>
+                          <div className="num mt-0.5 text-ui-body font-bold text-ink">{fmtMoney(execFee)}</div>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
+                {(execReason || execCheckedAt) && (
+                  <div className="text-ui-label text-ink-3">
+                    {execReason ? (
+                      <>
+                        留痕依据：<span className="font-mono text-ink">{execReason}</span>
+                      </>
+                    ) : null}
+                    {execReason && execCheckedAt ? " · " : null}
+                    {execCheckedAt ? `核验时间：${execCheckedAt}` : null}
+                  </div>
+                )}
                 {(execStage || execLevel) && (
                   <div className="text-ui-label text-ink-3">
                     执行档位：<span className="font-mono text-ink">{execStage ?? "--"} / {execLevel ?? "--"}</span>
