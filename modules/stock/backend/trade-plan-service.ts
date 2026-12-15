@@ -34,7 +34,7 @@ export interface TradePlanItem {
   stockName: string;
   sectorName: string;
   action: "BUY" | "SELL" | "HOLD";
-  executionWindow: "MORNING_SELL" | "AFTERNOON_BUY" | "HOLD_WATCH";
+  executionWindow: "INTRADAY_SELL" | "INTRADAY_BUY" | "HOLD_WATCH" | "MORNING_SELL" | "AFTERNOON_BUY";
   targetWeightPct: number;
   priceBand: string;
   rank: number | null;
@@ -920,7 +920,7 @@ ${JSON.stringify(planEvidence)}`;
             instrument: norm,
             action: "SELL",
             targetWeightPct: 0,
-            priceBand: "09:35 按五档盘口强卖出离场",
+            priceBand: "盘中动态分阶段五档限价卖出离场",
             rationale: `${ev?.reasons.join("；") || "触发强卖出信号"}（系统门禁已将原建议 ${it.action} 强制升级为 SELL）`,
             invalidationRule: it.invalidation_rule,
           });
@@ -959,7 +959,7 @@ ${JSON.stringify(planEvidence)}`;
           instrument: p.instrument,
           action: isStrongSell ? "SELL" : "HOLD",
           targetWeightPct: isStrongSell ? 0 : 25,
-          priceBand: isStrongSell ? "09:35 按五档盘口强卖出离场" : "继续持有并长期跟踪",
+          priceBand: isStrongSell ? "盘中动态分阶段五档限价卖出离场" : "继续持有并长期跟踪",
           rationale: ev?.reasons.join("；") || (isStrongSell ? "触发强卖出信号，执行离场" : "未触发强卖出信号，继续跟踪"),
           invalidationRule: "触发高危负面事件、跌破 -7% 硬止损或长期跟踪确认逻辑证伪时卖出",
         });
@@ -980,7 +980,7 @@ ${JSON.stringify(planEvidence)}`;
         instrument: p.instrument,
         action: isStrongSell ? "SELL" : "HOLD",
         targetWeightPct: isStrongSell ? 0 : 25,
-        priceBand: isStrongSell ? "09:35 按五档盘口分批离场" : "继续持有并长期跟踪",
+        priceBand: isStrongSell ? "盘中动态分阶段五档限价离场" : "继续持有并长期跟踪",
         rationale: ev?.reasons.join("；") || (isStrongSell ? "触发强烈卖出信号" : "未出现强烈卖出信号，继续持有跟踪"),
         invalidationRule: "触发高危负面事件、跌破 -7% 止损线或长期跟踪确认逻辑证伪时卖出",
       });
@@ -1001,7 +1001,7 @@ ${JSON.stringify(planEvidence)}`;
         instrument: r.instrument,
         action: "BUY",
         targetWeightPct: 28,
-        priceBand: closePx > 0 ? `${(closePx * 0.985).toFixed(2)} ~ ${(closePx * 1.015).toFixed(2)}（14:05 五档动态限价）` : "14:05 五档动态限价",
+        priceBand: closePx > 0 ? `${(closePx * 0.985).toFixed(2)} ~ ${(closePx * 1.015).toFixed(2)}（盘中动态五档限价）` : "盘中动态五档限价",
         rationale: `触发强买入信号（${ev?.signalScore ?? 0}分）：${ev?.reasons.join("；") || `量化排名 #${r.rank}`}`,
         invalidationRule: "买入后转入长期跟踪：触发高危负面事件、跌破 -7% 止损线或板块/联播逻辑证伪时卖出",
       });
@@ -1109,7 +1109,7 @@ ${JSON.stringify(planEvidence)}`;
       stockName: r?.stock_name ?? p?.stock_name ?? it.instrument,
       sectorName: r?.sector_name ?? trackingByInst.get(it.instrument)?.sectorName ?? "",
       action: it.action,
-      executionWindow: it.action === "SELL" ? "MORNING_SELL" : it.action === "BUY" ? "AFTERNOON_BUY" : "HOLD_WATCH",
+      executionWindow: it.action === "SELL" ? "INTRADAY_SELL" : it.action === "BUY" ? "INTRADAY_BUY" : "HOLD_WATCH",
       targetWeightPct: blocked ? 0 : (riskAudit.cappedWeights[it.instrument] ?? it.targetWeightPct),
       priceBand: it.priceBand,
       rank: r?.rank ?? null,
@@ -1301,6 +1301,7 @@ export async function reviewTradePlan(opts: {
 export async function executeTradePlanNow(opts: {
   planId: string;
   side: "BUY" | "SELL";
+  intraday?: boolean;
 }) {
   const release = await acquireStockTaskLock(`plan-execution:${opts.planId}`, () =>
     new TradePlanStateError("交易计划正在执行，请稍后重试"),
@@ -1312,21 +1313,35 @@ export async function executeTradePlanNow(opts: {
     }
     const previousDate = await getPreviousConfirmedTradingDate(today);
     // Holding the plan lock proves any persisted EXECUTING state is from an interrupted run.
+    const allowedStatuses = opts.intraday && opts.side === "SELL"
+      ? ["APPROVED", "AUTO_APPROVED", "EXECUTING", "COMPLETED"]
+      : ["APPROVED", "AUTO_APPROVED", "EXECUTING"];
     const [plan] = await sql<{
       approval_status: string;
       max_exposure_pct: number;
       risk_audit_json: { insightApplication?: string; appliedReviewInsights?: Array<{ insightKey: string; appliesTo: string }> };
       items_json: TradePlanItem[];
     }[]>`
-      UPDATE stock_trade_plans
+      WITH prev AS (
+        SELECT plan_id, status AS prev_status
+        FROM stock_trade_plans
+        WHERE plan_id = ${opts.planId}
+          AND status = ANY(${allowedStatuses})
+          AND (target_execution_date = ${today}::date OR
+            (target_execution_date IS NULL AND business_date IN (${today}::date, ${previousDate}::date)))
+          AND execution_mode = ${process.env.STOCK_EXECUTION_MODE || "paper"}
+        FOR UPDATE
+      )
+      UPDATE stock_trade_plans p
       SET status = 'EXECUTING', updated_at = now()
-      WHERE plan_id = ${opts.planId}
-        AND status IN ('APPROVED', 'AUTO_APPROVED', 'EXECUTING')
-        AND (target_execution_date = ${today}::date OR
-          (target_execution_date IS NULL AND business_date IN (${today}::date, ${previousDate}::date)))
-        AND execution_mode = ${process.env.STOCK_EXECUTION_MODE || "paper"}
-      RETURNING items_json, max_exposure_pct, risk_audit_json,
-        CASE WHEN reviewed_by = 'system:open-paper-auto' THEN 'AUTO_APPROVED' ELSE 'APPROVED' END AS approval_status
+      FROM prev
+      WHERE p.plan_id = prev.plan_id
+      RETURNING p.items_json, p.max_exposure_pct, p.risk_audit_json,
+        CASE
+          WHEN prev.prev_status = 'COMPLETED' THEN 'COMPLETED'
+          WHEN p.reviewed_by = 'system:open-paper-auto' THEN 'AUTO_APPROVED'
+          ELSE 'APPROVED'
+        END AS approval_status
     `;
     if (!plan) throw new TradePlanStateError("仅允许执行当前交易模式下当日或上一交易日已批准的计划");
 
@@ -1334,12 +1349,39 @@ export async function executeTradePlanNow(opts: {
       !item.riskBlocked && (item.action === opts.side || (opts.side === "SELL" && item.action === "HOLD")),
     );
     try {
+      if (opts.intraday && opts.side === "BUY") {
+        const pendingSellInsts = plan.items_json
+          .filter((item) => !item.riskBlocked && item.action === "SELL")
+          .map((item) => item.instrument);
+        if (pendingSellInsts.length > 0) {
+          const bj = new Date(Date.now() + 8 * 3600_000);
+          const bjMinutes = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+          if (bjMinutes < 14 * 60 + 30) {
+            const openSellPositions = await sql<{ instrument: string }[]>`
+              SELECT instrument
+              FROM stock_trading_positions
+              WHERE account_key = 'paper:default'
+                AND instrument = ANY(${pendingSellInsts})
+                AND available_quantity > 0
+              LIMIT 1
+            `;
+            if (openSellPositions.length > 0) {
+              await sql`UPDATE stock_trade_plans SET status = ${plan.approval_status}, updated_at = now() WHERE plan_id = ${opts.planId}`;
+              return { status: "DEFERRED", reason: "WAITING_FOR_SELL_PROCEEDS", orders: [], deferred: [{ reason: "WAITING_FOR_SELL_PROCEEDS" }] };
+            }
+          }
+        }
+      }
+
+      const cliArgs = [
+        "execute", "--side", opts.side, "--plan-id", opts.planId,
+        "--plan-items", JSON.stringify(activeItems), "--plan-cap", String(plan.max_exposure_pct),
+      ];
+      if (opts.intraday) cliArgs.push("--intraday");
+
       const result = opts.side === "BUY" && activeItems.length === 0
-        ? { status: "SKIPPED", reason: "PLAN_NO_BUY_SIGNALS", orders: [] }
-        : await runQuantCli<{ orders?: Array<Record<string, unknown>> }>([
-          "execute", "--side", opts.side, "--plan-id", opts.planId,
-          "--plan-items", JSON.stringify(activeItems), "--plan-cap", String(plan.max_exposure_pct),
-        ]);
+        ? { status: "SKIPPED", reason: "PLAN_NO_BUY_SIGNALS", orders: [] as Array<Record<string, unknown>>, deferred: [] as unknown[], pendingCount: 0 }
+        : await runQuantCli<{ status?: string; reason?: string; orders?: Array<Record<string, unknown>>; deferred?: unknown[]; pendingCount?: number }>(cliArgs);
       // A retry can find the positions already changed. Read all persisted attempts for this window.
       const orders = await sql<Record<string, unknown>[]>`
         SELECT *, to_char(business_date, 'YYYY-MM-DD') AS business_date
@@ -1347,6 +1389,7 @@ export async function executeTradePlanNow(opts: {
         WHERE plan_id = ${opts.planId} AND side = ${opts.side} AND business_date = ${today}::date
       `;
       for (const o of orders) {
+        if (o.status === "PENDING") continue;
         const inst = String(o.instrument ?? "");
         if (!inst) continue;
         await recordDecisionLog({
@@ -1371,8 +1414,19 @@ export async function executeTradePlanNow(opts: {
         await recordDistilledInsightsApplied(confirmedRuleKeys, today);
       }
       await syncDecisionOutcomesFromLedger();
-      const nextStatus = opts.side === "BUY" && !orders.some((order) => order.status === "REJECTED")
-        ? "COMPLETED" : plan.approval_status;
+      const deferredCount = Array.isArray(result.deferred) ? result.deferred.length : 0;
+      const pendingCount = Number(result.pendingCount ?? 0);
+      const hasPendingOrDeferred =
+        result.status === "DEFERRED" ||
+        deferredCount > 0 ||
+        pendingCount > 0 ||
+        orders.some((order) => order.status === "PENDING");
+      const notYetFinished =
+        hasPendingOrDeferred ||
+        result.reason === "OUTSIDE_TRADING_HOURS" ||
+        result.reason === "PORTFOLIO_MARKS_UNCONFIRMED" ||
+        orders.some((order) => order.status === "REJECTED");
+      const nextStatus = opts.side === "BUY" && !notYetFinished ? "COMPLETED" : plan.approval_status;
       await sql`UPDATE stock_trade_plans SET status = ${nextStatus}, updated_at = now() WHERE plan_id = ${opts.planId}`;
       await syncTrackedStocksFromPortfolio().catch(() => {});
       return result;
@@ -1386,7 +1440,11 @@ export async function executeTradePlanNow(opts: {
 }
 
 /** Scheduled orders can only use the latest plan for this or the previous trading day. */
-export async function executeScheduledPlanSide(side: "BUY" | "SELL", businessDate = beijingDate(Date.now())) {
+export async function executeScheduledPlanSide(
+  side: "BUY" | "SELL",
+  businessDate = beijingDate(Date.now()),
+  opts: { intraday?: boolean } = {},
+) {
   if (businessDate !== beijingDate(Date.now()) || !(await isConfirmedTradingDay(businessDate))) {
     return { status: "SKIPPED", reason: "TRADING_DAY_NOT_CONFIRMED", orders: [] };
   }
@@ -1400,8 +1458,11 @@ export async function executeScheduledPlanSide(side: "BUY" | "SELL", businessDat
     ORDER BY business_date DESC, created_at DESC, plan_id DESC
     LIMIT 1
   `;
-  if (!latestPlan || !["APPROVED", "AUTO_APPROVED", "EXECUTING"].includes(latestPlan.status)) {
+  const runnableStatuses = opts.intraday && side === "SELL"
+    ? ["APPROVED", "AUTO_APPROVED", "EXECUTING", "COMPLETED"]
+    : ["APPROVED", "AUTO_APPROVED", "EXECUTING"];
+  if (!latestPlan || !runnableStatuses.includes(latestPlan.status)) {
     return { status: "SKIPPED", reason: "NO_APPROVED_CURRENT_PLAN", orders: [] };
   }
-  return executeTradePlanNow({ planId: latestPlan.plan_id, side });
+  return executeTradePlanNow({ planId: latestPlan.plan_id, side, intraday: opts.intraday });
 }

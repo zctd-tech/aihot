@@ -845,3 +845,129 @@ def test_tencent_bars_retry_501_and_baostock_incremental_cache(tmp_path: Path, m
     assert val_map["SH600519"]["trade_date"].dt.strftime("%Y-%m-%d").tolist() == ["2026-12-03", "2026-12-04", "2026-12-07"]
     assert float(val_map["SH600519"].loc[val_map["SH600519"]["trade_date"] == "2026-12-04", "peTTM"].iloc[0]) == 20.6
     assert basic_map["SH600519"]["ipo_date"] == "2001-08-27"
+
+
+def test_intraday_windows_vary_across_session_and_trading_hours():
+    from datetime import datetime
+    from aihot_quant.config import SHANGHAI_TZ
+    from aihot_quant.execution import compute_intraday_progress, intraday_order_window, trading_minute_of_day
+
+    assert trading_minute_of_day(datetime(2026, 12, 15, 9, 29, tzinfo=SHANGHAI_TZ)) is None
+    assert trading_minute_of_day(datetime(2026, 12, 15, 9, 30, tzinfo=SHANGHAI_TZ)) == 0
+    assert trading_minute_of_day(datetime(2026, 12, 15, 11, 29, tzinfo=SHANGHAI_TZ)) == 119
+    assert trading_minute_of_day(datetime(2026, 12, 15, 11, 30, tzinfo=SHANGHAI_TZ)) is None
+    assert trading_minute_of_day(datetime(2026, 12, 15, 13, 0, tzinfo=SHANGHAI_TZ)) == 120
+    assert trading_minute_of_day(datetime(2026, 12, 15, 14, 56, tzinfo=SHANGHAI_TZ)) == 236
+    assert trading_minute_of_day(datetime(2026, 12, 15, 14, 57, tzinfo=SHANGHAI_TZ)) is None
+
+    windows = {
+        intraday_order_window(date(2026, 12, 15), f"SH600{100 + i:03d}", "BUY", f"plan-{i}")
+        for i in range(10)
+    }
+    assert len(windows) > 1
+    for start_min, end_min in windows:
+        assert 5 <= start_min < end_min <= 235
+        assert compute_intraday_progress(start_min - 1, start_min, end_min) is None
+        assert compute_intraday_progress(start_min, start_min, end_min) == 0.0
+        assert compute_intraday_progress(end_min + 5, start_min, end_min) == 1.0
+
+
+def test_intraday_buy_progresses_from_deferred_to_pending_then_fills_on_dip(monkeypatch):
+    from dataclasses import replace
+    from datetime import datetime
+    import os
+    from urllib.parse import urlparse
+    from uuid import uuid4
+    import pytest
+    from aihot_quant.config import SHANGHAI_TZ
+    from aihot_quant.db import QuantDatabase
+    from aihot_quant.execution import execute_paper_window, intraday_order_window
+
+    dsn = os.environ.get("AIHOT_PAPER_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("requires a migrated throwaway database")
+    assert urlparse(dsn).path.endswith(("_test", "_ci"))
+    monkeypatch.setenv("DATABASE_URL", dsn)
+
+    account = f"paper:intraday:{uuid4().hex}"
+    db = QuantDatabase(dsn)
+    cfg = replace(QuantConfig.from_env(), account_key=account, initial_cash=100_000.0)
+    db.ensure_trading_account(cfg)
+
+    exec_date = date(2026, 12, 15)
+    inst = "SH600519"
+    plan_id = f"plan-intraday-{uuid4().hex[:8]}"
+    start_min, end_min = intraday_order_window(exec_date, inst, "BUY", plan_id)
+
+    def dt_at_trading_min(t_min: int) -> datetime:
+        if t_min < 120:
+            return datetime(2026, 12, 15, 9 + (30 + t_min) // 60, (30 + t_min) % 60, tzinfo=SHANGHAI_TZ)
+        rem = t_min - 120
+        return datetime(2026, 12, 15, 13 + rem // 60, rem % 60, tzinfo=SHANGHAI_TZ)
+
+    spread_quote = FiveLevelQuote(
+        instrument=inst, name="贵州茅台", price=10.00, last_close=10.00,
+        open_price=10.00, high=10.10, low=9.95, volume_hands=10_000, amount_wan=100,
+        turnover_pct=0.2, pe_ttm=25.0, pb=8.0, mcap_yi=10.0, limit_up=11.0, limit_down=9.0,
+        bids=(9.99, 9.98, 9.97, 9.96, 9.95), bid_vols=(100,) * 5,
+        asks=(10.01, 10.02, 10.03, 10.04, 10.05), ask_vols=(100,) * 5,
+        is_stale=False, is_st=False,
+    )
+    dip_quote = FiveLevelQuote(
+        instrument=inst, name="贵州茅台", price=9.97, last_close=10.00,
+        open_price=10.00, high=10.10, low=9.95, volume_hands=10_000, amount_wan=100,
+        turnover_pct=0.2, pe_ttm=25.0, pb=8.0, mcap_yi=10.0, limit_up=11.0, limit_down=9.0,
+        bids=(9.96, 9.95, 9.94, 9.93, 9.92), bid_vols=(100,) * 5,
+        asks=(9.97, 9.98, 9.99, 10.00, 10.01), ask_vols=(100,) * 5,
+        is_stale=False, is_st=False,
+    )
+    current_quote = {"q": spread_quote}
+    monkeypatch.setattr(
+        "aihot_quant.execution.fetch_tencent_five_level_quotes",
+        lambda instruments: {inst: current_quote["q"]},
+    )
+
+    plan_items = [{"instrument": inst, "action": "BUY", "targetWeightPct": 25}]
+    try:
+        outside = execute_paper_window(
+            cfg, db, "BUY", exec_date,
+            plan_id=plan_id, plan_items=plan_items,
+            intraday=True, now_dt=datetime(2026, 12, 15, 12, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert outside["reason"] == "OUTSIDE_TRADING_HOURS"
+
+        before = execute_paper_window(
+            cfg, db, "BUY", exec_date,
+            plan_id=plan_id, plan_items=plan_items,
+            intraday=True, now_dt=dt_at_trading_min(start_min - 1),
+        )
+        assert before["orders"] == []
+        assert before["deferred"][0]["reason"] == "BEFORE_WINDOW"
+
+        patient = execute_paper_window(
+            cfg, db, "BUY", exec_date,
+            plan_id=plan_id, plan_items=plan_items,
+            intraday=True, now_dt=dt_at_trading_min(start_min),
+        )
+        assert patient["pendingCount"] == 1
+        assert patient["orders"][0]["status"] == "PENDING"
+        assert patient["orders"][0]["urgency_stage"] == "PATIENT"
+        assert patient["orders"][0]["price"] == 9.97
+        assert db.fetch_positions(account) == []
+
+        current_quote["q"] = dip_quote
+        filled = execute_paper_window(
+            cfg, db, "BUY", exec_date,
+            plan_id=plan_id, plan_items=plan_items,
+            intraday=True, now_dt=dt_at_trading_min(start_min + 3),
+        )
+        assert filled["pendingCount"] == 0
+        assert filled["orders"][0]["status"] == "FILLED"
+        assert filled["orders"][0]["average_fill_price"] == 9.97
+        assert len(db.fetch_positions(account)) == 1
+    finally:
+        with db.connect() as conn:
+            conn.execute("DELETE FROM stock_trading_positions WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_order_attempts WHERE account_key = %s", (account,))
+            conn.execute("DELETE FROM stock_trading_accounts WHERE account_key = %s", (account,))
+

@@ -10,7 +10,7 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 import { installModules } from "@aihot/backend/modules";
 import { buildApp } from "../../../apps/api/src/app.ts";
-import { stockServerModule } from "../server.ts";
+import { isWithinContinuousTradingHours, stockServerModule } from "../server.ts";
 import { stub } from "../../../tests/setup.ts";
 import { makeClsSign } from "../backend/cls-fetcher.ts";
 import { isLegacyBseCode, marketFromCode, sanitizeReportStocks, sanitizeStocks } from "../backend/code-validator.ts";
@@ -1502,6 +1502,69 @@ test("scheduled buys use the latest plan across a long exchange closure and neve
     assert.equal((await executeScheduledPlanSide("BUY", "2026-10-08") as { reason?: string }).reason, "TRADING_DAY_NOT_CONFIRMED");
   } finally {
     await sql`DELETE FROM stock_trade_plans WHERE plan_id IN ('holiday-plan', 'obsolete-plan')`;
+  }
+});
+
+test("intraday scheduler checks continuous trading hours and defers BUY until planned SELL completes", async (t) => {
+  assert.equal(isWithinContinuousTradingHours(Date.parse("2026-12-15T09:29:00+08:00")), false);
+  assert.equal(isWithinContinuousTradingHours(Date.parse("2026-12-15T09:30:00+08:00")), true);
+  assert.equal(isWithinContinuousTradingHours(Date.parse("2026-12-15T11:29:00+08:00")), true);
+  assert.equal(isWithinContinuousTradingHours(Date.parse("2026-12-15T11:30:00+08:00")), false);
+  assert.equal(isWithinContinuousTradingHours(Date.parse("2026-12-15T12:59:00+08:00")), false);
+  assert.equal(isWithinContinuousTradingHours(Date.parse("2026-12-15T13:00:00+08:00")), true);
+  assert.equal(isWithinContinuousTradingHours(Date.parse("2026-12-15T14:56:00+08:00")), true);
+  assert.equal(isWithinContinuousTradingHours(Date.parse("2026-12-15T14:57:00+08:00")), false);
+
+  const instant = new Date("2026-10-09T10:15:00+08:00");
+  t.mock.timers.enable({ apis: ["Date"], now: instant });
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.hostname !== "www.szse.cn") return fetch(input, init);
+    return Promise.resolve(Response.json({ data: [{ jyrq: "2026-10-09", jybz: 1 }] }));
+  });
+
+  const planItems = [
+    {
+      instrument: "SH600019", code: "600019", stockName: "宝钢股份", sectorName: "钢铁",
+      action: "SELL", executionWindow: "INTRADAY_SELL", targetWeightPct: 0,
+      priceBand: "盘中动态", rank: 20, quantScore: 0.4, downsideQ10: -0.04, sentimentScore: -0.2,
+      rationale: "强卖出", invalidationRule: "卖出", riskBlocked: false,
+    },
+    {
+      instrument: "SH600585", code: "600585", stockName: "海螺水泥", sectorName: "水泥",
+      action: "BUY", executionWindow: "INTRADAY_BUY", targetWeightPct: 25,
+      priceBand: "盘中动态", rank: 1, quantScore: 0.9, downsideQ10: -0.02, sentimentScore: 0.3,
+      rationale: "强买入", invalidationRule: "止损", riskBlocked: false,
+    },
+  ];
+
+  await sql`INSERT INTO stock_trading_accounts (account_key, execution_mode, initial_cash, available_cash)
+    VALUES ('paper:default', 'paper', 100000, 100000)
+    ON CONFLICT (account_key) DO NOTHING`;
+  await sql`INSERT INTO stock_trading_positions (account_key, instrument, stock_name, quantity, available_quantity, avg_cost, last_price, buy_date)
+    VALUES ('paper:default', 'SH600019', '宝钢股份', 1000, 1000, 6.0, 6.1, '2026-09-30')`;
+  await sql`INSERT INTO stock_trade_plans
+    (plan_id, business_date, target_execution_date, evidence_hash, status, reviewed_by, items_json)
+    VALUES ('intraday-defer-plan', '2026-09-30', '2026-10-09', 'e-defer', 'AUTO_APPROVED', 'system:open-paper-auto', ${sql.json(planItems as never)})`;
+  try {
+    const deferred = await executeScheduledPlanSide("BUY", "2026-10-09", { intraday: true }) as { status?: string; reason?: string };
+    assert.equal(deferred.status, "DEFERRED");
+    assert.equal(deferred.reason, "WAITING_FOR_SELL_PROCEEDS");
+    const [planRow] = await sql<{ status: string }[]>`SELECT status FROM stock_trade_plans WHERE plan_id = 'intraday-defer-plan'`;
+    assert.equal(planRow.status, "AUTO_APPROVED");
+
+    // Once BUY side is COMPLETED (or HOLD-only), BUY stops re-running while intraday SELL continues monitoring stop-loss/risk vetoes and preserves COMPLETED.
+    await sql`UPDATE stock_trade_plans SET status = 'COMPLETED', items_json = '[]'::jsonb WHERE plan_id = 'intraday-defer-plan'`;
+    const completedBuy = await executeScheduledPlanSide("BUY", "2026-10-09", { intraday: true }) as { reason?: string };
+    assert.equal(completedBuy.reason, "NO_APPROVED_CURRENT_PLAN");
+    const completedSell = await executeScheduledPlanSide("SELL", "2026-10-09", { intraday: true }) as { status?: string; reason?: string };
+    assert.notEqual(completedSell.reason, "NO_APPROVED_CURRENT_PLAN");
+    const [afterSellRow] = await sql<{ status: string }[]>`SELECT status FROM stock_trade_plans WHERE plan_id = 'intraday-defer-plan'`;
+    assert.equal(afterSellRow.status, "COMPLETED");
+  } finally {
+    await sql`DELETE FROM stock_trade_plans WHERE plan_id = 'intraday-defer-plan'`;
+    await sql`DELETE FROM stock_trading_positions WHERE account_key = 'paper:default' AND instrument = 'SH600019'`;
   }
 });
 

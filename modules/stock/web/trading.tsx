@@ -447,7 +447,7 @@ export default function StockTradingPage() {
               desc="每次计划都会先冻结全量证据快照（SHA-256 哈希不可篡改），并综合量化排名、AI 准入概率、投资板块资金流、新闻联播催化与长期跟踪结论计算信号强度。不达标绝不硬买、绝不乱卖。"
             />
           </h2>
-          <span className="text-ui-caption text-ink-4">每个交易日 21:40 自动生成 · 次日 09:35 卖出 / 14:05 买入</span>
+          <span className="text-ui-caption text-ink-4">每个交易日 21:40 自动生成 · 次日盘中动态择机买卖</span>
         </div>
 
         {/* 生效中的沉淀复盘心得（已自动注入开放验证） */}
@@ -713,7 +713,7 @@ export default function StockTradingPage() {
                           {o.side === "BUY" ? "买入" : o.side === "SELL" ? "卖出" : o.side} · {o.stockName} ({o.code})
                         </div>
                         <div className="font-mono text-ui-caption text-ink-3">
-                          {fmtBeijingDateTime(o.createdAt, o.businessDate)}
+                          {fmtBeijingDateTime(o.status === "FILLED" ? (o.updatedAt ?? o.createdAt) : o.createdAt, o.businessDate)}
                         </div>
                         <div className="font-mono text-ui-caption text-ink-4">{o.clientOrderId}</div>
                       </td>
@@ -724,8 +724,8 @@ export default function StockTradingPage() {
                         {o.urgencyStage} / {o.priceLevel}
                       </td>
                       <td className="py-2 pl-2 text-right">
-                        <Badge tone={o.status === "FILLED" ? "ok" : o.status === "REJECTED" ? "hot" : "neutral"}>
-                          {o.status === "FILLED" ? "已成交" : o.status === "REJECTED" ? "已拒绝" : o.status}
+                        <Badge tone={o.status === "FILLED" ? "ok" : o.status === "REJECTED" ? "hot" : o.status === "PENDING" ? "amber" : "neutral"}>
+                          {o.status === "FILLED" ? "已成交" : o.status === "REJECTED" ? "已拒绝" : o.status === "PENDING" ? "挂单等待" : o.status}
                         </Badge>
                       </td>
                     </tr>

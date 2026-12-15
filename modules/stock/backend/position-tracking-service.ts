@@ -1120,22 +1120,23 @@ export async function getTrackingDashboardData(): Promise<{
         `
       : Promise.resolve([]),
     watchInstruments.length
-      ? sql<{ instrument: string; side: string; business_date: string; created_at: Date }[]>`
+      ? sql<{ instrument: string; side: string; business_date: string; filled_at: Date }[]>`
           SELECT DISTINCT ON (instrument, side, business_date)
-                 instrument, side, to_char(business_date, 'YYYY-MM-DD') AS business_date, created_at
+                 instrument, side, to_char(business_date, 'YYYY-MM-DD') AS business_date,
+                 COALESCE(updated_at, created_at) AS filled_at
           FROM stock_order_attempts
           WHERE execution_mode = 'paper'
             AND status = 'FILLED'
             AND side IN ('BUY', 'SELL')
             AND instrument = ANY(${watchInstruments})
-          ORDER BY instrument, side, business_date, created_at DESC
+          ORDER BY instrument, side, business_date, COALESCE(updated_at, created_at) DESC
         `
       : Promise.resolve([]),
   ]);
 
   const fillTimeByKey = new Map<string, string>();
   for (const fo of filledOrders) {
-    fillTimeByKey.set(`${fo.instrument}:${fo.side}:${fo.business_date}`, fo.created_at.toISOString());
+    fillTimeByKey.set(`${fo.instrument}:${fo.side}:${fo.business_date}`, fo.filled_at.toISOString());
   }
 
   const notesByWatch = new Map<number, TrackingNoteView[]>();

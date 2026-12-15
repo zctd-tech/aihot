@@ -250,13 +250,30 @@ def cmd_train_and_rank(cfg: QuantConfig, db: QuantDatabase, force_train: bool = 
         raise
 
 
-def cmd_execute(cfg: QuantConfig, db: QuantDatabase, side: str, plan_id: str | None = None, plan_items_json: str | None = None, plan_cap: float | None = None) -> dict[str, Any]:
+def cmd_execute(
+    cfg: QuantConfig,
+    db: QuantDatabase,
+    side: str,
+    plan_id: str | None = None,
+    plan_items_json: str | None = None,
+    plan_cap: float | None = None,
+    intraday: bool = False,
+) -> dict[str, Any]:
     today = _today_shanghai()
     bkey = f"exec:{side.lower()}:{today.isoformat()}"
     db.start_task_run(bkey, f"EXEC_{side.upper()}", today)
     try:
         items = json.loads(plan_items_json) if plan_items_json else None
-        res = execute_paper_window(cfg, db, side.upper(), today, plan_id=plan_id, plan_items=items, plan_cap_pct=plan_cap)
+        res = execute_paper_window(
+            cfg,
+            db,
+            side.upper(),
+            today,
+            plan_id=plan_id,
+            plan_items=items,
+            plan_cap_pct=plan_cap,
+            intraday=intraday,
+        )
         settlement = settle_fifo_realized_trades(db, cfg.account_key)
         res["settlement"] = settlement
         db.finish_task_run(bkey, "SUCCESS", summary=res)
@@ -269,12 +286,14 @@ def cmd_execute(cfg: QuantConfig, db: QuantDatabase, side: str, plan_id: str | N
 def cmd_settle_and_review(cfg: QuantConfig, db: QuantDatabase) -> dict[str, Any]:
     today = _today_shanghai()
     db.ensure_trading_account(cfg)
+    expired = 0
     if cfg.execution_mode == "paper":
+        expired = db.expire_pending_orders(cfg.account_key, today)
         sync_paper_distributions(db, cfg.account_key, today)
         mark_paper_positions(db, cfg.account_key, db.fetch_positions(cfg.account_key))
     settlement = settle_fifo_realized_trades(db, cfg.account_key)
     review = evaluate_rolling_model_health(cfg, db, "ENSEMBLE_FUSION", today)
-    return {"date": today.isoformat(), "settlement": settlement, "review": review}
+    return {"date": today.isoformat(), "expiredPendingOrders": expired, "settlement": settlement, "review": review}
 
 
 def cmd_daily_pipeline(cfg: QuantConfig, db: QuantDatabase, force_train: bool = True) -> dict[str, Any]:
@@ -306,6 +325,7 @@ def main(argv: list[str] | None = None) -> None:
     p_ex.add_argument("--plan-id", default=None)
     p_ex.add_argument("--plan-items", default=None)
     p_ex.add_argument("--plan-cap", type=float, default=None)
+    p_ex.add_argument("--intraday", action="store_true", default=False)
 
     sub.add_parser("settle-review")
 
@@ -336,7 +356,7 @@ def main(argv: list[str] | None = None) -> None:
         elif args.command == "daily-pipeline":
             out = cmd_daily_pipeline(cfg, db, force_train=args.force_train)
         elif args.command == "execute":
-            out = cmd_execute(cfg, db, side=args.side, plan_id=args.plan_id, plan_items_json=args.plan_items, plan_cap=args.plan_cap)
+            out = cmd_execute(cfg, db, side=args.side, plan_id=args.plan_id, plan_items_json=args.plan_items, plan_cap=args.plan_cap, intraday=args.intraday)
         elif args.command == "settle-review":
             out = cmd_settle_and_review(cfg, db)
         else:

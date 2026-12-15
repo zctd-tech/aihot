@@ -43,6 +43,12 @@ async function refreshScheduledInvestmentReview(date: string) {
   });
 }
 
+export function isWithinContinuousTradingHours(nowMs = Date.now()): boolean {
+  const bj = new Date(nowMs + 8 * 3600_000);
+  const hhmm = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+  return (hhmm >= 9 * 60 + 30 && hhmm < 11 * 60 + 30) || (hhmm >= 13 * 60 && hhmm < 14 * 60 + 57);
+}
+
 bindStockQueueRunners({
   telegraph: async (items) => {
     const results = [];
@@ -312,17 +318,6 @@ export const stockServerModule = defineServerModule({
       },
     },
     {
-      name: "stock.exec-morning-sell",
-      cron: "35 9 * * 1-5",
-      missed: "skip",
-      when: () => collecting() && (process.env.STOCK_EXECUTION_MODE || "paper") === "paper",
-      run: async () => {
-        const today = beijingDate(Date.now());
-        if (!(await isConfirmedTradingDay(today))) return;
-        return executeScheduledPlanSide("SELL", today);
-      },
-    },
-    {
       name: "stock.tracking-midday",
       cron: "35 11 * * 1-5",
       missed: "skip",
@@ -334,14 +329,18 @@ export const stockServerModule = defineServerModule({
       },
     },
     {
-      name: "stock.exec-afternoon-buy",
-      cron: "5 14 * * 1-5",
+      name: "stock.exec-intraday",
+      cron: "*/3 9-14 * * 1-5",
       missed: "skip",
       when: () => collecting() && (process.env.STOCK_EXECUTION_MODE || "paper") === "paper",
       run: async () => {
-        const today = beijingDate(Date.now());
+        const now = Date.now();
+        if (!isWithinContinuousTradingHours(now)) return;
+        const today = beijingDate(now);
         if (!(await isConfirmedTradingDay(today))) return;
-        return executeScheduledPlanSide("BUY", today);
+        const sell = await executeScheduledPlanSide("SELL", today, { intraday: true });
+        const buy = await executeScheduledPlanSide("BUY", today, { intraday: true });
+        return { sell, buy };
       },
     },
     {

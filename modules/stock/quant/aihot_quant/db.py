@@ -685,6 +685,62 @@ class QuantDatabase:
             ),
         )
 
+    def fetch_order_attempts_for_date(
+        self,
+        account_key: str,
+        business_date: date,
+        *,
+        side: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if side:
+                return list(
+                    conn.execute(
+                        """
+                        SELECT client_order_id, plan_id, account_key, execution_mode,
+                               to_char(business_date, 'YYYY-MM-DD') AS business_date,
+                               instrument, stock_name, side, quantity, filled_quantity,
+                               price, average_fill_price, urgency_stage, price_level,
+                               status, error_message, created_at, updated_at
+                        FROM stock_order_attempts
+                        WHERE account_key = %s AND business_date = %s AND side = %s
+                        ORDER BY created_at ASC
+                        """,
+                        (account_key, business_date, side),
+                    ).fetchall()
+                )
+            return list(
+                conn.execute(
+                    """
+                    SELECT client_order_id, plan_id, account_key, execution_mode,
+                           to_char(business_date, 'YYYY-MM-DD') AS business_date,
+                           instrument, stock_name, side, quantity, filled_quantity,
+                           price, average_fill_price, urgency_stage, price_level,
+                           status, error_message, created_at, updated_at
+                    FROM stock_order_attempts
+                    WHERE account_key = %s AND business_date = %s
+                    ORDER BY created_at ASC
+                    """,
+                    (account_key, business_date),
+                ).fetchall()
+            )
+
+    def expire_pending_orders(self, account_key: str, through_date: date) -> int:
+        """Close out unfilled PENDING resting orders after market close."""
+        with self.connect() as conn:
+            res = conn.execute(
+                """
+                UPDATE stock_order_attempts
+                SET status = 'REJECTED',
+                    error_message = COALESCE(error_message, 'EXPIRED_AT_CLOSE'),
+                    updated_at = now()
+                WHERE account_key = %s AND business_date <= %s AND status = 'PENDING'
+                """,
+                (account_key, through_date),
+            )
+            conn.commit()
+            return res.rowcount
+
 
     def fetch_filled_orders(self, account_key: str) -> list[dict[str, Any]]:
         with self.connect() as conn:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from collections import deque
@@ -16,6 +17,47 @@ from aihot_quant.corporate_actions import sync_paper_distributions
 from aihot_quant.market import FiveLevelQuote, fetch_tencent_five_level_quotes
 
 LOGGER = logging.getLogger(__name__)
+
+
+TOTAL_TRADING_MINUTES = 237  # 09:30-11:30 (120m) + 13:00-14:57 (117m)
+
+
+def trading_minute_of_day(dt: datetime | None = None) -> int | None:
+    """Return elapsed continuous-trading minutes since 09:30 Asia/Shanghai, or None outside session."""
+    sh = dt.astimezone(SHANGHAI_TZ) if dt is not None else datetime.now(SHANGHAI_TZ)
+    hhmm = sh.hour * 60 + sh.minute
+    if 9 * 60 + 30 <= hhmm < 11 * 60 + 30:
+        return hhmm - (9 * 60 + 30)
+    if 13 * 60 <= hhmm < 14 * 60 + 57:
+        return 120 + (hhmm - 13 * 60)
+    return None
+
+
+def intraday_order_window(
+    business_date: date,
+    instrument: str,
+    side: str,
+    plan_id: str | None = None,
+) -> tuple[int, int]:
+    """Assign a non-fixed per-order execution window (start_min, end_min) across A-share continuous trading."""
+    digest = hashlib.sha256(f"{business_date.isoformat()}:{instrument}:{side}:{plan_id or ''}".encode("utf-8")).digest()
+    h0 = int.from_bytes(digest[:4], "big")
+    h1 = int.from_bytes(digest[4:8], "big")
+    if side.upper() == "SELL":
+        start_min = 1 + (h0 % 110)   # 09:31 ~ 11:20
+        duration = 20 + (h1 % 26)    # 20 ~ 45 trading minutes
+    else:
+        start_min = 5 + (h0 % 186)   # 09:35 ~ 14:10
+        duration = 25 + (h1 % 31)    # 25 ~ 55 trading minutes
+    end_min = min(TOTAL_TRADING_MINUTES - 2, start_min + duration)
+    return start_min, max(start_min + 1, end_min)
+
+
+def compute_intraday_progress(current_trading_min: int, start_min: int, end_min: int) -> float | None:
+    """Return urgency progress in [0.0, 1.0], or None if the order's intraday window has not started."""
+    if current_trading_min < start_min:
+        return None
+    return min(1.0, max(0.0, (current_trading_min - start_min) / max(1, end_min - start_min)))
 
 
 @dataclass(frozen=True)
@@ -98,6 +140,7 @@ class BrokerExecutionClient(Protocol):
         price_level: str,
         model_version_id: int | None,
         prediction_date: date | None,
+        allow_pending: bool = False,
     ) -> dict[str, Any]: ...
 
 
@@ -130,6 +173,7 @@ class PaperBrokerClient:
         price_level: str,
         model_version_id: int | None,
         prediction_date: date | None,
+        allow_pending: bool = False,
     ) -> dict[str, Any]:
         inst = normalize_instrument(instrument)
         quote = self.get_five_level_quote(inst)
@@ -200,13 +244,6 @@ class PaperBrokerClient:
                 self._db.upsert_order_attempt(conn, base_order)
                 return base_order
 
-            # There is no resting order book in the simulator. Match only executable limits.
-            fill_px = quote.asks[0] if side == "BUY" else quote.bids[0]
-            if fill_px <= 0 or (side == "BUY" and fill_px > price) or (side == "SELL" and fill_px < price):
-                base_order["status"] = "REJECTED"
-                base_order["error_message"] = "LIMIT_NOT_MARKETABLE"
-                self._db.upsert_order_attempt(conn, base_order)
-                return base_order
             minimum, step = buy_lot_rule(inst)
             if quantity <= 0 or (side == "BUY" and (quantity < minimum or (quantity - minimum) % step)):
                 base_order["status"] = "REJECTED"
@@ -214,15 +251,48 @@ class PaperBrokerClient:
                 self._db.upsert_order_attempt(conn, base_order)
                 return base_order
 
-            notional = fill_px * quantity
-            fee = calc_trade_fee(notional, side, self._cfg)
-            broker_oid = f"PAPER-{business_date.strftime('%Y%m%d')}-{abs(hash(client_order_id)) % 1000000:06d}"
-
             if side == "BUY" and acct["kill_switch_active"]:
                 base_order["status"] = "REJECTED"
                 base_order["error_message"] = "KILL_SWITCH_ACTIVE"
                 self._db.upsert_order_attempt(conn, base_order)
                 return base_order
+
+            # Check marketability against live top-of-book; non-marketable PATIENT/NORMAL intraday limits rest as PENDING.
+            fill_px = quote.asks[0] if side == "BUY" else quote.bids[0]
+            is_marketable = fill_px > 0 and not (
+                (side == "BUY" and fill_px > price) or (side == "SELL" and fill_px < price)
+            )
+            if not is_marketable:
+                if allow_pending:
+                    if side == "BUY":
+                        est_notional = price * quantity
+                        est_cost = est_notional + calc_trade_fee(est_notional, "BUY", self._cfg)
+                        if float(acct["available_cash"]) + 1e-6 < est_cost:
+                            base_order["status"] = "REJECTED"
+                            base_order["error_message"] = "INSUFFICIENT_CASH"
+                            self._db.upsert_order_attempt(conn, base_order)
+                            return base_order
+                    else:
+                        pos = conn.execute(
+                            "SELECT available_quantity FROM stock_trading_positions WHERE account_key = %s AND instrument = %s FOR UPDATE",
+                            (self._cfg.account_key, inst),
+                        ).fetchone()
+                        if not pos or int(pos["available_quantity"]) < quantity:
+                            base_order["status"] = "REJECTED"
+                            base_order["error_message"] = "NO_T1_AVAILABLE_QUANTITY"
+                            self._db.upsert_order_attempt(conn, base_order)
+                            return base_order
+                    base_order["status"] = "PENDING"
+                    self._db.upsert_order_attempt(conn, base_order)
+                    return base_order
+                base_order["status"] = "REJECTED"
+                base_order["error_message"] = "LIMIT_NOT_MARKETABLE"
+                self._db.upsert_order_attempt(conn, base_order)
+                return base_order
+
+            notional = fill_px * quantity
+            fee = calc_trade_fee(notional, side, self._cfg)
+            broker_oid = f"PAPER-{business_date.strftime('%Y%m%d')}-{abs(hash(client_order_id)) % 1000000:06d}"
 
             if side == "BUY":
                 total_cost = notional + fee
@@ -587,17 +657,28 @@ def execute_paper_window(
     plan_items: list[dict[str, Any]] | None = None,
     progress: float = 1.0,
     plan_cap_pct: float | None = None,
+    intraday: bool = False,
+    now_dt: datetime | None = None,
 ) -> dict[str, Any]:
     """
-    Execute morning SELL or afternoon BUY window deterministically using PaperBrokerClient (default)
+    Execute SELL or BUY orders deterministically using PaperBrokerClient (default)
     or ZXBrokerAdapter (only if STOCK_EXECUTION_MODE=live).
+    When intraday=True, each order runs across a non-fixed per-order intraday window using
+    PATIENT -> NORMAL -> URGENT resting limit progression during A-share continuous trading hours.
     """
     if cfg.execution_mode == "disabled":
-        return {"status": "SKIPPED", "reason": "EXECUTION_DISABLED", "orders": []}
+        return {"status": "SKIPPED", "reason": "EXECUTION_DISABLED", "orders": [], "skipped": [], "deferred": []}
     if side == "BUY" and (not plan_id or not any(
         str(item.get("action", "")).upper() == "BUY" for item in plan_items or []
     )):
-        return {"status": "SKIPPED", "reason": "PLAN_NO_BUY_SIGNALS", "orders": [], "skipped": []}
+        return {"status": "SKIPPED", "reason": "PLAN_NO_BUY_SIGNALS", "orders": [], "skipped": [], "deferred": []}
+
+    trading_min: int | None = None
+    if intraday:
+        trading_min = trading_minute_of_day(now_dt)
+        if trading_min is None:
+            return {"status": "SKIPPED", "reason": "OUTSIDE_TRADING_HOURS", "orders": [], "skipped": [], "deferred": []}
+
     if cfg.execution_mode == "live":
         broker: BrokerExecutionClient = ZXBrokerAdapter(cfg)
     else:
@@ -629,6 +710,10 @@ def execute_paper_window(
 
     executed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    existing_attempts = db.fetch_order_attempts_for_date(cfg.account_key, business_date, side=side) if intraday else []
+    attempt_by_coid = {str(a["client_order_id"]): a for a in existing_attempts}
+
     has_plan_items = plan_items is not None
     plan_action_by_inst: dict[str, str] = {}
     for it in plan_items or []:
@@ -676,8 +761,27 @@ def execute_paper_window(
             if retain:
                 skipped.append({"instrument": inst, "reason": retain_reason or "RETAINED"})
                 continue
-            px_dec = select_execution_price(quote, "SELL", progress=progress)
+
             coid = f"{cfg.execution_mode.upper()}:SELL:{business_date.isoformat()}:{inst}:A1"
+            prev_attempt = attempt_by_coid.get(coid)
+            if prev_attempt and prev_attempt.get("status") == "FILLED":
+                continue
+
+            is_emergency = has_risk_veto or (pnl_pct is not None and pnl_pct <= -0.07)
+            if intraday and trading_min is not None and not is_emergency:
+                start_min, end_min = intraday_order_window(business_date, inst, "SELL", plan_id)
+                order_progress = compute_intraday_progress(trading_min, start_min, end_min)
+                if order_progress is None:
+                    deferred.append({"instrument": inst, "reason": "BEFORE_WINDOW", "windowStartMin": start_min})
+                    continue
+            else:
+                order_progress = progress
+
+            px_dec = select_execution_price(quote, "SELL", progress=order_progress)
+            limit_px = px_dec.price
+            if prev_attempt and prev_attempt.get("status") == "PENDING" and float(prev_attempt.get("price") or 0) > 0:
+                limit_px = min(float(prev_attempt["price"]), px_dec.price)
+            allow_pending = intraday and not is_emergency and px_dec.stage != "URGENT"
             order = broker.submit_limit_order(
                 client_order_id=coid,
                 plan_id=plan_id,
@@ -685,11 +789,12 @@ def execute_paper_window(
                 instrument=inst,
                 side="SELL",
                 quantity=avail,
-                price=px_dec.price,
+                price=limit_px,
                 urgency_stage=px_dec.stage,
                 price_level=px_dec.price_level,
                 model_version_id=pos.get("model_version_id"),
                 prediction_date=None,
+                allow_pending=allow_pending,
             )
             executed.append(order)
     else:
@@ -705,14 +810,14 @@ def execute_paper_window(
                     "message": f"账户级回撤熔断已激活，阻断全部买入：{acct.get('kill_switch_reason') or '人工锁定'}",
                 }
             )
-            return {"status": "BLOCKED", "reason": "KILL_SWITCH_ACTIVE", "orders": [], "skipped": skipped}
+            return {"status": "BLOCKED", "reason": "KILL_SWITCH_ACTIVE", "orders": [], "skipped": skipped, "deferred": deferred}
 
         if pending_actions or any(position["instrument"] not in position_quotes or
                                   position_quotes[position["instrument"]].is_stale for position in positions):
-            return {"status": "SKIPPED", "reason": "PORTFOLIO_MARKS_UNCONFIRMED", "orders": [], "skipped": skipped}
+            return {"status": "SKIPPED", "reason": "PORTFOLIO_MARKS_UNCONFIRMED", "orders": [], "skipped": skipped, "deferred": deferred}
         open_slots = cfg.max_positions - len(positions)
         if open_slots <= 0:
-            return {"status": "SKIPPED", "reason": "MAX_POSITIONS_REACHED", "orders": [], "skipped": [{"reason": "SLOTS_FULL"}]}
+            return {"status": "SKIPPED", "reason": "MAX_POSITIONS_REACHED", "orders": [], "skipped": [{"reason": "SLOTS_FULL"}], "deferred": deferred}
 
         total_mv = sum(float(p["last_price"] or p["avg_cost"]) * int(p["quantity"]) for p in positions)
         total_equity = float(acct["available_cash"]) + total_mv
@@ -739,7 +844,7 @@ def execute_paper_window(
                     "detail": guard_detail,
                 }
             )
-            return {"status": "BLOCKED", "reason": guard_code, "orders": [], "skipped": skipped}
+            return {"status": "BLOCKED", "reason": guard_code, "orders": [], "skipped": skipped, "deferred": deferred}
 
         max_buy_budget = max(0.0, total_equity * max_exposure_ratio - total_mv)
         if max_buy_budget < 1000.0:
@@ -755,7 +860,7 @@ def execute_paper_window(
                     "detail": {"riskTemp": risk_temp, "maxExposureRatio": max_exposure_ratio},
                 }
             )
-            return {"status": "CAPPED", "reason": "MACRO_EXPOSURE_CAP", "orders": [], "skipped": skipped}
+            return {"status": "CAPPED", "reason": "MACRO_EXPOSURE_CAP", "orders": [], "skipped": skipped, "deferred": deferred}
 
         held_set = {str(p["instrument"]) for p in positions}
         # Only explicit plan BUY targets can open positions.
@@ -770,9 +875,14 @@ def execute_paper_window(
                 except (KeyError, TypeError, ValueError):
                     pass
         if not candidate_weights:
-            return {"status": "SKIPPED", "reason": "PLAN_NO_BUY_SIGNALS", "orders": [], "skipped": skipped}
+            return {"status": "SKIPPED", "reason": "PLAN_NO_BUY_SIGNALS", "orders": [], "skipped": skipped, "deferred": deferred}
 
         remaining_cash = min(max(0.0, float(acct["available_cash"]) - 0.15 * total_equity), max_buy_budget)
+        reserved_by_inst: dict[str, float] = {
+            str(a["instrument"]): float(a["price"]) * int(a["quantity"]) * 1.001
+            for a in existing_attempts
+            if a.get("status") == "PENDING"
+        }
         sector_value: dict[str, float] = {}
         for position in positions:
             sector = str((pred_by_inst.get(position["instrument"]) or {}).get("sector_name") or "")
@@ -781,9 +891,17 @@ def execute_paper_window(
         per_slot_cap = min(total_equity * cfg.single_stock_max_weight, remaining_cash / max(open_slots, 1))
 
         for inst, weight_limit in candidate_weights.items():
-            if len(held_set) >= cfg.max_positions or remaining_cash < 500.0:
+            other_reserved_cash = sum(v for k, v in reserved_by_inst.items() if k != inst)
+            effective_remaining_cash = max(0.0, remaining_cash - other_reserved_cash)
+            other_pending_slots = len({k for k in reserved_by_inst if k != inst})
+            if len(held_set) + other_pending_slots >= cfg.max_positions or effective_remaining_cash < 500.0:
                 break
             if inst in held_set:
+                continue
+            coid = f"{cfg.execution_mode.upper()}:BUY:{business_date.isoformat()}:{inst}:A1"
+            prev_attempt = attempt_by_coid.get(coid)
+            if prev_attempt and prev_attempt.get("status") == "FILLED":
+                held_set.add(inst)
                 continue
             if cfg.allowed_prefixes and not inst.startswith(cfg.allowed_prefixes):
                 skipped.append({"instrument": inst, "reason": "PREFIX_NOT_ALLOWED"})
@@ -809,6 +927,15 @@ def execute_paper_window(
                 skipped.append({"instrument": inst, "reason": "RECENT_LIMIT_DOWNS"})
                 continue
 
+            if intraday and trading_min is not None:
+                start_min, end_min = intraday_order_window(business_date, inst, "BUY", plan_id)
+                order_progress = compute_intraday_progress(trading_min, start_min, end_min)
+                if order_progress is None:
+                    deferred.append({"instrument": inst, "reason": "BEFORE_WINDOW", "windowStartMin": start_min})
+                    continue
+            else:
+                order_progress = progress
+
             quote = broker.get_five_level_quote(inst)
             if quote is None or quote.is_st or quote.is_stale:
                 skipped.append({"instrument": inst, "reason": "QUOTE_INVALID_OR_ST"})
@@ -817,16 +944,19 @@ def execute_paper_window(
                 skipped.append({"instrument": inst, "reason": "PRICE_OUT_OF_RANGE"})
                 continue
 
-            px_dec = select_execution_price(quote, "BUY", progress=progress)
+            px_dec = select_execution_price(quote, "BUY", progress=order_progress)
+            limit_px = px_dec.price
+            if prev_attempt and prev_attempt.get("status") == "PENDING" and float(prev_attempt.get("price") or 0) > 0:
+                limit_px = max(float(prev_attempt["price"]), px_dec.price)
+            allow_pending = intraday and px_dec.stage != "URGENT"
             sector = str((pred or {}).get("sector_name") or "")
             sector_cap = total_equity * cfg.sector_max_weight - sector_value.get(sector, 0.0)
-            budget = min(per_slot_cap, remaining_cash, total_equity * weight_limit, sector_cap)
-            qty = affordable_quantity(budget, px_dec.price, cfg, instrument=inst)
+            budget = min(per_slot_cap, effective_remaining_cash, total_equity * weight_limit, sector_cap)
+            qty = affordable_quantity(budget, limit_px, cfg, instrument=inst)
             if qty <= 0:
                 skipped.append({"instrument": inst, "reason": "INSUFFICIENT_SLOT_CASH"})
                 continue
 
-            coid = f"{cfg.execution_mode.upper()}:BUY:{business_date.isoformat()}:{inst}:A1"
             pred_date = date.fromisoformat(str(pred["prediction_date"])) if pred and pred.get("prediction_date") else None
             order = broker.submit_limit_order(
                 client_order_id=coid,
@@ -835,18 +965,24 @@ def execute_paper_window(
                 instrument=inst,
                 side="BUY",
                 quantity=qty,
-                price=px_dec.price,
+                price=limit_px,
                 urgency_stage=px_dec.stage,
                 price_level=px_dec.price_level,
                 model_version_id=pred.get("model_version_id") if pred else None,
                 prediction_date=pred_date,
+                allow_pending=allow_pending,
             )
             executed.append(order)
             if order["status"] == "FILLED":
+                reserved_by_inst.pop(inst, None)
                 fill_value = float(order["average_fill_price"]) * int(order["filled_quantity"])
                 remaining_cash -= fill_value + float(order["fee_total"])
                 sector_value[sector] = sector_value.get(sector, 0.0) + fill_value
                 held_set.add(inst)
+            elif order["status"] == "PENDING":
+                reserved_by_inst[inst] = float(order["price"]) * int(order["quantity"]) * 1.001
+            else:
+                reserved_by_inst.pop(inst, None)
 
     return {
         "status": "SUCCESS",
@@ -856,4 +992,6 @@ def execute_paper_window(
         "maxExposureRatio": max_exposure_ratio,
         "orders": executed,
         "skipped": skipped,
+        "deferred": deferred,
+        "pendingCount": sum(1 for o in executed if o.get("status") == "PENDING"),
     }

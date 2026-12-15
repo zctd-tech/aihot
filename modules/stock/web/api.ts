@@ -854,7 +854,7 @@ export interface TradePlanItemView {
   stockName: string;
   sectorName: string;
   action: "BUY" | "SELL" | "HOLD";
-  executionWindow: "MORNING_SELL" | "AFTERNOON_BUY" | "HOLD_WATCH";
+  executionWindow: "INTRADAY_SELL" | "INTRADAY_BUY" | "HOLD_WATCH" | "MORNING_SELL" | "AFTERNOON_BUY";
   targetWeightPct: number;
   priceBand: string;
   rank: number | null;
@@ -1034,6 +1034,7 @@ export interface TradingConsoleResponse {
     feeTotal: number;
     errorMessage: string | null;
     createdAt: string;
+    updatedAt?: string;
   }>;
   realizedTrades: Array<{
     trade_key: string;

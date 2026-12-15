@@ -292,13 +292,13 @@ export async function getTradingConsoleData() {
              to_char(p.buy_date, 'YYYY-MM-DD') AS buy_date,
              COALESCE(
                (
-                 SELECT oa.created_at
+                 SELECT oa.updated_at
                  FROM stock_order_attempts oa
                  WHERE oa.execution_mode = 'paper'
                    AND oa.status = 'FILLED'
                    AND oa.side = 'BUY'
                    AND oa.instrument = p.instrument
-                 ORDER BY CASE WHEN oa.business_date = p.buy_date THEN 0 ELSE 1 END, oa.created_at DESC
+                 ORDER BY CASE WHEN oa.business_date = p.buy_date THEN 0 ELSE 1 END, oa.updated_at DESC
                  LIMIT 1
                ),
                p.updated_at
@@ -346,15 +346,16 @@ export async function getTradingConsoleData() {
       fee_total: number;
       error_message: string | null;
       created_at: Date;
+      updated_at: Date;
     }[]>`
       SELECT client_order_id, plan_id, execution_mode,
              to_char(business_date, 'YYYY-MM-DD') AS business_date,
              instrument, stock_name, side, quantity, filled_quantity, price,
              average_fill_price, urgency_stage, price_level, status,
-             broker_order_id, fee_total, error_message, created_at
+             broker_order_id, fee_total, error_message, created_at, updated_at
       FROM stock_order_attempts
       WHERE account_key = ${accountKey}
-      ORDER BY created_at DESC
+      ORDER BY updated_at DESC, created_at DESC
       LIMIT 30
     `,
     sql<{
@@ -381,8 +382,8 @@ export async function getTradingConsoleData() {
       SELECT rt.trade_key, rt.instrument, rt.stock_name,
              to_char(rt.buy_date, 'YYYY-MM-DD') AS buy_date,
              to_char(rt.sell_date, 'YYYY-MM-DD') AS sell_date,
-             bo.created_at AS buy_time,
-             COALESCE(so.created_at, rt.created_at) AS sell_time,
+             bo.updated_at AS buy_time,
+             COALESCE(so.updated_at, rt.created_at) AS sell_time,
              rt.quantity, rt.buy_price, rt.sell_price, rt.buy_fee, rt.sell_fee,
              rt.cost_basis, rt.sell_amount, rt.gross_profit, rt.net_profit,
              rt.gross_return, rt.net_return, rt.holding_days
@@ -512,6 +513,7 @@ export async function getTradingConsoleData() {
       feeTotal: o.fee_total,
       errorMessage: o.error_message,
       createdAt: o.created_at.toISOString(),
+      updatedAt: o.updated_at.toISOString(),
     })),
     realizedTrades: realizedTrades.map((t) => ({
       ...t,
