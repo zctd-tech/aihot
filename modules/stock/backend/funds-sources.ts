@@ -1,4 +1,5 @@
 import { setTimeout as wait } from "node:timers/promises";
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { load } from "cheerio";
 import { z } from "zod";
 import { addDays } from "@aihot/contracts/time";
@@ -9,7 +10,7 @@ import {
 } from "./funds-model.ts";
 
 async function get(url: string, ref?: string) {
-  const response = await fetch(url, {
+  const response = await directFetch(url, {
     headers: { Referer: ref ?? new URL(url).origin + "/", "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36" },
     signal: AbortSignal.timeout(12000),
   });

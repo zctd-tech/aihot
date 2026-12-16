@@ -1,4 +1,5 @@
 import { decodeHTML } from "entities";
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { sql } from "@aihot/backend/db";
 import { marketFromCode } from "./code-validator.ts";
 import { fetchRiskRadar } from "./risk-radar-fetcher.ts";
@@ -244,7 +245,7 @@ export function computeWaveFishScore(input: {
 
 async function fetchThsHotList(): Promise<ThsHotEntry[]> {
   try {
-    const res = await fetch(THS_HOT_URL, {
+    const res = await directFetch(THS_HOT_URL, {
       headers: { "User-Agent": UA, Referer: "https://eq.10jqka.com.cn/" },
       signal: AbortSignal.timeout(8_000),
     });
@@ -284,7 +285,7 @@ async function fetchThsHotList(): Promise<ThsHotEntry[]> {
 
 async function fetchEmHotRank(): Promise<EmHotEntry[]> {
   try {
-    const res = await fetch(EM_HOT_LIST_URL, {
+    const res = await directFetch(EM_HOT_LIST_URL, {
       method: "POST",
       headers: { "User-Agent": UA, "Content-Type": "application/json" },
       body: JSON.stringify({ ...EM_HOT_BODY, marketType: "", pageNo: 1, pageSize: 50 }),
@@ -322,7 +323,7 @@ async function fetchEmHotConcepts(scList: string[]): Promise<Record<string, stri
     await Promise.all(
       batch.map(async (sc) => {
         try {
-          const res = await fetch(EM_HOT_CONCEPT_URL, {
+          const res = await directFetch(EM_HOT_CONCEPT_URL, {
             method: "POST",
             headers: { "User-Agent": UA, "Content-Type": "application/json" },
             body: JSON.stringify({ ...EM_HOT_BODY, srcSecurityCode: sc }),
@@ -346,7 +347,7 @@ async function fetchEmHotConcepts(scList: string[]): Promise<Record<string, stri
 
 async function fetchCninfoIrmLatest(): Promise<InteractionQaItem[]> {
   try {
-    const res = await fetch(CNINFO_IRM_SEARCH_URL, {
+    const res = await directFetch(CNINFO_IRM_SEARCH_URL, {
       method: "POST",
       headers: { "User-Agent": UA, Referer: "https://irm.cninfo.com.cn/" },
       signal: AbortSignal.timeout(8_000),
@@ -389,7 +390,7 @@ async function fetchCninfoIrmLatest(): Promise<InteractionQaItem[]> {
 
 async function fetchSseEInteractionLatest(): Promise<InteractionQaItem[]> {
   try {
-    const res = await fetch(SSE_E_FEEDS_URL, {
+    const res = await directFetch(SSE_E_FEEDS_URL, {
       headers: { "User-Agent": UA, Referer: "https://sns.sseinfo.com/" },
       signal: AbortSignal.timeout(8_000),
     });

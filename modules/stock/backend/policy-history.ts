@@ -1,4 +1,5 @@
 import { decodeHTML } from "entities";
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { z } from "zod";
 import { moduleSnapshot } from "@aihot/backend/publication/module-snapshot";
 import { addDays, beijingDate, beijingTime, isValidDate } from "@aihot/contracts/time";
@@ -46,7 +47,7 @@ export async function refreshPolicyHistory() {
     if (i && days.has(date)) continue;
     try {
       const url = "https://tv.cctv.com/lm/xwlb/day/" + date.replaceAll("-", "") + ".shtml";
-      const response = await fetch(url, { signal: AbortSignal.timeout(14000) });
+      const response = await directFetch(url, { signal: AbortSignal.timeout(14000) });
       if (response.status === 429 || response.status === 403) break;
       if (!response.ok) continue;
       const program = parseProgram(await response.text(), date);

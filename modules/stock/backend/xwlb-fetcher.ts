@@ -1,4 +1,5 @@
 import { decodeHTML } from "entities";
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 
 export interface XwlbSegment {
   seq: number;
@@ -30,7 +31,7 @@ function stripTags(html: string): string {
 export async function fetchCctvXwlbDay(dateStr: string): Promise<XwlbSegment[]> {
   const ymd = dateStr.replace(/-/g, "");
   const indexUrl = `https://tv.cctv.com/lm/xwlb/day/${ymd}.shtml`;
-  const res = await fetch(indexUrl, { headers: HEADERS, signal: AbortSignal.timeout(12_000) });
+  const res = await directFetch(indexUrl, { headers: HEADERS, signal: AbortSignal.timeout(12_000) });
   if (res.status === 404) return [];
   if (!res.ok) throw new Error(`CCTV XWLB day HTTP ${res.status}`);
   const html = await res.text();
@@ -50,7 +51,7 @@ export async function fetchCctvXwlbDay(dateStr: string): Promise<XwlbSegment[]> 
   for (const [idx, [url, rawTitle]] of entries.entries()) {
     const title = rawTitle.replace(/^\[视频\]\s*/, "").trim();
     try {
-      const segRes = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(12_000) });
+      const segRes = await directFetch(url, { headers: HEADERS, signal: AbortSignal.timeout(12_000) });
       if (!segRes.ok) continue;
       const segHtml = await segRes.text();
       const m = segHtml.match(/id="content_area"[^>]*>([\s\S]*?)<\/div>/)

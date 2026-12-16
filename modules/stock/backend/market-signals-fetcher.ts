@@ -1,3 +1,4 @@
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { sql } from "@aihot/backend/db";
 import { addDays, beijingDate, beijingTime } from "@aihot/contracts/time";
 import { emFetchJson } from "./em-client.ts";
@@ -125,7 +126,7 @@ async function fetchThsLimitUp(ymd: string): Promise<ThsLimitUpResp["data"]> {
     `?page=1&limit=200&field=199112,10,9001,330323,330324,330325,9002,330329,133971,133970,1968584,3475914,9003,9004` +
     `&filter=HS,GEM2STAR&order_field=330324&order_type=0&date=${ymd}`;
   try {
-    const res = await fetch(url, {
+    const res = await directFetch(url, {
       headers: { "User-Agent": THS_UA, Referer: "https://data.10jqka.com.cn/" },
       signal: AbortSignal.timeout(8_000),
     });
@@ -140,7 +141,7 @@ async function fetchThsLimitUp(ymd: string): Promise<ThsLimitUpResp["data"]> {
 async function fetchThsHot(date: string): Promise<NonNullable<ThsHotResp["data"]>> {
   const url = `http://zx.10jqka.com.cn/event/api/getharden/date/${date}/orderby/date/orderway/desc/charset/GBK/`;
   try {
-    const res = await fetch(url, {
+    const res = await directFetch(url, {
       headers: { "User-Agent": THS_UA },
       signal: AbortSignal.timeout(8_000),
     });
@@ -188,7 +189,7 @@ async function fetchSinaBoardFlow(boardType: "industry" | "concept"): Promise<Bo
     "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk" +
     `?page=1&num=${num}&sort=netamount&asc=0&fenlei=${fenlei}`;
   try {
-    const res = await fetch(url, {
+    const res = await directFetch(url, {
       headers: {
         "User-Agent": THS_UA,
         Referer: "https://finance.sina.com.cn/",

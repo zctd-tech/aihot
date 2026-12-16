@@ -1,3 +1,4 @@
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { addDays, beijingDate } from "@aihot/contracts/time";
 import { emFetchJson } from "./em-client.ts";
 import type {
@@ -92,7 +93,7 @@ export async function fetchA50Futures(): Promise<A50FuturesQuote | null> {
     return a50Cache.data;
   }
   try {
-    const res = await fetch(SINA_A50_URL, {
+    const res = await directFetch(SINA_A50_URL, {
       headers: { "User-Agent": UA, Referer: "https://finance.sina.com.cn/" },
       signal: AbortSignal.timeout(6_000),
     });
@@ -152,7 +153,7 @@ async function fetchChinaBondYield(today: string): Promise<ChinaBondYieldSnapsho
     locale: "cn_ZH",
   });
   try {
-    const res = await fetch(`${CHINABOND_URL}?${qs.toString()}`, {
+    const res = await directFetch(`${CHINABOND_URL}?${qs.toString()}`, {
       headers: { "User-Agent": UA, Referer: "https://yield.chinabond.com.cn/" },
       signal: AbortSignal.timeout(12_000),
     });
@@ -241,7 +242,7 @@ async function fetchMacroCalendar(today: string): Promise<MacroCalendarEvent[]> 
   const startTs = Math.floor(Date.parse(`${startDay}T00:00:00+08:00`) / 1000);
   const endTs = Math.floor(Date.parse(`${endDay}T23:59:59+08:00`) / 1000);
   try {
-    const res = await fetch(`${WSCN_MACRO_URL}?start=${startTs}&end=${endTs}`, {
+    const res = await directFetch(`${WSCN_MACRO_URL}?start=${startTs}&end=${endTs}`, {
       headers: { "User-Agent": UA },
       signal: AbortSignal.timeout(8_000),
     });
@@ -444,7 +445,7 @@ async function fetchCsiIndexValuations(): Promise<CsiIndexValuationItem[]> {
     CSI_INDEX_LIST.map(async (idx) => {
       const url = `https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/indicator/${idx.code}indicator.xls`;
       try {
-        const res = await fetch(url, {
+        const res = await directFetch(url, {
           headers: { "User-Agent": UA, Referer: "https://www.csindex.com.cn/" },
           signal: AbortSignal.timeout(10_000),
         });

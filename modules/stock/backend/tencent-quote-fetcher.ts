@@ -1,3 +1,4 @@
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import type { StockQuote } from "./types.ts";
 
 /**
@@ -9,9 +10,11 @@ import type { StockQuote } from "./types.ts";
 
 const SH_INDEX_SET = new Set(["000300", "000905", "000016", "000688", "000852", "000010"]);
 const QUOTE_CACHE_MS = 15_000;
+const FAILURE_COOLDOWN_MS = 30_000;
 const MAX_BATCH = 50;
 
 const quoteCache = new Map<string, { at: number; quote: StockQuote }>();
+let failureCooldownUntil = 0;
 
 export function toTencentPrefixedCode(raw: string): string | null {
   const trimmed = raw.trim().toLowerCase();
@@ -101,36 +104,49 @@ export async function fetchTencentQuotes(codes: string[]): Promise<Record<string
   const now = Date.now();
   const result: Record<string, StockQuote> = {};
   const missingPrefixed: string[] = [];
+  const staleFallbacks = new Map<string, StockQuote>();
 
   for (const code of uniqueDigits) {
     const cached = quoteCache.get(code);
     if (cached && now - cached.at < QUOTE_CACHE_MS) {
       result[code] = cached.quote;
     } else {
+      if (cached) staleFallbacks.set(code, cached.quote);
       const prefixed = toTencentPrefixedCode(code);
       if (prefixed) missingPrefixed.push(prefixed);
     }
   }
 
   if (missingPrefixed.length === 0) return result;
+  if (now < failureCooldownUntil) {
+    for (const [code, quote] of staleFallbacks) result[code] = quote;
+    return result;
+  }
 
   try {
     const url = `https://qt.gtimg.cn/q=${missingPrefixed.join(",")}`;
-    const res = await fetch(url, {
+    const res = await directFetch(url, {
       headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" },
-      signal: AbortSignal.timeout(8_000),
+      signal: AbortSignal.timeout(4_000),
     });
-    if (!res.ok) return result;
+    if (!res.ok) {
+      failureCooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+      for (const [code, quote] of staleFallbacks) result[code] = quote;
+      return result;
+    }
     const buf = await res.arrayBuffer();
     const text = new TextDecoder("gbk").decode(buf);
     const parsed = parseTencentQuoteText(text);
     const fetchedAt = Date.now();
+    failureCooldownUntil = 0;
     for (const [code, quote] of Object.entries(parsed)) {
       quoteCache.set(code, { at: fetchedAt, quote });
       result[code] = quote;
     }
   } catch {
-    // 行情降级：返回已有缓存，不阻断页面渲染
+    // 行情降级：进入短时冷却并返回已有缓存，不阻断页面渲染
+    failureCooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+    for (const [code, quote] of staleFallbacks) result[code] = quote;
   }
 
   return result;

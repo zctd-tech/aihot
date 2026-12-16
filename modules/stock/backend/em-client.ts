@@ -7,6 +7,8 @@
  * 4. 内置 TTL 缓存与并发请求合并（in-flight coalescing）。
  */
 
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
+
 const EM_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -106,7 +108,7 @@ async function emRequest<T>(url: string, opts: EmOptions, decode: (response: Res
   const task = enqueueSerial(host, async () => {
     let res: Response;
     try {
-      res = await fetch(url, {
+      res = await directFetch(url, {
         headers: {
           "User-Agent": EM_UA,
           Referer: opts.referer ?? "https://quote.eastmoney.com/",

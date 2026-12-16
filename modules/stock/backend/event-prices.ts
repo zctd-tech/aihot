@@ -1,4 +1,5 @@
 import { setTimeout as wait } from "node:timers/promises";
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { z } from "zod";
 import { addDays, beijingDate } from "@aihot/contracts/time";
 import { publishedMarketEvents, type MarketMention } from "@aihot/backend/publication/stock-events";
@@ -61,7 +62,7 @@ async function dailyFlow(code: string, through: string) {
 // If the money flow provider is unavailable, keep prices comparable without inventing a net amount.
 async function dailyClose(symbol: string, through: string) {
   const url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=" + symbol + ",day,,,65,";
-  const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+  const res = await directFetch(url, { signal: AbortSignal.timeout(7000) });
   if (!res.ok) throw Error("行情 HTTP " + res.status);
   const raw = (await res.json() as {data: Record<string, unknown>}).data[symbol];
   return decodeCloses(raw, symbol, through);
@@ -106,7 +107,7 @@ export function reconcileCandles(symbol: string, through: string, quote: string,
 
 async function sinaClose(symbol: string, through: string) {
   const get = async (url: string) => {
-    const res = await fetch(url, { headers: { Referer: "https://finance.sina.com.cn/" }, signal: AbortSignal.timeout(7000) });
+    const res = await directFetch(url, { headers: { Referer: "https://finance.sina.com.cn/" }, signal: AbortSignal.timeout(7000) });
     if (!res.ok) throw Error("历史行情 HTTP " + res.status);
     return res;
   };

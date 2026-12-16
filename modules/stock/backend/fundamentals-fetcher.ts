@@ -1,3 +1,4 @@
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { marketFromCode } from "./code-validator.ts";
 import { toTencentPrefixedCode } from "./tencent-quote-fetcher.ts";
 import type {
@@ -70,7 +71,7 @@ async function fetchSinaReport(
     num: "4",
   });
   try {
-    const res = await fetch(`${SINA_FIN_URL}?${qs.toString()}`, {
+    const res = await directFetch(`${SINA_FIN_URL}?${qs.toString()}`, {
       headers: { "User-Agent": UA, Referer: "https://finance.sina.com.cn/" },
       signal: AbortSignal.timeout(8_000),
     });
@@ -186,7 +187,7 @@ export function parseThsEpsHtml(html: string): EpsForecastRow[] {
 export async function fetchThsEpsForecast(code: string): Promise<EpsForecastRow[]> {
   const url = `https://basic.10jqka.com.cn/new/${code}/worth.html`;
   try {
-    const res = await fetch(url, {
+    const res = await directFetch(url, {
       headers: { "User-Agent": UA, Referer: "https://basic.10jqka.com.cn/" },
       signal: AbortSignal.timeout(8_000),
     });
@@ -339,7 +340,7 @@ async function fetchQuickCyq(code: string, latestTurnoverPct?: number): Promise<
   if (!tc || tc.startsWith("bj")) return null;
   const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${tc},day,,,120,qfq`;
   try {
-    const res = await fetch(url, {
+    const res = await directFetch(url, {
       headers: { "User-Agent": UA },
       signal: AbortSignal.timeout(7_000),
     });

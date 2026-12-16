@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { config } from "@aihot/backend/config";
 import { moduleSnapshot } from "@aihot/backend/publication/module-snapshot";
 import { addDays, beijingDate, beijingTime, beijingWeekday, isValidDate } from "@aihot/contracts/time";
@@ -53,7 +54,7 @@ export function dailyPBRanks(payload: unknown, code: string, end: string) {
 }
 
 async function get(url: string) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(18000) });
+  const res = await directFetch(url, { signal: AbortSignal.timeout(18000) });
   if (!res.ok) throw new Error(new URL(url).hostname + " HTTP " + res.status);
   return res;
 }

@@ -1,3 +1,4 @@
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import type { BoardFlowItem } from "./types.ts";
 
 export interface ThsSectorRaw {
@@ -22,7 +23,7 @@ const HEADERS: Record<string, string> = {
 };
 
 async function fetchGbkPage(url: string): Promise<string> {
-  const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(12_000) });
+  const res = await directFetch(url, { headers: HEADERS, signal: AbortSignal.timeout(12_000) });
   if (!res.ok) throw new Error(`THS HTTP ${res.status} (${url})`);
   const buf = await res.arrayBuffer();
   return new TextDecoder("gbk").decode(buf);

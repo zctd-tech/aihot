@@ -56,7 +56,7 @@ export async function loader({ request }: { request: Request }) {
   const quotes = codes.length > 0
     ? await loadOr404<{ quotes: Record<string, StockQuoteView> }>(
         `/api/stock/quotes?codes=${encodeURIComponent(codes.join(","))}`,
-        { signal: request.signal },
+        { signal: AbortSignal.any([request.signal, AbortSignal.timeout(2_500)]) },
       )
         .then((r) => r.quotes ?? {})
         .catch(() => ({} as Record<string, StockQuoteView>))

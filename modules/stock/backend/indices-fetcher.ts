@@ -1,3 +1,4 @@
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { beijingDate, beijingTime } from "@aihot/contracts/time";
 import { isTradingDay, isTradingDayCached } from "./trading-calendar.ts";
 import type { IndexQuote } from "./types.ts";
@@ -36,7 +37,7 @@ export async function fetchIndices(): Promise<IndexQuote[]> {
   const closed = await isMarketClosedAsync();
   const symbolStr = SYMBOLS.map((s) => s.key).join(",");
   try {
-    const res = await fetch(`https://hq.sinajs.cn/list=${symbolStr}`, {
+    const res = await directFetch(`https://hq.sinajs.cn/list=${symbolStr}`, {
       headers: {
         Referer: "https://finance.sina.com.cn",
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",

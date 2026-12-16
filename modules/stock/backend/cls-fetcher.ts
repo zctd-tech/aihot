@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import type { TelegraphLevel } from "./types.ts";
 
 const V1_URL = "https://www.cls.cn/v1/roll/get_roll_list";
@@ -75,7 +76,7 @@ export async function fetchClsList(
   };
   params.sign = makeClsSign(params);
   const url = `${V1_URL}?${new URLSearchParams(params).toString()}`;
-  const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(10_000) });
+  const res = await directFetch(url, { headers: HEADERS, signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`CLS list HTTP ${res.status}`);
   const data = (await res.json()) as { errno?: number; msg?: string; data?: { roll_data?: unknown } };
   if (data.errno !== 0) throw new Error(`CLS list errno=${data.errno} msg=${data.msg ?? ""}`);

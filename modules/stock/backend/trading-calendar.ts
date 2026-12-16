@@ -1,3 +1,4 @@
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { addDays, beijingDate, beijingWeekday } from "@aihot/contracts/time";
 
 /**
@@ -39,7 +40,7 @@ async function loadMonthCalendar(year: number, month: number): Promise<MonthCale
   const task = (async (): Promise<MonthCalendarCache | null> => {
     try {
       const url = `https://www.szse.cn/api/report/exchange/onepersistenthour/monthList?month=${year}-${month}`;
-      const res = await fetch(url, {
+      const res = await directFetch(url, {
         headers: {
           "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
           Referer: "https://www.szse.cn/",
