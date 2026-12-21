@@ -773,6 +773,33 @@ class QuantDatabase:
             conn.commit()
             return res.rowcount
 
+    def fetch_pending_buy_orders(self, account_key: str) -> list[dict[str, Any]]:
+        """Fetch all resting PENDING BUY orders for frozen_cash synchronization."""
+        with self.connect() as conn:
+            return list(
+                conn.execute(
+                    """
+                    SELECT client_order_id, price, quantity
+                    FROM stock_order_attempts
+                    WHERE account_key = %s AND side = 'BUY' AND status = 'PENDING'
+                    """,
+                    (account_key,),
+                ).fetchall()
+            )
+
+    def set_frozen_cash(self, account_key: str, frozen_cash: float) -> None:
+        """Persist book-reserved cash for resting PENDING BUY orders without double-deducting available_cash."""
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE stock_trading_accounts
+                SET frozen_cash = GREATEST(0, round(%s::numeric, 6)::double precision), updated_at = now()
+                WHERE account_key = %s AND frozen_cash IS DISTINCT FROM GREATEST(0, round(%s::numeric, 6)::double precision)
+                """,
+                (frozen_cash, account_key, frozen_cash),
+            )
+            conn.commit()
+
 
     def fetch_filled_orders(self, account_key: str) -> list[dict[str, Any]]:
         with self.connect() as conn:

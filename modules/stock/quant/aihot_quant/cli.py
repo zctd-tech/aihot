@@ -20,6 +20,7 @@ from aihot_quant.execution import (
     execute_paper_window,
     mark_paper_positions,
     settle_fifo_realized_trades,
+    sync_paper_frozen_cash,
 )
 from aihot_quant.features import build_feature_panel, strategy_contract_hash
 from aihot_quant.market import ParquetMarketLake, fetch_cninfo_announcements
@@ -250,6 +251,22 @@ def cmd_train_and_rank(cfg: QuantConfig, db: QuantDatabase, force_train: bool = 
         raise
 
 
+def _alert_unmatched_sell(db: QuantDatabase, today: date, settlement: dict[str, Any], *, plan_id: str | None = None) -> None:
+    if int(settlement.get("unmatchedSellShares") or 0) > 0:
+        db.record_risk_event(
+            {
+                "business_date": today,
+                "plan_id": plan_id,
+                "layer": "L4",
+                "rule_code": "LEDGER_UNMATCHED_SELL",
+                "severity": "CRITICAL",
+                "action": "ALERT",
+                "message": f"账本对账异常：存在 {settlement['unmatchedSellShares']} 股未匹配卖出股数，请立即核对成交与持仓",
+                "detail": settlement,
+            }
+        )
+
+
 def cmd_execute(
     cfg: QuantConfig,
     db: QuantDatabase,
@@ -275,6 +292,7 @@ def cmd_execute(
             intraday=intraday,
         )
         settlement = settle_fifo_realized_trades(db, cfg.account_key)
+        _alert_unmatched_sell(db, today, settlement, plan_id=plan_id)
         res["settlement"] = settlement
         db.finish_task_run(bkey, "SUCCESS", summary=res)
         return res
@@ -289,21 +307,11 @@ def cmd_settle_and_review(cfg: QuantConfig, db: QuantDatabase) -> dict[str, Any]
     expired = 0
     if cfg.execution_mode == "paper":
         expired = db.expire_pending_orders(cfg.account_key, today)
+        sync_paper_frozen_cash(db, cfg)
         sync_paper_distributions(db, cfg.account_key, today)
         mark_paper_positions(db, cfg.account_key, db.fetch_positions(cfg.account_key))
     settlement = settle_fifo_realized_trades(db, cfg.account_key)
-    if int(settlement.get("unmatchedSellShares") or 0) > 0:
-        db.record_risk_event(
-            {
-                "business_date": today,
-                "layer": "L4",
-                "rule_code": "LEDGER_UNMATCHED_SELL",
-                "severity": "CRITICAL",
-                "action": "ALERT",
-                "message": f"账本对账异常：存在 {settlement['unmatchedSellShares']} 股未匹配卖出股数，请立即核对成交与持仓",
-                "detail": settlement,
-            }
-        )
+    _alert_unmatched_sell(db, today, settlement)
     review = evaluate_rolling_model_health(cfg, db, "ENSEMBLE_FUSION", today)
     return {"date": today.isoformat(), "expiredPendingOrders": expired, "settlement": settlement, "review": review}
 

@@ -546,7 +546,7 @@ export async function collectStockIntelligenceContext(opts: {
   ]);
 
   const liveSignals =
-    rawSignals && !rawSignals.degraded
+    rawSignals && !rawSignals.degraded && rawSignals.date === trackDate
       ? {
           ...enrichMarketSignalsWithXwlb({
             signals: rawSignals,
@@ -559,26 +559,30 @@ export async function collectStockIntelligenceContext(opts: {
           industryFlows: rawSignals.industryFlows,
           conceptFlows: rawSignals.conceptFlows,
         }
-      : rawSignals;
+      : null;
 
   const effectiveSector = sectorName || rankRows[0]?.sector_name || "";
 
-  // 匹配投资板块资金流与热点共振（未命中 Top30 时回退全量 boardFlowIndex）
-  const matchedIndustry = liveSignals?.industryFlows.find(
-    (b) => effectiveSector && (b.name.includes(effectiveSector) || effectiveSector.includes(b.name)),
-  );
-  const matchedConcept = liveSignals?.conceptFlows.find(
-    (b) => effectiveSector && (b.name.includes(effectiveSector) || effectiveSector.includes(b.name)),
-  );
+  const findBySectorName = <T extends { name: string }>(items: readonly T[] | undefined, target: string): T | undefined => {
+    if (!items || !target) return undefined;
+    return (
+      items.find((item) => item.name === target) ??
+      items.find((item) => item.name.includes(target) || target.includes(item.name))
+    );
+  };
+
+  // 匹配投资板块资金流与热点共振（优先精确匹配；未命中 Top30 时回退全量 boardFlowIndex）
+  const matchedIndustry = findBySectorName(liveSignals?.industryFlows, effectiveSector);
+  const matchedConcept = findBySectorName(liveSignals?.conceptFlows, effectiveSector);
   const indexFlowEntry =
     !matchedIndustry && !matchedConcept && effectiveSector && liveSignals?.boardFlowIndex
-      ? Object.entries(liveSignals.boardFlowIndex).find(
-          ([name]) => name === effectiveSector || name.includes(effectiveSector) || effectiveSector.includes(name),
-        )
+      ? liveSignals.boardFlowIndex[effectiveSector]
+        ? ([effectiveSector, liveSignals.boardFlowIndex[effectiveSector]] as const)
+        : Object.entries(liveSignals.boardFlowIndex).find(
+            ([name]) => name.includes(effectiveSector) || effectiveSector.includes(name),
+          )
       : undefined;
-  const matchedResonance = liveSignals?.resonances?.find(
-    (r) => effectiveSector && (r.name.includes(effectiveSector) || effectiveSector.includes(r.name)),
-  );
+  const matchedResonance = findBySectorName(liveSignals?.resonances, effectiveSector);
 
   // 匹配近期 AI 研报里对该股或所属板块的直接提及
   const reportHits: Array<{ date: string; slot: string; matchType: string; summary: string }> = [];

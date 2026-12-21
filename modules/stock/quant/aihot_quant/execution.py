@@ -174,9 +174,11 @@ class PaperBrokerClient:
         model_version_id: int | None,
         prediction_date: date | None,
         allow_pending: bool = False,
+        quote: FiveLevelQuote | None = None,
     ) -> dict[str, Any]:
         inst = normalize_instrument(instrument)
-        quote = self.get_five_level_quote(inst)
+        if quote is None:
+            quote = self.get_five_level_quote(inst)
         stock_name = quote.name if quote else inst
 
         base_order = {
@@ -292,7 +294,8 @@ class PaperBrokerClient:
 
             notional = fill_px * quantity
             fee = calc_trade_fee(notional, side, self._cfg)
-            broker_oid = f"PAPER-{business_date.strftime('%Y%m%d')}-{abs(hash(client_order_id)) % 1000000:06d}"
+            oid_num = int.from_bytes(hashlib.sha256(client_order_id.encode("utf-8")).digest()[:4], "big") % 1000000
+            broker_oid = f"PAPER-{business_date.strftime('%Y%m%d')}-{oid_num:06d}"
 
             if side == "BUY":
                 total_cost = notional + fee
@@ -672,6 +675,20 @@ def mark_paper_positions(db: QuantDatabase, account_key: str, positions: list[di
     return quotes
 
 
+def sync_paper_frozen_cash(db: QuantDatabase, cfg: QuantConfig) -> float:
+    """Keep stock_trading_accounts.frozen_cash aligned with resting PENDING BUY orders (notional + fee)."""
+    if cfg.execution_mode != "paper":
+        return 0.0
+    pending = db.fetch_pending_buy_orders(cfg.account_key)
+    frozen = 0.0
+    for row in pending:
+        val = float(row.get("price") or 0.0) * int(row.get("quantity") or 0)
+        if val > 0:
+            frozen += val + calc_trade_fee(val, "BUY", cfg)
+    db.set_frozen_cash(cfg.account_key, frozen)
+    return round(frozen, 6)
+
+
 def execute_paper_window(
     cfg: QuantConfig,
     db: QuantDatabase,
@@ -712,6 +729,42 @@ def execute_paper_window(
     db.ensure_trading_account(cfg)
     if cfg.execution_mode == "paper":
         db.expire_pending_orders(cfg.account_key, business_date - timedelta(days=1), reason="EXPIRED_STALE_PRIOR_DAY")
+        sync_paper_frozen_cash(db, cfg)
+    try:
+        return _execute_paper_window_inner(
+            cfg,
+            db,
+            side,
+            business_date,
+            plan_id=plan_id,
+            plan_items=plan_items,
+            progress=progress,
+            plan_cap_pct=plan_cap_pct,
+            intraday=intraday,
+            now_dt=now_dt,
+            trading_min=trading_min,
+            broker=broker,
+        )
+    finally:
+        if cfg.execution_mode == "paper":
+            sync_paper_frozen_cash(db, cfg)
+
+
+def _execute_paper_window_inner(
+    cfg: QuantConfig,
+    db: QuantDatabase,
+    side: str,
+    business_date: date,
+    *,
+    plan_id: str | None = None,
+    plan_items: list[dict[str, Any]] | None = None,
+    progress: float = 1.0,
+    plan_cap_pct: float | None = None,
+    intraday: bool = False,
+    now_dt: datetime | None = None,
+    trading_min: int | None = None,
+    broker: BrokerExecutionClient,
+) -> dict[str, Any]:
     pending_actions = sync_paper_distributions(db, cfg.account_key, business_date) if cfg.execution_mode == "paper" else set()
     acct = db.ensure_trading_account(cfg)
     db.unlock_t1_positions(cfg.account_key, business_date)
@@ -738,7 +791,7 @@ def execute_paper_window(
     executed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     deferred: list[dict[str, Any]] = []
-    existing_attempts = db.fetch_order_attempts_for_date(cfg.account_key, business_date, side=side) if intraday else []
+    existing_attempts = db.fetch_order_attempts_for_date(cfg.account_key, business_date, side=side)
     attempt_by_coid = {str(a["client_order_id"]): a for a in existing_attempts}
 
     has_plan_items = plan_items is not None
@@ -761,7 +814,13 @@ def execute_paper_window(
                 skipped.append(_skipped_position_entry(pos, "T1_LOCKED", avail=avail))
                 continue
             quote = position_quotes.get(inst)
-            if quote is None or quote.is_stale:
+            if quote is None:
+                skipped.append(_skipped_position_entry(pos, "NO_QUOTE", avail=avail))
+                continue
+            if quote.is_stale:
+                prev_sell = attempt_by_coid.get(coid)
+                if prev_sell and prev_sell.get("status") == "PENDING":
+                    db.cancel_pending_order(cfg.account_key, coid, "STALE_OR_SUSPENDED")
                 skipped.append(_skipped_position_entry(pos, "NO_QUOTE", avail=avail))
                 continue
             buy_dt = date.fromisoformat(str(pos["buy_date"]))
@@ -834,6 +893,7 @@ def execute_paper_window(
                 model_version_id=pos.get("model_version_id"),
                 prediction_date=None,
                 allow_pending=allow_pending,
+                quote=quote,
             )
             executed.append(order)
     else:
@@ -1002,7 +1062,14 @@ def execute_paper_window(
                 order_progress = progress
 
             quote = broker.get_five_level_quote(inst)
-            if quote is None or quote.is_st or quote.is_stale:
+            if quote is None:
+                skipped.append({"instrument": inst, "reason": "QUOTE_INVALID_OR_ST"})
+                continue
+            if quote.is_st or quote.is_stale:
+                cancel_reason = "STOCK_ST" if quote.is_st else "STALE_OR_SUSPENDED"
+                if prev_attempt and prev_attempt.get("status") == "PENDING":
+                    db.cancel_pending_order(cfg.account_key, coid, cancel_reason)
+                    pending_by_coid.pop(coid, None)
                 skipped.append({"instrument": inst, "reason": "QUOTE_INVALID_OR_ST"})
                 continue
             if not (cfg.min_price <= quote.price <= cfg.max_price):
@@ -1047,6 +1114,7 @@ def execute_paper_window(
                 model_version_id=pred.get("model_version_id") if pred else None,
                 prediction_date=pred_date,
                 allow_pending=allow_pending,
+                quote=quote,
             )
             executed.append(order)
             if order["status"] == "FILLED":

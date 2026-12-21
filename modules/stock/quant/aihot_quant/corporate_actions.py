@@ -133,10 +133,12 @@ def apply_paper_distributions(
                 )
                 units = action["entitled_quantity"] + (action["bonus_quantity"] if action["shares_credited"] else 0)
                 per_share = action["cash_amount"] / units
+                entitled_total = units
                 conn.execute(
-                    """UPDATE stock_trading_positions SET avg_cost = GREATEST(0, avg_cost - %s), updated_at = now()
-                       WHERE account_key = %s AND instrument = %s AND buy_date <= %s""",
-                    (float(per_share), account_key, instrument, action["record_date"]),
+                    """UPDATE stock_trading_positions
+                       SET avg_cost = GREATEST(0, avg_cost - (%s * LEAST(quantity, %s) / quantity)), updated_at = now()
+                       WHERE account_key = %s AND instrument = %s AND buy_date <= %s AND quantity > 0""",
+                    (float(per_share), int(entitled_total), account_key, instrument, action["record_date"]),
                 )
                 conn.execute(
                     """UPDATE stock_paper_corporate_actions SET cash_credited = true
@@ -148,14 +150,24 @@ def apply_paper_distributions(
                 conn.execute(
                     """INSERT INTO stock_trading_positions
                          (account_key, instrument, stock_name, quantity, available_quantity, avg_cost, buy_date)
-                       VALUES (%s, %s, %s, %s, %s, 0, %s)
+                       VALUES (
+                         %s, %s,
+                         COALESCE(
+                           (SELECT stock_name FROM stock_order_attempts
+                            WHERE account_key = %s AND instrument = %s
+                              AND stock_name <> '' AND stock_name <> %s
+                            ORDER BY created_at DESC LIMIT 1),
+                           %s
+                         ),
+                         %s, %s, 0, %s
+                       )
                        ON CONFLICT (account_key, instrument) DO UPDATE SET
                          avg_cost = stock_trading_positions.avg_cost * stock_trading_positions.quantity
                            / (stock_trading_positions.quantity + EXCLUDED.quantity),
                          quantity = stock_trading_positions.quantity + EXCLUDED.quantity,
                          available_quantity = stock_trading_positions.available_quantity + EXCLUDED.available_quantity,
                          updated_at = now()""",
-                    (account_key, instrument, instrument, bonus, bonus, action["share_date"]),
+                    (account_key, instrument, account_key, instrument, instrument, instrument, bonus, bonus, action["share_date"]),
                 )
                 conn.execute(
                     """UPDATE stock_paper_corporate_actions SET shares_credited = true

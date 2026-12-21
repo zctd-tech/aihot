@@ -572,16 +572,26 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     }
   }
 
+  const findBySectorName = <T extends { name: string }>(items: readonly T[] | undefined, target: string): T | undefined => {
+    if (!items || !target) return undefined;
+    return (
+      items.find((item) => item.name === target) ??
+      items.find((item) => item.name.includes(target) || target.includes(item.name))
+    );
+  };
+
   const lookupSectorSignals = (sectorName: string) => {
     if (!sectorName) return { resonanceScore: 0, xwlbHits: 0, mainNetYi: null as number | null };
-    let xwlbHits = 0;
-    for (const [sec, cnt] of xwlbHitsBySector.entries()) {
-      if (sec.includes(sectorName) || sectorName.includes(sec)) xwlbHits = Math.max(xwlbHits, cnt);
+    let xwlbHits = xwlbHitsBySector.get(sectorName) ?? 0;
+    if (xwlbHits === 0) {
+      for (const [sec, cnt] of xwlbHitsBySector.entries()) {
+        if (sec.includes(sectorName) || sectorName.includes(sec)) xwlbHits = Math.max(xwlbHits, cnt);
+      }
     }
-    const res = liveSignals?.resonances?.find((r) => r.name.includes(sectorName) || sectorName.includes(r.name));
+    const res = findBySectorName(liveSignals?.resonances, sectorName);
     const flow =
-      liveSignals?.industryFlows.find((b) => b.name.includes(sectorName) || sectorName.includes(b.name)) ??
-      liveSignals?.conceptFlows.find((b) => b.name.includes(sectorName) || sectorName.includes(b.name));
+      findBySectorName(liveSignals?.industryFlows, sectorName) ??
+      findBySectorName(liveSignals?.conceptFlows, sectorName);
     let mainNetYi: number | null = flow ? flow.mainNetYi : null;
     if (mainNetYi === null && liveSignals?.boardFlowIndex) {
       const exact = liveSignals.boardFlowIndex[sectorName];
@@ -1552,22 +1562,45 @@ export async function executeTradePlanNow(opts: {
         const pendingSellInsts = plan.items_json
           .filter((item) => !item.riskBlocked && item.action === "SELL")
           .map((item) => item.instrument);
-        if (pendingSellInsts.length > 0) {
-          const [bjH, bjM] = beijingTime(Date.now()).split(":").map(Number);
-          const bjMinutes = bjH! * 60 + bjM!;
-          if (bjMinutes < 14 * 60 + 30) {
-            const openSellPositions = await sql<{ instrument: string }[]>`
-              SELECT instrument
-              FROM stock_trading_positions
-              WHERE account_key = ${accountKey}
-                AND instrument = ANY(${pendingSellInsts})
-                AND available_quantity > 0
-              LIMIT 1
-            `;
-            if (openSellPositions.length > 0) {
-              await sql`UPDATE stock_trade_plans SET status = ${plan.approval_status}, updated_at = now() WHERE plan_id = ${opts.planId}`;
-              return { status: "DEFERRED", reason: "WAITING_FOR_SELL_PROCEEDS", orders: [], deferred: [{ reason: "WAITING_FOR_SELL_PROCEEDS" }] };
-            }
+        const holdInsts = plan.items_json
+          .filter((item) => !item.riskBlocked && item.action === "HOLD")
+          .map((item) => item.instrument);
+        const [bjH, bjM] = beijingTime(Date.now()).split(":").map(Number);
+        const bjMinutes = bjH! * 60 + bjM!;
+        if (bjMinutes < 14 * 60 + 30) {
+          const openSellPositions = await sql<{ instrument: string }[]>`
+            SELECT p.instrument
+            FROM stock_trading_positions p
+            WHERE p.account_key = ${accountKey}
+              AND p.available_quantity > 0
+              AND (
+                p.instrument = ANY(${pendingSellInsts})
+                OR EXISTS (
+                  SELECT 1 FROM stock_order_attempts oa
+                  WHERE oa.account_key = p.account_key
+                    AND oa.business_date = ${today}::date
+                    AND oa.side = 'SELL'
+                    AND oa.status = 'PENDING'
+                    AND oa.instrument = p.instrument
+                )
+                OR (
+                  p.instrument = ANY(${holdInsts})
+                  AND (
+                    (p.avg_cost > 0 AND p.last_price > 0 AND (p.last_price / p.avg_cost - 1.0) <= -0.07)
+                    OR EXISTS (
+                      SELECT 1 FROM stock_event_facts ef
+                      WHERE ef.event_role = 'RISK_ONLY'
+                        AND ef.published_at BETWEEN now() - interval '72 hours' AND now()
+                        AND p.instrument = ANY(ef.instruments)
+                    )
+                  )
+                )
+              )
+            LIMIT 1
+          `;
+          if (openSellPositions.length > 0) {
+            await sql`UPDATE stock_trade_plans SET status = ${plan.approval_status}, updated_at = now() WHERE plan_id = ${opts.planId}`;
+            return { status: "DEFERRED", reason: "WAITING_FOR_SELL_PROCEEDS", orders: [], deferred: [{ reason: "WAITING_FOR_SELL_PROCEEDS" }] };
           }
         }
       }
@@ -1633,8 +1666,20 @@ export async function executeTradePlanNow(opts: {
       const terminalRejections = new Set([
         "INVALID_LOT_SIZE",
         "STALE_OR_SUSPENDED",
+        "STOCK_ST",
         "KILL_SWITCH_ACTIVE",
         "INSUFFICIENT_CASH",
+        "RISK_ONLY_VETO",
+        "PREFIX_NOT_ALLOWED",
+        "PRICE_OUT_OF_RANGE",
+        "RECENT_LIMIT_DOWNS",
+        "INSUFFICIENT_SLOT_CASH",
+        "MAX_POSITIONS_REACHED",
+        "MACRO_EXPOSURE_CAP",
+        "CASH_CUSHION_BELOW_FLOOR",
+        "FEE_TO_GROSS_THROTTLE",
+        "EXPIRED_AT_CLOSE",
+        "EXPIRED_STALE_PRIOR_DAY",
       ]);
       const notYetFinished =
         hasPendingOrDeferred ||

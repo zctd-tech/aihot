@@ -489,17 +489,26 @@ async function buildMarketSignals(): Promise<MarketSignalsSnapshot> {
   };
 }
 
-function triggerRefresh(): Promise<MarketSignalsSnapshot> {
-  if (snapshotInFlight) return snapshotInFlight;
-  snapshotInFlight = buildMarketSignals()
+function startRefresh(): Promise<MarketSignalsSnapshot> {
+  const run = buildMarketSignals()
     .then((data) => {
       snapshotCache = { at: Date.now(), data };
       return data;
     })
     .finally(() => {
-      snapshotInFlight = null;
+      if (snapshotInFlight === run) snapshotInFlight = null;
     });
-  return snapshotInFlight;
+  snapshotInFlight = run;
+  return run;
+}
+
+function triggerRefresh(forceFresh = false): Promise<MarketSignalsSnapshot> {
+  if (snapshotInFlight) {
+    if (!forceFresh) return snapshotInFlight;
+    // Wait for the in-flight SWR fetch to settle, then execute a fresh fetch so cross-window snapshots are never stale.
+    return snapshotInFlight.catch(() => undefined).then(() => startRefresh());
+  }
+  return startRefresh();
 }
 
 /** 进程启动时后台预热盘面信号快照，消除首个访客的冷启动等待。 */
@@ -519,11 +528,11 @@ export async function fetchMarketSignals(opts: { forceFresh?: boolean } = {}): P
   const ttl = isMarketClosed() ? CLOSED_CACHE_MS : LIVE_CACHE_MS;
   if (!opts.forceFresh && snapshotCache) {
     if (Date.now() - snapshotCache.at >= ttl) {
-      void triggerRefresh().catch(() => {});
+      void triggerRefresh(false).catch(() => {});
     }
     return snapshotCache.data;
   }
-  return triggerRefresh();
+  return triggerRefresh(Boolean(opts.forceFresh));
 }
 
 
