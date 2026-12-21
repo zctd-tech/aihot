@@ -71,6 +71,7 @@ async function execute(
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (error?: Error) => {
       if (settled) return;
       settled = true;
@@ -78,8 +79,17 @@ async function execute(
       if (error) reject(error);
       else resolve({ stdout, stderr });
     };
-    const timer = setTimeout(() => {
+    const terminateChild = () => {
       child.kill("SIGTERM");
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        }, 3_000);
+        killTimer.unref();
+      }
+    };
+    const timer = setTimeout(() => {
+      terminateChild();
       finish(new Error(`gemini-api timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     child.on("error", error => finish(new ProviderRejectedError(`connect failed: ${String(error)}`, null, true)));
@@ -88,7 +98,7 @@ async function execute(
     child.stdout.on("data", (chunk: string) => {
       stdout += chunk;
       if (stdout.length > 20 * 1024 * 1024) {
-        child.kill("SIGTERM");
+        terminateChild();
         finish(new ProviderRejectedError("gemini-api output exceeded 20 MB", 200, false));
       }
     });
@@ -96,6 +106,7 @@ async function execute(
     child.stdin.on("error", () => {});
     child.stdin.end(input);
     child.on("close", code => {
+      if (killTimer) clearTimeout(killTimer);
       if (settled) return;
       if (code === 0) {
         finish();

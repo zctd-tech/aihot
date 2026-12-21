@@ -1048,3 +1048,38 @@ def test_execute_paper_window_hold_skipped_includes_receipt_metadata(monkeypatch
             conn.execute("DELETE FROM stock_order_attempts WHERE account_key = %s", (account,))
             conn.execute("DELETE FROM stock_trading_accounts WHERE account_key = %s", (account,))
 
+
+def test_sync_paper_distributions_skips_bse_positions(monkeypatch):
+    from aihot_quant.corporate_actions import sync_paper_distributions
+
+    class FakeDb:
+        def fetch_positions(self, _account_key: str):
+            return [{"instrument": "BJ830001"}]
+
+        def connect(self):
+            class _Ctx:
+                def __enter__(self):
+                    class _Conn:
+                        def execute(self, *_args, **_kwargs):
+                            class _Res:
+                                def fetchone(self):
+                                    return None
+                            return _Res()
+                    return _Conn()
+
+                def __exit__(self, *_args):
+                    return False
+
+            return _Ctx()
+
+    called = False
+
+    def fail_subprocess(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("subprocess should not run when only BJ* positions exist")
+
+    monkeypatch.setattr("aihot_quant.corporate_actions.subprocess.run", fail_subprocess)
+    assert sync_paper_distributions(FakeDb(), "paper:default", date(2026, 12, 21)) == set()
+    assert not called
+

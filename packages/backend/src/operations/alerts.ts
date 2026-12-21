@@ -589,95 +589,98 @@ export async function checkAlerts(now = Date.now()) {
     else state[key] = { ...entry, sentAt: new Date(now).toISOString(), privateNotice: undefined };
     sent.push(notice.recovery ? `${key}:recovered` : key);
   }
-  for (const [key, entry] of Object.entries(state)) {
-    if (entry.privateNotice) await tellPrivate(key, entry, entry.privateNotice);
-  }
-  for (const f of all) {
-    const open = state[f.key];
-    if (open?.privateNotice) continue;
-    if (f.level === "later") {
-      // Switching before the first check changes the impact, not whether access has recovered.
-      if (f.key.startsWith(REFUSED_PREFIX) && !open) state[f.key] = { title: f.title, since: new Date(now).toISOString() };
-      continue;
+  try {
+    for (const [key, entry] of Object.entries(state)) {
+      if (entry.privateNotice) await tellPrivate(key, entry, entry.privateNotice);
     }
-    if (f.agentOnly) {
-      const since = open?.since ?? (f.since ?? new Date(now)).toISOString();
-      state[f.key] = { title: f.title, since, agentOnly: true };
-      continue;
-    }
-    if (handing && !f.owner && !open?.sentAt) {
-      const handedAt = open?.handedAt ?? new Date(now).toISOString();
-      const hold = holds[f.key];
-      const held = !!hold && hold.since === open?.since && now < Date.parse(hold.until);
-      if (held || now - Date.parse(handedAt) < HANDED_MS[f.level]) {
-        // Before this round's handoff is published, the earlier ones of the day are counted.
-        const earlier = open || returns[f.key] ? 0 : await handoffs(f.key, new Date(now - DAY_MS));
-        if (earlier >= RETURNS - 1) {
-          const msg = formatReturn(f, earlier + 1);
-          await sendAlert(msg.title, msg.lines);
-          returns[f.key] = new Date(now).toISOString();
-          sent.push(`${f.key}:repeated`);
-        }
-        state[f.key] = { title: f.title, since: open?.since ?? (f.since ?? new Date(now)).toISOString(), handedAt };
+    for (const f of all) {
+      const open = state[f.key];
+      if (open?.privateNotice) continue;
+      if (f.level === "later") {
+        // Switching before the first check changes the impact, not whether access has recovered.
+        if (f.key.startsWith(REFUSED_PREFIX) && !open) state[f.key] = { title: f.title, since: new Date(now).toISOString() };
         continue;
       }
-    }
-    if (open?.sentAt && now - Date.parse(open.sentAt) <= REPEAT_MS[f.level]) continue;
-    const since = open ? new Date(open.since) : (f.since ?? new Date(now));
-    // Claim AI was notified only after the hub actually accepts this incident's wake; persist the occurrence
-    // timestamp first so a failed owner send or crash after waking cannot mint a second incident ID on retry.
-    let woken = false;
-    if (handing && f.agentFirst) {
-      if (!open) {
-        const entry = { title: f.title, since: since.toISOString() };
-        state[f.key] = entry;
-        await saveAlertEntry(f.key, entry);
+      if (f.agentOnly) {
+        const since = open?.since ?? (f.since ?? new Date(now)).toISOString();
+        state[f.key] = { title: f.title, since, agentOnly: true };
+        continue;
       }
-      woken = await wakeAgent({ ...f, since }, now);
+      if (handing && !f.owner && !open?.sentAt) {
+        const handedAt = open?.handedAt ?? new Date(now).toISOString();
+        const hold = holds[f.key];
+        const held = !!hold && hold.since === open?.since && now < Date.parse(hold.until);
+        if (held || now - Date.parse(handedAt) < HANDED_MS[f.level]) {
+          // Before this round's handoff is published, the earlier ones of the day are counted.
+          const earlier = open || returns[f.key] ? 0 : await handoffs(f.key, new Date(now - DAY_MS));
+          if (earlier >= RETURNS - 1) {
+            const msg = formatReturn(f, earlier + 1);
+            await sendAlert(msg.title, msg.lines);
+            returns[f.key] = new Date(now).toISOString();
+            sent.push(`${f.key}:repeated`);
+          }
+          state[f.key] = { title: f.title, since: open?.since ?? (f.since ?? new Date(now)).toISOString(), handedAt };
+          continue;
+        }
+      }
+      if (open?.sentAt && now - Date.parse(open.sentAt) <= REPEAT_MS[f.level]) continue;
+      const since = open ? new Date(open.since) : (f.since ?? new Date(now));
+      // Claim AI was notified only after the hub actually accepts this incident's wake; persist the occurrence
+      // timestamp first so a failed owner send or crash after waking cannot mint a second incident ID on retry.
+      let woken = false;
+      if (handing && f.agentFirst) {
+        if (!open) {
+          const entry = { title: f.title, since: since.toISOString() };
+          state[f.key] = entry;
+          await saveAlertEntry(f.key, entry);
+        }
+        woken = await wakeAgent({ ...f, since }, now);
+      }
+      // A problem the agent has had and not closed: the owner learns it is the agent's, and for how long.
+      const shown = handing && !f.owner && open?.handedAt
+        ? { ...f, heals: `AI 接手 ${duration(now - Date.parse(open.handedAt))} 还没解决`, action: "问问 AI 卡在哪了；需要你动手的它会说明" }
+        : woken
+          ? { ...f, action: "已自动通知 AI 排查处理，修不好或要你拍板时会再找你；恢复后会再发一条通知" }
+          : f;
+      const msg = formatAlert(shown, since, now, !!open?.sentAt);
+      const entry = { ...open, title: f.title, since: since.toISOString() };
+      if (f.owner === "private") {
+        await tellPrivate(f.key, { ...entry, privateOwner: true }, msg);
+        continue;
+      }
+      await sendAlert(msg.title, msg.lines);
+      state[f.key] = { ...entry, sentAt: new Date(now).toISOString() };
+      sent.push(f.key);
     }
-    // A problem the agent has had and not closed: the owner learns it is the agent's, and for how long.
-    const shown = handing && !f.owner && open?.handedAt
-      ? { ...f, heals: `AI 接手 ${duration(now - Date.parse(open.handedAt))} 还没解决`, action: "问问 AI 卡在哪了；需要你动手的它会说明" }
-      : woken
-        ? { ...f, action: "已自动通知 AI 排查处理，修不好或要你拍板时会再找你；恢复后会再发一条通知" }
-        : f;
-    const msg = formatAlert(shown, since, now, !!open?.sentAt);
-    const entry = { ...open, title: f.title, since: since.toISOString() };
-    if (f.owner === "private") {
-      await tellPrivate(f.key, { ...entry, privateOwner: true }, msg);
-      continue;
-    }
-    await sendAlert(msg.title, msg.lines);
-    state[f.key] = { ...entry, sentAt: new Date(now).toISOString() };
-    sent.push(f.key);
-  }
-  const found = new Set(all.map((f) => f.key));
-  const dailies = await settleDailies(state, found, now);
-  sent.push(...dailies.sent);
-  for (const [key, open] of Object.entries(state)) {
-    if (found.has(key) || dailies.missing.has(key) || open.privateNotice) continue;
-    // An agent-only incident was never told to the owner, so clearing it stays quiet too.
-    if (open.agentOnly || !open.sentAt) {
+    const found = new Set(all.map((f) => f.key));
+    const dailies = await settleDailies(state, found, now);
+    sent.push(...dailies.sent);
+    for (const [key, open] of Object.entries(state)) {
+      if (found.has(key) || dailies.missing.has(key) || open.privateNotice) continue;
+      // An agent-only incident was never told to the owner, so clearing it stays quiet too.
+      if (open.agentOnly || !open.sentAt) {
+        delete state[key];
+        continue;
+      }
+      const msg = formatRecovery(open.title, new Date(open.since), now);
+      if (open.privateOwner) {
+        await tellPrivate(key, open, msg, true);
+        continue;
+      }
+      const [dropped] = key === "deliveries.failed" ? await sql`SELECT count(*)::int AS n FROM deliveries d
+        WHERE d.status IN ('failed','skipped') AND d.updated_at>${new Date(Date.parse(open.since)-86400_000)}
+          AND EXISTS(SELECT 1 FROM audit_log a WHERE a.action='delivery.drop' AND a.subject='delivery:' || d.id AND a.created_at>=d.updated_at)` : [];
+      if (dropped?.n) await sendAlert(`已结束跟进：${open.title}`, [`${dropped.n} 条旧通知已决定不再补发，未确认送达`]);
+      else await sendAlert(msg.title, msg.lines);
+      sent.push(`${key}:${dropped?.n ? "closed" : "recovered"}`);
       delete state[key];
-      continue;
     }
-    const msg = formatRecovery(open.title, new Date(open.since), now);
-    if (open.privateOwner) {
-      await tellPrivate(key, open, msg, true);
-      continue;
-    }
-    const [dropped] = key === "deliveries.failed" ? await sql`SELECT count(*)::int AS n FROM deliveries d
-      WHERE d.status IN ('failed','skipped') AND d.updated_at>${new Date(Date.parse(open.since)-86400_000)}
-        AND EXISTS(SELECT 1 FROM audit_log a WHERE a.action='delivery.drop' AND a.subject='delivery:' || d.id AND a.created_at>=d.updated_at)` : [];
-    if (dropped?.n) await sendAlert(`已结束跟进：${open.title}`, [`${dropped.n} 条旧通知已决定不再补发，未确认送达`]);
-    else await sendAlert(msg.title, msg.lines);
-    sent.push(`${key}:${dropped?.n ? "closed" : "recovered"}`);
-    delete state[key];
+  } finally {
+    await sql`INSERT INTO settings (key, value, updated_by) VALUES ('alerts.state', ${sql.json(state as never)}, 'alerts')
+              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+    await sql`INSERT INTO settings (key, value, updated_by) VALUES ('alerts.returns', ${sql.json(returns)}, 'alerts')
+              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
   }
-  await sql`INSERT INTO settings (key, value, updated_by) VALUES ('alerts.state', ${sql.json(state as never)}, 'alerts')
-            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
-  await sql`INSERT INTO settings (key, value, updated_by) VALUES ('alerts.returns', ${sql.json(returns)}, 'alerts')
-            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
   // Revisit every open incident: a crash between saving the owner's alert and dispatching cannot lose it.
   // Transport receipts retain IDs across uncertain responses, independently from owner reminders.
   for (const f of all) if (f.level !== "later" && f.key !== "webhook.transport" && f.owner !== "only" && f.owner !== "private" && state[f.key]) {

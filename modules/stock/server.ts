@@ -1,7 +1,7 @@
 import { config } from "@aihot/backend/config";
 import { enqueueOn } from "@aihot/backend/jobs/queue";
 import { defineServerModule } from "@aihot/backend/modules";
-import { beijingDate } from "@aihot/contracts/time";
+import { beijingDate, beijingTime } from "@aihot/contracts/time";
 import { refreshPolicyHistory } from "./backend/policy-history.ts";
 import { refreshFunds } from "./backend/funds-service.ts";
 import { publishBroadcast } from "./backend/broadcast-service.ts";
@@ -44,8 +44,8 @@ async function refreshScheduledInvestmentReview(date: string) {
 }
 
 export function isWithinContinuousTradingHours(nowMs = Date.now()): boolean {
-  const bj = new Date(nowMs + 8 * 3600_000);
-  const hhmm = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+  const [hh, mm] = beijingTime(nowMs).split(":").map(Number);
+  const hhmm = hh! * 60 + mm!;
   return (hhmm >= 9 * 60 + 30 && hhmm < 11 * 60 + 30) || (hhmm >= 13 * 60 && hhmm < 14 * 60 + 57);
 }
 

@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
-import { BEIJING_TIMEZONE, beijingDate } from "@aihot/contracts/time";
+import { BEIJING_TIMEZONE, beijingDate, beijingTime } from "@aihot/contracts/time";
 import {
   recordDecisionExecutionResult,
   recordDecisionLog,
@@ -31,6 +31,12 @@ export const TRADE_PLAN_PROMPT_VERSION = "stock-trade-plan-v5";
 /** 强买入 / 强卖出信号门槛（0–100，宁缺毋滥；达标才允许开仓或平仓） */
 export const STRONG_BUY_SIGNAL_THRESHOLD = Number(process.env.STOCK_STRONG_BUY_THRESHOLD || 72);
 export const STRONG_SELL_SIGNAL_THRESHOLD = Number(process.env.STOCK_STRONG_SELL_THRESHOLD || 72);
+
+export function activeTradingAccount(): { executionMode: string; accountKey: string } {
+  const executionMode = (process.env.STOCK_EXECUTION_MODE || "paper").toLowerCase();
+  const accountKey = process.env.STOCK_TRADING_ACCOUNT_KEY || `${executionMode}:default`;
+  return { executionMode, accountKey };
+}
 
 export interface TradePlanItem {
   instrument: string;
@@ -335,8 +341,7 @@ export async function generateEvidenceFrozenTradePlan(opts: {
   const businessDate = opts.businessDate ?? beijingDate(Date.now());
   const targetExecutionDate = opts.generatedBy === "schedule" ? await getNextConfirmedTradingDate(businessDate) : null;
   if (opts.generatedBy === "schedule" && !targetExecutionDate) throw new Error("无法确认计划的下一交易日");
-  const executionMode = (process.env.STOCK_EXECUTION_MODE || "paper").toLowerCase();
-  const accountKey = process.env.STOCK_TRADING_ACCOUNT_KEY || `${executionMode}:default`;
+  const { executionMode, accountKey } = activeTradingAccount();
 
   const [
     acctRows,
@@ -1204,6 +1209,7 @@ ${JSON.stringify(planEvidence)}`;
   `;
 
   // Persist every single investment decision into stock_decision_logs for permanent study & review
+  const activeDecisionKeys: string[] = [];
   for (const it of finalItems) {
     const r = rankByInst.get(it.instrument);
     const jev = jevMap[it.instrument];
@@ -1214,8 +1220,10 @@ ${JSON.stringify(planEvidence)}`;
         : it.action === "SELL"
           ? "SELL_DECISION"
           : "HOLD_DECISION";
+    const decisionKey = `plan:${planId}:${it.instrument}:${it.action}`;
+    activeDecisionKeys.push(decisionKey);
     await recordDecisionLog({
-      decisionKey: `plan:${planId}:${it.instrument}:${it.action}`,
+      decisionKey,
       businessDate: targetExecutionDate ?? businessDate,
       decisionType: dType,
       planId,
@@ -1249,8 +1257,10 @@ ${JSON.stringify(planEvidence)}`;
 
   // 若当日无任何强信号导致空仓观望，同样记录一条总决策日志，方便日后复盘“为何没出手”
   if (finalItems.length === 0) {
+    const emptyKey = `plan:${planId}:NO_STRONG_SIGNAL`;
+    activeDecisionKeys.push(emptyKey);
     await recordDecisionLog({
-      decisionKey: `plan:${planId}:NO_STRONG_SIGNAL`,
+      decisionKey: emptyKey,
       businessDate: targetExecutionDate ?? businessDate,
       decisionType: "PLAN_GENERATED",
       planId,
@@ -1271,6 +1281,14 @@ ${JSON.stringify(planEvidence)}`;
       riskVerdict: "ALLOW",
     });
   }
+
+  // Remove stale plan-level decision logs when regenerating an existing planId with changed items.
+  await sql`
+    DELETE FROM stock_decision_logs
+    WHERE plan_id = ${planId}
+      AND decision_type IN ('PLAN_GENERATED', 'BUY_DECISION', 'SELL_DECISION', 'HOLD_DECISION', 'RISK_BLOCKED')
+      AND NOT (decision_key = ANY(${activeDecisionKeys}))
+  `;
 
   return saved!;
 }
@@ -1441,9 +1459,11 @@ export async function executeTradePlanNow(opts: {
     if (!(await isConfirmedTradingDay(today))) {
       return { status: "SKIPPED", reason: "TRADING_DAY_NOT_CONFIRMED", orders: [] };
     }
+    const { executionMode, accountKey } = activeTradingAccount();
     const previousDate = await getPreviousConfirmedTradingDate(today);
     // Holding the plan lock proves any persisted EXECUTING state is from an interrupted run.
-    const allowedStatuses = opts.intraday && opts.side === "SELL"
+    // COMPLETED means the BUY phase is done; SELL and HOLD monitoring must stay runnable manually and intraday.
+    const allowedStatuses = opts.side === "SELL"
       ? ["APPROVED", "AUTO_APPROVED", "EXECUTING", "COMPLETED"]
       : ["APPROVED", "AUTO_APPROVED", "EXECUTING"];
     const [plan] = await sql<{
@@ -1459,7 +1479,7 @@ export async function executeTradePlanNow(opts: {
           AND status = ANY(${allowedStatuses})
           AND (target_execution_date = ${today}::date OR
             (target_execution_date IS NULL AND business_date IN (${today}::date, ${previousDate}::date)))
-          AND execution_mode = ${process.env.STOCK_EXECUTION_MODE || "paper"}
+          AND execution_mode = ${executionMode}
         FOR UPDATE
       )
       UPDATE stock_trade_plans p
@@ -1484,13 +1504,13 @@ export async function executeTradePlanNow(opts: {
           .filter((item) => !item.riskBlocked && item.action === "SELL")
           .map((item) => item.instrument);
         if (pendingSellInsts.length > 0) {
-          const bj = new Date(Date.now() + 8 * 3600_000);
-          const bjMinutes = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+          const [bjH, bjM] = beijingTime(Date.now()).split(":").map(Number);
+          const bjMinutes = bjH! * 60 + bjM!;
           if (bjMinutes < 14 * 60 + 30) {
             const openSellPositions = await sql<{ instrument: string }[]>`
               SELECT instrument
               FROM stock_trading_positions
-              WHERE account_key = 'paper:default'
+              WHERE account_key = ${accountKey}
                 AND instrument = ANY(${pendingSellInsts})
                 AND available_quantity > 0
               LIMIT 1
@@ -1568,7 +1588,7 @@ export async function executeTradePlanNow(opts: {
         orders.some((order) => order.status === "REJECTED");
       const nextStatus = opts.side === "BUY" && !notYetFinished ? "COMPLETED" : plan.approval_status;
       await sql`UPDATE stock_trade_plans SET status = ${nextStatus}, updated_at = now() WHERE plan_id = ${opts.planId}`;
-      await syncTrackedStocksFromPortfolio().catch(() => {});
+      await syncTrackedStocksFromPortfolio(accountKey).catch(() => {});
       return result;
     } catch (error) {
       await sql`UPDATE stock_trade_plans SET status = ${plan.approval_status}, updated_at = now() WHERE plan_id = ${opts.planId}`;
@@ -1588,17 +1608,18 @@ export async function executeScheduledPlanSide(
   if (businessDate !== beijingDate(Date.now()) || !(await isConfirmedTradingDay(businessDate))) {
     return { status: "SKIPPED", reason: "TRADING_DAY_NOT_CONFIRMED", orders: [] };
   }
+  const { executionMode } = activeTradingAccount();
   const previousDate = await getPreviousConfirmedTradingDate(businessDate);
   const [latestPlan] = await sql<{ plan_id: string; status: string }[]>`
     SELECT plan_id, status
     FROM stock_trade_plans
     WHERE (target_execution_date = ${businessDate}::date OR
       (target_execution_date IS NULL AND business_date IN (${businessDate}::date, ${previousDate}::date)))
-      AND execution_mode = ${process.env.STOCK_EXECUTION_MODE || "paper"}
+      AND execution_mode = ${executionMode}
     ORDER BY business_date DESC, created_at DESC, plan_id DESC
     LIMIT 1
   `;
-  const runnableStatuses = opts.intraday && side === "SELL"
+  const runnableStatuses = side === "SELL"
     ? ["APPROVED", "AUTO_APPROVED", "EXECUTING", "COMPLETED"]
     : ["APPROVED", "AUTO_APPROVED", "EXECUTING"];
   if (!latestPlan || !runnableStatuses.includes(latestPlan.status)) {

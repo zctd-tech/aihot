@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { beijingDate, beijingIso, beijingTime } from "@aihot/contracts/time";
 import { Badge } from "@aihot/web/components/ui/Badge";
 import { Presence } from "@aihot/web/components/ui/Presence";
 import { useModal } from "@aihot/web/components/ui/modal";
@@ -48,16 +49,7 @@ function pctToneClass(v: number | null | undefined): string {
 function fmtBeijingDateTime(iso: string | null | undefined, fallbackDate?: string | null): string {
   if (iso) {
     const ms = Date.parse(iso);
-    if (Number.isFinite(ms)) {
-      const bj = new Date(ms + 8 * 3600_000);
-      const y = bj.getUTCFullYear();
-      const m = String(bj.getUTCMonth() + 1).padStart(2, "0");
-      const d = String(bj.getUTCDate()).padStart(2, "0");
-      const hh = String(bj.getUTCHours()).padStart(2, "0");
-      const mm = String(bj.getUTCMinutes()).padStart(2, "0");
-      const ss = String(bj.getUTCSeconds()).padStart(2, "0");
-      return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
-    }
+    if (Number.isFinite(ms)) return beijingIso(ms).slice(0, 19).replace("T", " ");
   }
   return fallbackDate ?? "--";
 }
@@ -66,20 +58,13 @@ function fmtBeijingHm(iso: string | null | undefined): string | null {
   if (!iso) return null;
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return null;
-  const bj = new Date(ms + 8 * 3600_000);
-  const hh = String(bj.getUTCHours()).padStart(2, "0");
-  const mm = String(bj.getUTCMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
+  return beijingTime(ms);
 }
 
 function fmtCtimeBeijing(ctime: number | null | undefined): string | null {
   if (typeof ctime !== "number" || !Number.isFinite(ctime) || ctime <= 0) return null;
-  const bj = new Date(ctime * 1000 + 8 * 3600_000);
-  const m = String(bj.getUTCMonth() + 1).padStart(2, "0");
-  const d = String(bj.getUTCDate()).padStart(2, "0");
-  const hh = String(bj.getUTCHours()).padStart(2, "0");
-  const mm = String(bj.getUTCMinutes()).padStart(2, "0");
-  return `${m}-${d} ${hh}:${mm}`;
+  const ms = ctime * 1000;
+  return `${beijingDate(ms).slice(5)} ${beijingTime(ms)}`;
 }
 
 interface ParsedFlow {

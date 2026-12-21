@@ -1,5 +1,5 @@
 import { directFetch } from "@aihot/backend/lib/direct-fetch";
-import { addDays, beijingDate } from "@aihot/contracts/time";
+import { addDays, beijingAt, beijingDate, beijingTime } from "@aihot/contracts/time";
 import { emFetchJson } from "./em-client.ts";
 import type {
   A50FuturesQuote,
@@ -193,13 +193,8 @@ async function fetchLatestLpr(today: string): Promise<LprSnapshot | null> {
 }
 
 function formatBeijingTimestamp(sec: number): string {
-  const d = new Date((sec + 8 * 3600) * 1000);
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(d.getUTCDate()).padStart(2, "0");
-  const hh = String(d.getUTCHours()).padStart(2, "0");
-  const mm = String(d.getUTCMinutes()).padStart(2, "0");
-  return `${y}-${m}-${day} ${hh}:${mm}`;
+  const ms = sec * 1000;
+  return `${beijingDate(ms)} ${beijingTime(ms)}`;
 }
 
 /** 解析华尔街见闻宏观日历条目（纯函数，便于单测）：仅保留中国本土重要度 ≥ 3 的事件/数据。 */
@@ -239,8 +234,8 @@ async function fetchMacroCalendar(today: string): Promise<MacroCalendarEvent[]> 
   }
   const startDay = addDays(today, -1);
   const endDay = addDays(today, 3);
-  const startTs = Math.floor(Date.parse(`${startDay}T00:00:00+08:00`) / 1000);
-  const endTs = Math.floor(Date.parse(`${endDay}T23:59:59+08:00`) / 1000);
+  const startTs = Math.floor(beijingAt(startDay, "00:00").getTime() / 1000);
+  const endTs = Math.floor((beijingAt(endDay, "23:59").getTime() + 59_000) / 1000);
   try {
     const res = await directFetch(`${WSCN_MACRO_URL}?start=${startTs}&end=${endTs}`, {
       headers: { "User-Agent": UA },

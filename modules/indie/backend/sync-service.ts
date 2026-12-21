@@ -374,8 +374,8 @@ export async function listIndieItems(opts: {
   const minScore = opts.minScore !== null && opts.minScore !== undefined && Number.isFinite(opts.minScore) && opts.minScore > 0
     ? Number(opts.minScore)
     : null;
-  const limit = Math.max(1, Math.min(opts.limit ?? 40, 100));
-  const page = Math.max(1, Math.floor(opts.page ?? 1));
+  const limit = Math.max(1, Math.min(opts.limit !== undefined && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 40, 100));
+  const page = Math.max(1, Math.min(opts.page !== undefined && Number.isFinite(opts.page) ? Math.trunc(opts.page) : 1, 100_000));
   const offset = (page - 1) * limit;
 
   const modeCond = mode === "selected" ? sql`selected = true` : sql`true`;
@@ -543,8 +543,8 @@ export async function listPublicSelectedIndieItems(opts: {
   limit?: number;
   nowMs?: number;
 } = {}): Promise<IndieItemView[]> {
-  const days = Math.max(1, Math.min(opts.windowDays ?? 7, 30));
-  const limit = Math.max(1, Math.min(opts.limit ?? 100, 200));
+  const days = Math.max(1, Math.min(opts.windowDays !== undefined && Number.isFinite(opts.windowDays) ? Math.trunc(opts.windowDays) : 7, 30));
+  const limit = Math.max(1, Math.min(opts.limit !== undefined && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 100, 200));
   const sinceIso = new Date((opts.nowMs ?? Date.now()) - days * 86_400_000).toISOString();
   const minScoreCond = opts.minScore !== null && opts.minScore !== undefined && Number.isFinite(opts.minScore)
     ? sql`AND score IS NOT NULL AND score >= ${opts.minScore}`

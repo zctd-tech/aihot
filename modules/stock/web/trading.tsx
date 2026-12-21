@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Link, useLoaderData, useRevalidator } from "react-router";
+import { beijingIso } from "@aihot/contracts/time";
 import { loadOr404 } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
 import type { Screen } from "@aihot/web/components/shell/screens";
@@ -50,16 +51,7 @@ function fmtSignedPct(v: number | null | undefined): string {
 function fmtBeijingDateTime(iso: string | null | undefined, fallbackDate?: string | null): string {
   if (iso) {
     const ms = Date.parse(iso);
-    if (Number.isFinite(ms)) {
-      const bj = new Date(ms + 8 * 3600_000);
-      const y = bj.getUTCFullYear();
-      const m = String(bj.getUTCMonth() + 1).padStart(2, "0");
-      const d = String(bj.getUTCDate()).padStart(2, "0");
-      const hh = String(bj.getUTCHours()).padStart(2, "0");
-      const mm = String(bj.getUTCMinutes()).padStart(2, "0");
-      const ss = String(bj.getUTCSeconds()).padStart(2, "0");
-      return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
-    }
+    if (Number.isFinite(ms)) return beijingIso(ms).slice(0, 19).replace("T", " ");
   }
   return fallbackDate ?? "--";
 }
@@ -531,7 +523,7 @@ export default function StockTradingPage() {
                           <span
                             key={ins.insightKey}
                             title={ins.actionRule}
-                            className="rounded bg-surface px-2 py-0.5 text-ui-caption font-medium text-ink-2 border border-line-soft"
+                            className="rounded-mark bg-surface px-2 py-0.5 text-ui-caption font-medium text-ink-2 border border-line-soft"
                           >
                             {ins.category} · {ins.title}
                           </span>
@@ -598,7 +590,7 @@ export default function StockTradingPage() {
                                   {Array.isArray(it.signalReasons) && it.signalReasons.length > 0 && (
                                     <div className="mb-1.5 flex flex-wrap gap-1">
                                       {it.signalReasons.slice(0, 4).map((rs, idx) => (
-                                        <span key={idx} className="rounded bg-bg-sunk px-2 py-0.5 text-ui-caption text-ink-3">
+                                        <span key={idx} className="rounded-mark bg-bg-sunk px-2 py-0.5 text-ui-caption text-ink-3">
                                           {rs}
                                         </span>
                                       ))}

@@ -120,7 +120,7 @@ export function HelpTip({ title, term, desc, guide, ariaLabel, className = "" }:
             openTip();
           }
         }}
-        className={`ml-1 inline-flex size-[15px] shrink-0 cursor-help items-center justify-center rounded-full border text-[10px] font-semibold leading-none transition-colors ${
+        className={`ml-1 inline-flex size-[15px] shrink-0 cursor-help items-center justify-center rounded-full border text-ui-micro-7 font-semibold leading-none transition-colors ${
           open
             ? "border-accent bg-accent-soft text-accent"
             : "border-line-strong bg-bg-sunk text-ink-4 hover:border-accent hover:text-accent"
@@ -150,7 +150,7 @@ export function HelpTip({ title, term, desc, guide, ariaLabel, className = "" }:
             </div>
             <div className="mt-1.5 text-ink-2">{desc}</div>
             {guide && (
-              <div className="mt-2 rounded bg-bg-sunk px-2.5 py-1.5 text-ui-caption leading-relaxed text-ink-3">
+              <div className="mt-2 rounded-mark bg-bg-sunk px-2.5 py-1.5 text-ui-caption leading-relaxed text-ink-3">
                 <span className="font-medium text-ink-2">怎么看：</span>
                 {guide}
               </div>

@@ -1,6 +1,6 @@
 // The worker watchdog, run from the api process (the worker cannot report its own death). It keeps its
 // state in settings and sends its own alerts.
-import { sql } from "../db.ts";
+import { reserveTaskConnection } from "../db.ts";
 import { wakeAgent, flushAgentEvents } from "../notify/agent.ts";
 import { formatAlert, formatRecovery, sendAlert, type Finding } from "../notify/feishu.ts";
 
@@ -20,39 +20,52 @@ const WORKER_DOWN: Finding = {
 /**
  * Runs in the api process: alerts once when the worker's heartbeat is older than half an hour, and once
  * when it recovers. The stored state moves only after the message went out, so a failed send is tried
- * again at the next check; the lock keeps two api processes (two overlap during a deploy) from both sending.
+ * again at the next check; a session advisory lock keeps two api processes from both sending without
+ * holding a database transaction open across outbound HTTP requests.
  */
 export async function checkWorkerHeartbeat(): Promise<void> {
-  const wentDown = await sql.begin(async (tx) => {
-    await tx`SELECT pg_advisory_xact_lock(hashtext('watchdog.worker'))`;
-    const [hb] = await tx<{ updated_at: Date }[]>`SELECT updated_at FROM settings WHERE key = 'heartbeat.worker'`;
-    if (!hb) return null;
-    const [prior] = await tx<{ value: { state: "up" | "down"; since: string } }[]>`SELECT value FROM settings WHERE key = 'watchdog.worker'`;
-    const now = Date.now();
-    const stale = now - hb.updated_at.getTime() > WORKER_STALE_MS;
-    const state = stale ? "down" : "up";
-    if (prior?.value.state === state) return stale ? { since: new Date(prior.value.since) } : null;
-    // A first check that finds the worker running only records it.
-    if (stale) {
-      const woken = await wakeAgent({ ...WORKER_DOWN, since: hb.updated_at }, now);
-      const shown = woken
-        ? { ...WORKER_DOWN, action: "已自动通知 AI 排查重启；如果半小时还没收到“已恢复”再问 AI" }
-        : WORKER_DOWN;
-      const msg = formatAlert(shown, hb.updated_at, now);
-      await sendAlert(msg.title, msg.lines);
-    } else if (prior) {
-      const msg = formatRecovery(WORKER_DOWN.title, new Date(prior.value.since), now);
-      await sendAlert(msg.title, msg.lines);
+  const conn = await reserveTaskConnection();
+  try {
+    await conn`SELECT pg_advisory_lock(hashtext('watchdog.worker'))`;
+    try {
+      const [hb] = await conn<{ updated_at: Date }[]>`SELECT updated_at FROM settings WHERE key = 'heartbeat.worker'`;
+      if (!hb) {
+        await flushAgentEvents();
+        return;
+      }
+      const [prior] = await conn<{ value: { state: "up" | "down"; since: string } }[]>`SELECT value FROM settings WHERE key = 'watchdog.worker'`;
+      const now = Date.now();
+      const stale = now - hb.updated_at.getTime() > WORKER_STALE_MS;
+      const state = stale ? "down" : "up";
+      if (prior?.value.state === state) {
+        // Re-check wake once per poll while still down; hub deduplicates by occurrence ID.
+        if (stale) await wakeAgent({ ...WORKER_DOWN, since: new Date(prior.value.since) }, now);
+        await flushAgentEvents();
+        return;
+      }
+      // A first check that finds the worker running only records it.
+      if (stale) {
+        const woken = await wakeAgent({ ...WORKER_DOWN, since: hb.updated_at }, now);
+        const shown = woken
+          ? { ...WORKER_DOWN, action: "已自动通知 AI 排查重启；如果半小时还没收到“已恢复”再问 AI" }
+          : WORKER_DOWN;
+        const msg = formatAlert(shown, hb.updated_at, now);
+        await sendAlert(msg.title, msg.lines);
+      } else if (prior) {
+        const msg = formatRecovery(WORKER_DOWN.title, new Date(prior.value.since), now);
+        await sendAlert(msg.title, msg.lines);
+      }
+      // "since" of a down state is the last heartbeat, so the recovery can say how long it lasted.
+      const since = stale ? hb.updated_at : new Date(now);
+      await conn`INSERT INTO settings (key, value, updated_by) VALUES ('watchdog.worker', ${conn.json({ state, since: since.toISOString() })}, 'api')
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
+      await flushAgentEvents();
+    } finally {
+      await conn`SELECT pg_advisory_unlock(hashtext('watchdog.worker'))`.catch(() => {});
     }
-    // "since" of a down state is the last heartbeat, so the recovery can say how long it lasted.
-    const since = stale ? hb.updated_at : new Date(now);
-    await tx`INSERT INTO settings (key, value, updated_by) VALUES ('watchdog.worker', ${tx.json({ state, since: since.toISOString() })}, 'api')
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
-    return stale ? { since: hb.updated_at } : null;
-  });
-  // The hub deduplicates uncertain sends by their persisted occurrence ID.
-  if (wentDown) await wakeAgent({ ...WORKER_DOWN, since: wentDown.since });
-  await flushAgentEvents();
+  } finally {
+    conn.release();
+  }
 }
 
 export function startWorkerWatchdog(): NodeJS.Timeout {

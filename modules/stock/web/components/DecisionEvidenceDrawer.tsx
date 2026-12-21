@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { beijingIso } from "@aihot/contracts/time";
+import { copyText } from "@aihot/web/lib/clipboard";
 import { Badge } from "@aihot/web/components/ui/Badge";
 import { Presence } from "@aihot/web/components/ui/Presence";
 import { useModal } from "@aihot/web/components/ui/modal";
@@ -97,16 +99,7 @@ function fmtMoney(v: number | null): string {
 function fmtBeijingDateTime(iso: string | null | undefined, fallback?: string | null): string {
   if (iso) {
     const ms = Date.parse(iso);
-    if (Number.isFinite(ms)) {
-      const bj = new Date(ms + 8 * 3600_000);
-      const y = bj.getUTCFullYear();
-      const m = String(bj.getUTCMonth() + 1).padStart(2, "0");
-      const d = String(bj.getUTCDate()).padStart(2, "0");
-      const hh = String(bj.getUTCHours()).padStart(2, "0");
-      const mm = String(bj.getUTCMinutes()).padStart(2, "0");
-      const ss = String(bj.getUTCSeconds()).padStart(2, "0");
-      return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
-    }
+    if (Number.isFinite(ms)) return beijingIso(ms).slice(0, 19).replace("T", " ");
   }
   return fallback ?? "--";
 }
@@ -322,10 +315,10 @@ export function DecisionEvidenceDrawer({
   );
 
   const handleCopyJson = () => {
-    void navigator.clipboard?.writeText(rawBundleText).then(() => {
+    void copyText(rawBundleText).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    });
+    }).catch(() => {});
   };
 
   return createPortal(

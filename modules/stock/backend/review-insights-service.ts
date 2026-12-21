@@ -317,7 +317,7 @@ export async function listDistilledInsights(opts: {
   if (opts.autoBackfill !== false) {
     await ensureDistilledInsightsBackfilled();
   }
-  const limit = Math.max(1, Math.min(opts.limit ?? 20, 60));
+  const limit = Math.max(1, Math.min(opts.limit !== undefined && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 20, 60));
   const statusFilter = opts.status === "ALL" ? null : "ACTIVE";
   const applies = opts.appliesTo && opts.appliesTo.length > 0 ? opts.appliesTo : null;
 

@@ -41,6 +41,7 @@ def _fetch_distributions(instruments: list[str], today: date) -> dict[str, list[
         years = {today.year, (today - timedelta(days=40)).year}
         for instrument in instruments:
             if not instrument.startswith(("SH", "SZ")):
+                results[instrument] = []
                 continue
             rows = []
             for year in sorted(years):
@@ -168,18 +169,19 @@ def apply_paper_distributions(
 
 def sync_paper_distributions(db: QuantDatabase, account_key: str, today: date) -> set[str]:
     instruments = [str(position["instrument"]) for position in db.fetch_positions(account_key)]
+    sh_sz_instruments = [instrument for instrument in instruments if instrument.startswith(("SH", "SZ"))]
     distributions: dict[str, list[dict[str, str]]] = {}
-    if instruments:
+    if sh_sz_instruments:
         try:
             result = subprocess.run(
-                [sys.executable, "-m", "aihot_quant.corporate_actions", today.isoformat(), *instruments],
+                [sys.executable, "-m", "aihot_quant.corporate_actions", today.isoformat(), *sh_sz_instruments],
                 capture_output=True, text=True, check=True, timeout=15,
             )
             distributions = json.loads(result.stdout.strip().splitlines()[-1])
         except (subprocess.SubprocessError, ValueError, IndexError) as error:
             LOGGER.warning("Could not confirm corporate actions: %s", type(error).__name__)
     pending = apply_paper_distributions(db, account_key, today, distributions)
-    return pending | (set(instruments) - distributions.keys())
+    return pending | (set(sh_sz_instruments) - distributions.keys())
 
 
 if __name__ == "__main__":

@@ -6,8 +6,8 @@ import { stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { createRequestListener } from "@react-router/node";
-import type { ServerBuild } from "react-router";
+import { createRequestListener } from "@remix-run/node-fetch-server";
+import { createRequestHandler, type ServerBuild } from "react-router";
 import { isApiOwned, isPrivatePage, resolveRedirect } from "@aihot/contracts/http-policy";
 import { BROWSER_MAX_SECONDS } from "./app/lib/api.server.ts";
 import { proxyToApi } from "./app/lib/api-proxy.server.ts";
@@ -47,7 +47,8 @@ const build: ServerBuild = await import(pathToFileURL(path.resolve(import.meta.d
 const routes = Object.fromEntries(Object.entries(build.routes).map(([id, route]) => [id,
   route?.module.default && !route.module.loader ? { ...route, module: { ...route.module, loader: () => null } } : route,
 ]));
-const ssr = createRequestListener({ build: { ...build, routes }, mode: "production" });
+const handleRequest = createRequestHandler({ ...build, routes }, "production");
+const ssr = createRequestListener(async (request, _client) => handleRequest(request), { trustProxy: TRUST_PROXY });
 
 class BadRequest extends Error {}
 

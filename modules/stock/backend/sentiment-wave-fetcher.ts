@@ -1,6 +1,7 @@
 import { decodeHTML } from "entities";
 import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { sql } from "@aihot/backend/db";
+import { addDays, beijingDate, beijingTime } from "@aihot/contracts/time";
 import { marketFromCode } from "./code-validator.ts";
 import { fetchRiskRadar } from "./risk-radar-fetcher.ts";
 import { fetchTencentQuotes, toTencentPrefixedCode } from "./tencent-quote-fetcher.ts";
@@ -69,23 +70,16 @@ function cleanText(raw: string): string {
 
 function formatBeijingMs(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "";
-  const bj = new Date(ms + 8 * 3600_000);
-  const y = bj.getUTCFullYear();
-  const m = String(bj.getUTCMonth() + 1).padStart(2, "0");
-  const d = String(bj.getUTCDate()).padStart(2, "0");
-  const hh = String(bj.getUTCHours()).padStart(2, "0");
-  const mm = String(bj.getUTCMinutes()).padStart(2, "0");
-  return `${y}-${m}-${d} ${hh}:${mm}`;
+  return `${beijingDate(ms)} ${beijingTime(ms)}`;
 }
 
 /** 换算上证 e 互动的绝对/相对时间文案为北京时间 `YYYY-MM-DD HH:MM`（纯函数，便于单测）。 */
 export function parseSseTimeText(raw: string, nowMs = Date.now()): string {
   const text = raw.trim();
   if (!text) return "";
-  const bjNow = new Date(nowMs + 8 * 3600_000);
+  const today = beijingDate(nowMs);
   const pad = (n: number) => String(n).padStart(2, "0");
-  const fmt = (d: Date) =>
-    `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  const fmt = (ms: number) => `${beijingDate(ms)} ${beijingTime(ms)}`;
 
   const abs = text.match(/(\d{4})\s*[年\-/]\s*(\d{1,2})\s*[月\-/]\s*(\d{1,2})\s*日?\s*(\d{1,2}):(\d{2})/);
   if (abs) {
@@ -94,27 +88,22 @@ export function parseSseTimeText(raw: string, nowMs = Date.now()): string {
   const dayWord = text.match(/^(今天|昨天|前天)\s*(\d{1,2}):(\d{2})$/);
   if (dayWord) {
     const offset = dayWord[1] === "昨天" ? 1 : dayWord[1] === "前天" ? 2 : 0;
-    const target = new Date(bjNow.getTime() - offset * 86_400_000);
-    target.setUTCHours(Number(dayWord[2]), Number(dayWord[3]), 0, 0);
-    return fmt(target);
+    return `${addDays(today, -offset)} ${pad(Number(dayWord[2]))}:${dayWord[3]}`;
   }
   const md = text.match(/^(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})$/);
   if (md) {
-    const target = new Date(Date.UTC(bjNow.getUTCFullYear(), Number(md[1]) - 1, Number(md[2]), Number(md[3]), Number(md[4])));
-    return fmt(target);
+    return `${today.slice(0, 4)}-${pad(Number(md[1]))}-${pad(Number(md[2]))} ${pad(Number(md[3]))}:${md[4]}`;
   }
   const ago = text.match(/^(\d+)\s*(秒|分钟|小时|天)前$/);
   if (ago) {
     const unitMs =
       ago[2] === "秒" ? 1_000 : ago[2] === "分钟" ? 60_000 : ago[2] === "小时" ? 3_600_000 : 86_400_000;
-    return fmt(new Date(bjNow.getTime() - Number(ago[1]) * unitMs));
+    return fmt(nowMs - Number(ago[1]) * unitMs);
   }
-  if (text === "刚刚" || text === "刚才") return fmt(bjNow);
+  if (text === "刚刚" || text === "刚才") return fmt(nowMs);
   const clock = text.match(/^(\d{1,2}):(\d{2})$/);
   if (clock) {
-    const target = new Date(bjNow.getTime());
-    target.setUTCHours(Number(clock[1]), Number(clock[2]), 0, 0);
-    return fmt(target);
+    return `${today} ${pad(Number(clock[1]))}:${clock[2]}`;
   }
   return text;
 }

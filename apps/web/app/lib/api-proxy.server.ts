@@ -20,14 +20,36 @@ export function proxyToApi(req: IncomingMessage, res: ServerResponse, set: Outgo
   // A body without a length arrived chunked; it goes on chunked, since Node frames only some methods
   // that way by default (not DELETE, for one) and an unframed body would corrupt the pooled connection.
   if (req.headers["transfer-encoding"] && req.headers["content-length"] === undefined) headers["transfer-encoding"] = "chunked";
+  const abortUpstream = () => {
+    req.unpipe(upstream);
+    if (!upstream.destroyed) upstream.destroy();
+  };
+  const failGateway = (error: unknown) => {
+    logError(error, { msg: "api proxy request failed", method: req.method, path: req.url });
+    abortUpstream();
+    if (!res.headersSent) {
+      res.statusCode = 502;
+      res.end("api unavailable");
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  };
   const upstream = httpRequest({ hostname: API.hostname, port: API.port, path: req.url, method: req.method, headers }, (up) => {
+    if (res.destroyed || res.writableEnded) {
+      up.resume();
+      return;
+    }
     res.writeHead(up.statusCode ?? 502, endToEnd(up.headers));
+    up.on("error", (error) => {
+      logError(error, { msg: "api proxy upstream stream failed", method: req.method, path: req.url });
+      if (!res.destroyed) res.destroy();
+    });
     up.pipe(res);
   });
-  upstream.on("error", (error) => {
-    logError(error, { msg: "api proxy request failed", method: req.method, path: req.url });
-    res.statusCode = 502;
-    res.end("api unavailable");
+  upstream.on("error", failGateway);
+  req.on("error", abortUpstream);
+  res.on("close", () => {
+    if (!res.writableEnded) abortUpstream();
   });
   req.pipe(upstream);
 }

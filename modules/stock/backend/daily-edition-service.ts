@@ -556,7 +556,7 @@ export async function generateDailyEdition(
 }
 
 export async function listDailyEditions(limit = 90): Promise<DailyEditionNavItem[]> {
-  const safeLimit = Math.max(1, Math.min(limit, 365));
+  const safeLimit = Math.max(1, Math.min(Number.isFinite(limit) ? Math.trunc(limit) : 90, 365));
   const rows = await sql<{
     report_date: string;
     issue_number: number;

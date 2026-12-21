@@ -533,7 +533,7 @@ export function DivergenceTrendChart({
               <div className="mt-1 flex h-10 w-full items-end justify-center">
                 {posH > 0 && (
                   <span
-                    className={`w-3.5 rounded-t-sm ${on ? "bg-hot" : "bg-hot/70 group-hover:bg-hot"}`}
+                    className={`w-3.5 rounded-t-mark ${on ? "bg-hot" : "bg-hot/70 group-hover:bg-hot"}`}
                     style={{ height: `${posH}px` }}
                   />
                 )}
@@ -542,7 +542,7 @@ export function DivergenceTrendChart({
               <div className="flex h-10 w-full items-start justify-center">
                 {negH > 0 && (
                   <span
-                    className={`w-3.5 rounded-b-sm ${on ? "bg-ok" : "bg-ok/70 group-hover:bg-ok"}`}
+                    className={`w-3.5 rounded-b-mark ${on ? "bg-ok" : "bg-ok/70 group-hover:bg-ok"}`}
                     style={{ height: `${negH}px` }}
                   />
                 )}

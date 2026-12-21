@@ -257,3 +257,35 @@ test("a web server assigned port zero serves its own canonical address", async (
     assert.ok((await response.text()).includes(`rel="canonical" href="${ephemeral.origin}/about"`));
   } finally { await ephemeral.stop(); }
 });
+
+test("TRUST_PROXY=true trusts X-Forwarded-Proto for SSR POST CSRF and proxy survives upstream stream reset", async () => {
+  const resettingApi = fakeApi((url, res) => {
+    if (url.pathname === "/api/site/reset-after-headers") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.write("partial");
+      setTimeout(() => res.socket?.destroy(), 10);
+      return;
+    }
+  });
+  const proxied = await startWebServer(resettingApi, { TRUST_PROXY: "true" });
+  try {
+    const post = await fetch(`${proxied.origin}/about`, {
+      method: "POST",
+      headers: {
+        Origin: "https://aihot.example.com",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "aihot.example.com",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: "hello=world",
+    });
+    assert.notEqual(post.status, 500, proxied.logs());
+    assert.ok(!proxied.logs().includes("forwarded action request"), proxied.logs());
+
+    await fetch(`${proxied.origin}/api/site/reset-after-headers`).catch(() => {});
+    const health = await fetch(`${proxied.origin}/about`);
+    assert.equal(health.status, 200, "web server stays alive after upstream socket reset");
+  } finally {
+    await proxied.stop();
+  }
+});

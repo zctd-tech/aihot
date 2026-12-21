@@ -45,15 +45,15 @@ import { persistDistilledReviewInsights } from "../backend/review-insights-servi
 import { acquireStockTaskLock } from "../backend/stock-task-lock.ts";
 import { getTrackingDashboardData, runLongTermTrackingUpdate } from "../backend/position-tracking-service.ts";
 import { dueStockMonthly, dueStockWeekly } from "../backend/period-edition-service.ts";
-import { evaluateStrongSellSignal, executeScheduledPlanSide, generateEvidenceFrozenTradePlan, persistHoldExecutionReceipts, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
+import { evaluateStrongSellSignal, executeScheduledPlanSide, executeTradePlanNow, generateEvidenceFrozenTradePlan, persistHoldExecutionReceipts, reviewTradePlan, TradePlanStateError } from "../backend/trade-plan-service.ts";
 import { studyReport } from "../backend/funds-study.ts";
 import { selectInsights } from "../backend/insight-selection.ts";
 import { generateSlotReport, getOverviewData } from "../backend/report-service.ts";
 import { buildSlotReportPrompt, buildTelegraphAnalyzePrompt, buildTelegraphStreamPrompt, DailyEditionSchema } from "../backend/prompts.ts";
 import { evaluateCandidatesWithQwenJev, parseNoulBool, resolveSystemOneUrl } from "../backend/qwen-decision-client.ts";
 import { splitManualXwlbText } from "../backend/xwlb-fetcher.ts";
-import { shouldTriggerXwlbAnalysis } from "../backend/xwlb-service.ts";
-import { getQuantDashboardData } from "../backend/quant-console-service.ts";
+import { listXwlbDays, shouldTriggerXwlbAnalysis } from "../backend/xwlb-service.ts";
+import { getQuantDashboardData, toggleAccountKillSwitch } from "../backend/quant-console-service.ts";
 import { parseMarkdownBlocks, parseTableSeparator, splitTableRow, visibleCellLength } from "../web/components/markdown-parser.ts";
 
 before(async () => {
@@ -2381,5 +2381,54 @@ test("persistHoldExecutionReceipts backfills HOLD_DECISION execution_result_json
     assert.equal(noPos?.execution_result_json.status, "NO_HELD_POSITION");
   } finally {
     await sql`DELETE FROM stock_decision_logs WHERE plan_id = ${planId}`;
+  }
+});
+
+test("manual SELL runs on COMPLETED plan, kill-switch honors account env, and non-integer pagination guards do not 500", async (t) => {
+  const instant = new Date("2026-10-09T10:15:00+08:00");
+  t.mock.timers.enable({ apis: ["Date"], now: instant });
+  const fetchOrig = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetchOrig>[0], init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.hostname !== "www.szse.cn") return fetchOrig(input, init);
+    return Promise.resolve(Response.json({ data: [{ jyrq: "2026-10-09", jybz: 1 }] }));
+  });
+
+  await sql`INSERT INTO stock_trade_plans
+    (plan_id, business_date, target_execution_date, evidence_hash, status, reviewed_by, items_json)
+    VALUES ('manual-completed-sell', '2026-09-30', '2026-10-09', 'e-manual', 'COMPLETED', 'system:open-paper-auto', '[]'::jsonb)`;
+
+  const prevMode = process.env.STOCK_EXECUTION_MODE;
+  const prevKey = process.env.STOCK_TRADING_ACCOUNT_KEY;
+  try {
+    const sellResult = await executeTradePlanNow({ planId: "manual-completed-sell", side: "SELL" }) as { status?: string };
+    assert.ok(sellResult && typeof sellResult.status === "string");
+    const [afterPlan] = await sql<{ status: string }[]>`SELECT status FROM stock_trade_plans WHERE plan_id = 'manual-completed-sell'`;
+    assert.equal(afterPlan?.status, "COMPLETED");
+
+    process.env.STOCK_EXECUTION_MODE = "live";
+    process.env.STOCK_TRADING_ACCOUNT_KEY = "live:custom-test";
+    const ks = await toggleAccountKillSwitch(true, "test-lock");
+    assert.equal(ks.accountKey, "live:custom-test");
+    const [acct] = await sql<{ account_key: string; execution_mode: string; kill_switch_active: boolean }[]>`
+      SELECT account_key, execution_mode, kill_switch_active FROM stock_trading_accounts WHERE account_key = 'live:custom-test'
+    `;
+    assert.equal(acct?.execution_mode, "live");
+    assert.equal(acct?.kill_switch_active, true);
+
+    const xwlb = await listXwlbDays(10.5, Number.POSITIVE_INFINITY);
+    assert.equal(xwlb.limit, 10);
+    assert.equal(xwlb.page, 1);
+    const telegraphs = await listTelegraphs({ limit: 10.5, cursor: 10.5 });
+    assert.ok(Array.isArray(telegraphs));
+    const decisions = await queryDecisionLogs({ limit: 10.5 });
+    assert.ok(Array.isArray(decisions));
+  } finally {
+    if (prevMode === undefined) delete process.env.STOCK_EXECUTION_MODE;
+    else process.env.STOCK_EXECUTION_MODE = prevMode;
+    if (prevKey === undefined) delete process.env.STOCK_TRADING_ACCOUNT_KEY;
+    else process.env.STOCK_TRADING_ACCOUNT_KEY = prevKey;
+    await sql`DELETE FROM stock_trade_plans WHERE plan_id = 'manual-completed-sell'`;
+    await sql`DELETE FROM stock_trading_accounts WHERE account_key = 'live:custom-test'`;
   }
 });

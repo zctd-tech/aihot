@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { beijingTime } from "@aihot/contracts/time";
 import { Badge } from "@aihot/web/components/ui/Badge";
 import { HelpTip } from "./HelpTip";
 import {
@@ -22,10 +23,7 @@ function fmtHeat(heat: number | null): string | null {
 function fmtUpdatedHm(iso: string): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
-  const bj = new Date(ms + 8 * 3600_000);
-  const hh = String(bj.getUTCHours()).padStart(2, "0");
-  const mm = String(bj.getUTCMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
+  return beijingTime(ms);
 }
 
 export function SentimentWaveCard({ initial }: { initial: SentimentWaveResponse | null }) {
@@ -282,7 +280,7 @@ export function SentimentWaveCard({ initial }: { initial: SentimentWaveResponse 
                   <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-2 text-ui-caption">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {st.concepts.map((cp) => (
-                        <span key={cp} className="rounded bg-bg-sunk px-2 py-0.5 text-ink-3">
+                        <span key={cp} className="rounded-mark bg-bg-sunk px-2 py-0.5 text-ink-3">
                           {cp}
                         </span>
                       ))}

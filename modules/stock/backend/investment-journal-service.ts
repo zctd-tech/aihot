@@ -798,7 +798,7 @@ export async function queryDecisionLogs(opts: {
   date?: string;
   limit?: number;
 } = {}) {
-  const limit = Math.max(1, Math.min(opts.limit ?? 60, 200));
+  const limit = Math.max(1, Math.min(opts.limit !== undefined && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 60, 200));
   const q = (opts.q ?? "").trim();
   const action = (opts.action ?? "").trim().toUpperCase();
   const outcome = (opts.outcome ?? "").trim().toUpperCase();

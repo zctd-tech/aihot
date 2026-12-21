@@ -68,6 +68,15 @@ const api = createServer((req, res) => {
   const path = url.pathname;
   res.setHeader("Content-Type", "application/json");
   const send = (value: unknown) => res.end(JSON.stringify(value));
+  if (path === "/api/stock/overview") {
+    return send({
+      date: "2026-10-04",
+      availableDates: ["2026-10-04"],
+      availableSlots: ["evening"],
+      report: null,
+      topSectors: { "7d": [], "30d": [], "1d": [], endDate: "2026-10-04" },
+    });
+  }
   if (path === "/api/site/meta") return send({ changelogVersion: "fixture" });
   if (path === "/api/health") return send({ ok: true });
   if (path === "/api/site/hot") return send({ computedAt: at, windowHours: 48, entries: [] });
@@ -106,7 +115,7 @@ function structured($: cheerio.CheerioAPI): Array<Record<string, unknown>> {
 }
 
 test("filtered feeds keep their exact content address but leave indexing to the public landing pages", async () => {
-  for (const base of ["/", "/all"]) for (const query of ["channel=news", "category=ai-models", "tag=Agent", "channel=x&category=paper&tag=Agent"]) {
+  for (const base of ["/featured", "/all"]) for (const query of ["channel=news", "category=ai-models", "tag=Agent", "channel=x&category=paper&tag=Agent"]) {
     const $ = await page(`${base}?${query}&utm_source=fixture&anchorAt=old&deep=1`);
     assert.equal($("meta[name=robots]").attr("content"), "noindex, follow", `${base}?${query}`);
     assert.equal($("link[rel=canonical]").attr("href"), `${web.origin}${base}?${query}`);
@@ -118,7 +127,7 @@ test("filtered feeds keep their exact content address but leave indexing to the 
 });
 
 test("ordinary feed pages remain indexable and normalize ignored parameters", async () => {
-  for (const [requested, canonical] of [["/?channel=invalid&category=invalid&tag=%20&utm_source=fixture", "/"], ["/all?channel=all&tab=relevance&anchorAt=old&utm_source=fixture", "/all"]]) {
+  for (const [requested, canonical] of [["/featured?channel=invalid&category=invalid&tag=%20&utm_source=fixture", "/featured"], ["/all?channel=all&tab=relevance&anchorAt=old&utm_source=fixture", "/all"]]) {
     const $ = await page(requested!);
     assert.equal($("meta[name=robots]").attr("content"), "max-image-preview:large");
     assert.equal($("link[rel=canonical]").attr("href"), `${web.origin}${canonical}`);
@@ -268,7 +277,7 @@ test("story metadata describes the visible collection, current summary and repor
 });
 
 test("entry pages keep one accessible heading each and distinct metadata across agent tabs", async () => {
-  for (const path of ["/", "/all", "/hot", `/items/${item.id}`, "/items/metadata-xpost"]) {
+  for (const path of ["/", "/featured", "/all", "/hot", `/items/${item.id}`, "/items/metadata-xpost"]) {
     const $ = await page(path);
     assert.equal($("h1").length, 1, `${path}: exactly one h1`);
     assert.ok($("h1").text().trim().length > 0, `${path}: non-empty h1`);

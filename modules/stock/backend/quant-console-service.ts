@@ -4,7 +4,7 @@ import { getPaperLedgerSummary } from "./paper-ledger-summary.ts";
 import { sql } from "@aihot/backend/db";
 import { getTrackingDashboardData } from "./position-tracking-service.ts";
 import { listDistilledInsights, type DistilledInsightView } from "./review-insights-service.ts";
-import { STRONG_BUY_SIGNAL_THRESHOLD, STRONG_SELL_SIGNAL_THRESHOLD } from "./trade-plan-service.ts";
+import { activeTradingAccount, STRONG_BUY_SIGNAL_THRESHOLD, STRONG_SELL_SIGNAL_THRESHOLD } from "./trade-plan-service.ts";
 
 /**
  * 公开只读量化研究面板数据（/api/stock/quant）：
@@ -524,10 +524,10 @@ export async function getTradingConsoleData() {
 }
 
 export async function toggleAccountKillSwitch(active: boolean, reason?: string | null) {
-  const accountKey = "paper:default";
+  const { executionMode, accountKey } = activeTradingAccount();
   await sql`
     INSERT INTO stock_trading_accounts (account_key, execution_mode, initial_cash, available_cash, kill_switch_active, kill_switch_reason)
-    VALUES (${accountKey}, 'paper', 100000, 100000, ${active}, ${reason ?? null})
+    VALUES (${accountKey}, ${executionMode}, 100000, 100000, ${active}, ${reason ?? null})
     ON CONFLICT (account_key) DO UPDATE SET
       kill_switch_active = EXCLUDED.kill_switch_active,
       kill_switch_reason = EXCLUDED.kill_switch_reason,

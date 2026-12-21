@@ -350,8 +350,9 @@ export async function upsertManualXwlb(
 }
 
 export async function listXwlbDays(limit = 30, page = 1) {
-  const safeLimit = Math.max(1, Math.min(limit, 100));
-  const offset = (Math.max(1, page) - 1) * safeLimit;
+  const safeLimit = Math.max(1, Math.min(Number.isFinite(limit) ? Math.trunc(limit) : 30, 100));
+  const safePage = Math.max(1, Math.min(Number.isFinite(page) ? Math.trunc(page) : 1, 100_000));
+  const offset = (safePage - 1) * safeLimit;
   const [cnt] = await sql<{ total: string }[]>`SELECT count(*)::text AS total FROM stock_xwlb_days`;
   const rows = await sql<{
     report_date: string;
@@ -370,7 +371,7 @@ export async function listXwlbDays(limit = 30, page = 1) {
   `;
   return {
     total: Number(cnt?.total ?? 0),
-    page,
+    page: safePage,
     limit: safeLimit,
     items: rows.map((r) => ({
       date: r.report_date,

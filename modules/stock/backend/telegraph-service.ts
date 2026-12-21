@@ -388,7 +388,10 @@ export async function streamAnalyzeTelegraph(
 }
 
 export async function listTelegraphs(opts: { limit?: number; cursor?: number; level?: TelegraphLevel } = {}): Promise<TelegraphRow[]> {
-  const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+  const limit = Math.max(1, Math.min(opts.limit !== undefined && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 50, 200));
+  const cursor = opts.cursor !== undefined && Number.isFinite(opts.cursor) && Math.trunc(opts.cursor) > 0 && Math.abs(Math.trunc(opts.cursor)) <= Number.MAX_SAFE_INTEGER
+    ? Math.trunc(opts.cursor)
+    : null;
   const rows = await sql<{
     id: string;
     ctime: string;
@@ -404,7 +407,7 @@ export async function listTelegraphs(opts: { limit?: number; cursor?: number; le
     SELECT id, ctime, level, title, content, ai_status, ai_summary, ai_analysis, ai_error, ai_updated_at
     FROM stock_telegraphs
     WHERE (${opts.level ?? null}::text IS NULL OR level = ${opts.level ?? null})
-      AND (${opts.cursor ?? null}::bigint IS NULL OR ctime < ${opts.cursor ?? null})
+      AND (${cursor}::bigint IS NULL OR ctime < ${cursor})
     ORDER BY ctime DESC, id DESC
     LIMIT ${limit}
   `;
@@ -412,6 +415,8 @@ export async function listTelegraphs(opts: { limit?: number; cursor?: number; le
 }
 
 export async function listTelegraphsSince(sinceCtime: number, limit = 50): Promise<TelegraphRow[]> {
+  const safeSince = Number.isFinite(sinceCtime) ? Math.trunc(sinceCtime) : 0;
+  const safeLimit = Math.max(1, Math.min(Number.isFinite(limit) ? Math.trunc(limit) : 50, 500));
   const rows = await sql<{
     id: string;
     ctime: string;
@@ -426,9 +431,9 @@ export async function listTelegraphsSince(sinceCtime: number, limit = 50): Promi
   }[]>`
     SELECT id, ctime, level, title, content, ai_status, ai_summary, ai_analysis, ai_error, ai_updated_at
     FROM stock_telegraphs
-    WHERE ctime > ${sinceCtime}
+    WHERE ctime > ${safeSince}
     ORDER BY ctime ASC, id ASC
-    LIMIT ${limit}
+    LIMIT ${safeLimit}
   `;
   return rows.map(mapRow);
 }
