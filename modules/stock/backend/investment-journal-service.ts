@@ -15,7 +15,7 @@ import {
 
 export { listDistilledInsights, type DistilledInsightView } from "./review-insights-service.ts";
 
-export const INVESTMENT_REVIEW_PROMPT_VERSION = "stock-investment-review-v5";
+export const INVESTMENT_REVIEW_PROMPT_VERSION = "stock-investment-review-v6";
 
 export interface DecisionLogInput {
   decisionKey: string;
@@ -355,6 +355,50 @@ export async function generateDailyInvestmentReview(opts: {
   }
 }
 
+function summarizeDecisionExecutionReceipt(decision: {
+  decision_type: string;
+  stock_name: string;
+  instrument: string | null;
+  execution_result_json: Record<string, unknown>;
+}): string | null {
+  const exec = decision.execution_result_json ?? {};
+  const label = decision.stock_name || decision.instrument || "未知标的";
+  const status = typeof exec.status === "string" ? exec.status : "";
+  const reason = typeof exec.reason === "string" ? exec.reason : "";
+
+  if (decision.decision_type === "HOLD_DECISION") {
+    if (status === "RETAINED" || reason === "PLAN_HOLD_RETAINED") {
+      const qty = typeof exec.quantity === "number" ? `${exec.quantity} 股` : "现有持仓";
+      const price = typeof exec.last_price === "number" ? `，盘中核验价 ${exec.last_price.toFixed(2)} 元` : "";
+      return `${label}：盘中已核验并按计划继续持有（留仓 ${qty}${price}），不产生买卖委托与成交回执属正常执行。`;
+    }
+    if (status === "OVERRIDDEN_BY_SELL") {
+      const filled = typeof exec.filled_quantity === "number" ? `（卖出成交 ${exec.filled_quantity} 股）` : "";
+      return `${label}：原持有计划已被当日卖出委托覆盖成交${filled}。`;
+    }
+    if (status === "NO_HELD_POSITION") {
+      return `${label}：盘中核验时当前账户无对应持仓。`;
+    }
+    if (Object.keys(exec).length === 0) {
+      return `${label}：盘中持仓核验回执尚未落盘，暂未核实执行状态。`;
+    }
+    return `${label}：已记录持有核验状态（${status || reason}）。`;
+  }
+
+  if (decision.decision_type === "BUY_DECISION" || decision.decision_type === "SELL_DECISION") {
+    if (status === "FILLED") {
+      const qty = typeof exec.filled_quantity === "number" ? ` ${exec.filled_quantity} 股` : "";
+      const avg = typeof exec.average_fill_price === "number" ? `，成交均价 ${exec.average_fill_price.toFixed(2)} 元` : "";
+      return `${label}：已成交${qty}${avg}。`;
+    }
+    if (Object.keys(exec).length === 0) {
+      return `${label}：决策回执尚未记录成交状态，需以当日成交样本为准核实。`;
+    }
+  }
+
+  return null;
+}
+
 async function generateInvestmentReview(reviewDate: string, opts: {
   attemptTag?: string;
   onlyIfIncomplete?: boolean;
@@ -493,7 +537,22 @@ async function generateInvestmentReview(reviewDate: string, opts: {
     marketText,
     `记录 ${dayDecisions.length} 条决策日志，其中明确风控拦截 ${dataSummary.riskBlocksCount} 条。日志条数不等于成交笔数。`,
   ].filter(Boolean).join("\n");
-  const sampledDecisions = dayDecisions.slice(0, 15);
+  const sampledDecisions = dayDecisions.slice(0, 15).map((d) => {
+    const receiptSummary = summarizeDecisionExecutionReceipt(d);
+    const { execution_result_json: _rawExec, ...rest } = d;
+    return {
+      ...rest,
+      execution_receipt: receiptSummary ?? (Object.keys(d.execution_result_json ?? {}).length > 0 ? "已记录执行结果" : "尚未落盘"),
+    };
+  });
+  const holdReceiptLines = dayDecisions
+    .filter((d) => d.decision_type === "HOLD_DECISION")
+    .map((d) => summarizeDecisionExecutionReceipt(d))
+    .filter((line): line is string => Boolean(line));
+  const hasRetainedHold = dayDecisions.some((d) =>
+    d.decision_type === "HOLD_DECISION"
+    && (d.execution_result_json?.status === "RETAINED" || d.execution_result_json?.reason === "PLAN_HOLD_RETAINED"),
+  );
 
   let modelUsed = "deterministic-review-v1";
   let headline = dataSummary.totalEquity === null
@@ -525,7 +584,7 @@ async function generateInvestmentReview(reviewDate: string, opts: {
 写作规则：
 - 标题、正文、心得和点评使用自然中文。内部变量、原始 JSON、枚举值、ID、代码块和空值占位符不得出现在读者文案。股票优先写简称，只有可能混淆时带一次证券代码。
 - 明确区别当日已实现与累计已实现、计划与成交、候选排名与持仓、结果与推测。累计收益不能归因于今天。无成交时复盘一项有记录的观望、延期或风控决定。无执行回执时只说明未核实，不能断言漏单或违反纪律。
-- 成交样本能证明买卖已发生。决策档案里的回执字段为空，只能说明尚未核实该计划与成交的对应关系。日志里的仓位和现金比例只作为原计划的记载，不代表收盘或成交后的实际比例。没有成交后快照时，不判定是否清仓、超卖、达到仓位目标或回补现金垫。
+- 区分买卖成交回执与持有续跟回执：若「当日持仓续跟与执行回执」已说明某只持仓盘中核验并按计划继续持有，则表示该持有计划已完成核验并按计划留仓，不产生买卖委托和成交记录属于正常执行，严禁写成「无回执」「持有回执为空」或「计划与成交的对应关系尚未核实」；只有执行回执显示尚未落盘且无对应成交记录时，才说明尚未核实执行结果。成交样本能证明买卖已发生，日志里的仓位和现金比例只作为原计划的记载，不代表收盘或成交后的实际比例。没有成交后快照时，不判定是否清仓、超卖、达到仓位目标或回补现金垫。
 - 正的已实现盈亏只证明卖价覆盖了成本及费用。卖后涨跌和排名变化单独陈述。缺少可比较的基准、时间窗口和持有对照时，禁用「躲过下跌」「避险成功」「卖飞」「规则验证通过」等定性。盘弱或排名下滑本身不能证明卖出有利，也不能作为调整仓位阈值的依据。
 - 账本的费用是成交记录中的买卖费用。滑点应另用执行基准价对照成交价估算，不能当成费用的组成项来拆。不能从累计盈亏推断交易频率过高，也不能用小样本写出通用买卖阈值。零笔平仓时不写胜率。
 - 缺资料时只交代它影响哪条结论、需要核对哪份记录。下一步是核对动作，未经验证的假设不得写成交易指令。少用套话，短段落内直接叙述事实和判断。
@@ -535,9 +594,13 @@ ${evidenceSummary}
 ${dailyEd?.lead_paragraph ?? ""}
 
 【当日成交样本】
-${dated.orders.length ? dated.orders.map((o) => `${o.stock} ${o.side === "BUY" ? "买入" : "卖出"} ${o.quantity} 股，成交均价 ${amount(o.price)}，本单费用 ${amount(o.fees)}。`).join("\n") : "无成交回执。"}
+${dated.orders.length
+  ? dated.orders.map((o) => `${o.stock} ${o.side === "BUY" ? "买入" : "卖出"} ${o.quantity} 股，成交均价 ${amount(o.price)}，本单费用 ${amount(o.fees)}。`).join("\n")
+  : hasRetainedHold
+    ? "当日无买卖委托成交（持仓续跟计划已按盘中核验留仓，不产生买卖成交属正常现象）。"
+    : "无成交回执。"}
 
-【当日已结算卖单样本】
+${holdReceiptLines.length ? `【当日持仓续跟与执行回执】\n${holdReceiptLines.join("\n")}\n\n` : ""}【当日已结算卖单样本】
 ${dated.trades.map((t) => `${t.stock} ${t.quantity} 股，毛盈亏 ${amount(t.gross)}，买卖费用 ${amount(t.fees)}，净盈亏 ${amount(t.net)}。`).join("\n")}
 
 【同日跟踪笔记】

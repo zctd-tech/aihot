@@ -78,18 +78,115 @@ export interface ChatJsonResult<T> {
   usage: Record<string, unknown> | null;
 }
 
-function extractJson(text: string): unknown {
+function tryParseJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return JSON.parse(escapeControlCharsInStrings(raw));
+  }
+}
+
+function isThinkingItem(value: unknown): boolean {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value) && (value as { key?: unknown }).key === "thinking");
+}
+
+function unwrapJsonValue(value: unknown, depth: number): unknown {
+  if (typeof value === "string" && depth < 2) {
+    return extractJson(value, depth + 1);
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 1) {
+      return unwrapJsonValue(value[0], depth);
+    }
+    const candidates = value.filter((item) => !isThinkingItem(item));
+    if (candidates.length === 1) {
+      return unwrapJsonValue(candidates[0], depth);
+    }
+    throw new ModelOutputError("Expected JSON object in model output, got array");
+  }
+  if (value && typeof value === "object") {
+    if (isThinkingItem(value)) {
+      throw new ModelOutputError("Model output contained only a thinking block");
+    }
+    return value;
+  }
+  throw new ModelOutputError("No JSON object in model output");
+}
+
+function findBalancedJsonObjects(text: string): string[] {
+  const objects: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}" && depth > 0) {
+      depth--;
+      if (depth === 0 && start !== -1) {
+        objects.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return objects;
+}
+
+export function extractJson(text: string, depth = 0): unknown {
   let t = text.trim();
-  const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(t);
-  if (fence) t = fence[1]!;
+  const fullFence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(t);
+  if (fullFence) t = fullFence[1]!.trim();
+
+  // Fast path: full text is already valid JSON (object, double-encoded string, or ["{...}"] wrapper).
+  if (t.startsWith("{") || t.startsWith("[") || t.startsWith('"')) {
+    try {
+      return unwrapJsonValue(tryParseJson(t), depth);
+    } catch (error) {
+      if (error instanceof ModelOutputError) throw error;
+    }
+  }
+
+  const inlineFence = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(t);
+  if (inlineFence) {
+    try {
+      return unwrapJsonValue(tryParseJson(inlineFence[1]!.trim()), depth);
+    } catch {
+      // Fall through to object extraction.
+    }
+  }
+
   const start = t.indexOf("{");
   const end = t.lastIndexOf("}");
-  if (start === -1 || end === -1) throw new ModelOutputError("No JSON object in model output");
+  if (start === -1 || end === -1 || end <= start) {
+    throw new ModelOutputError("No JSON object in model output");
+  }
   const body = t.slice(start, end + 1);
   try {
-    return JSON.parse(body);
+    return unwrapJsonValue(tryParseJson(body), depth);
   } catch {
-    return JSON.parse(escapeControlCharsInStrings(body));
+    const candidates = findBalancedJsonObjects(t);
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      try {
+        const parsed = tryParseJson(candidates[i]!);
+        if (!isThinkingItem(parsed)) return unwrapJsonValue(parsed, depth);
+      } catch {
+        // Try earlier candidate.
+      }
+    }
+    throw new SyntaxError("Failed to parse JSON object from model output");
   }
 }
 

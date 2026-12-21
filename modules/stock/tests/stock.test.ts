@@ -1928,6 +1928,72 @@ test("investment journal uses dated evidence and rejects internal fields in mode
   assert.equal(DailyReviewInsightsSchema.safeParse({ next_day_focus: ["核对 totalFees=null 的记录"] }).success, false);
 });
 
+test("investment journal summarizes HOLD_DECISION RETAINED receipts without raw enum leakage", async (t) => {
+  const date = "2026-10-14";
+  const planId = "plan_hold_journal_prompt";
+  await sql`DELETE FROM stock_investment_reviews WHERE review_date = ${date}::date`;
+  await sql`DELETE FROM stock_decision_logs WHERE plan_id = ${planId}`;
+  await recordDecisionLog({
+    decisionKey: `plan:${planId}:SH601800:HOLD`,
+    businessDate: date,
+    decisionType: "HOLD_DECISION",
+    planId,
+    instrument: "SH601800",
+    stockName: "中国交建",
+    sectorName: "建筑",
+    action: "HOLD",
+    modelUsed: "kimi-3 + decision-model",
+    reasoningMd: "未跌破证伪线继续持有",
+    riskVerdict: "ALLOW",
+    executionResult: {
+      status: "RETAINED",
+      reason: "PLAN_HOLD_RETAINED",
+      quantity: 5200,
+      last_price: 6.35,
+    },
+  });
+
+  const prompts: string[] = [];
+  const provider = await stub((_hit, req) => {
+    prompts.push(JSON.parse(req.body).messages.find((m: { role: string }) => m.role === "user").content);
+    const isInsights = prompts.at(-1)?.includes("【上一步已生成");
+    const response = isInsights
+      ? { lessons: [], distilled_insights: [], next_day_focus: ["继续观察证伪线"] }
+      : {
+          headline: "中国交建盘中核验留仓",
+          daily_review_md: "## 今天发生了什么\n中国交建盘中核验按计划继续持有。\n## 最值得复盘的决定\n未破证伪线维持留仓。",
+          insights_md: "持有计划已核验留仓时不产生买卖委托，核对留仓回执即可。",
+          decision_reflections: [{ decision_key: `plan:${planId}:SH601800:HOLD`, reflection: "盘中核验留仓，执行正常。" }],
+        };
+    return { choices: [{ message: { content: JSON.stringify(response) } }] };
+  });
+  const env = {
+    STOCK_REVIEW_MODEL: "default",
+    LLM_BASE_URL: `${provider.url}/v1`,
+    LLM_API_KEY: "test-hold-review-key",
+    LLM_MODEL: "test-hold-review-model",
+  };
+  const beforeEnv = Object.entries(env).map(([key]) => [key, process.env[key]] as const);
+  t.after(async () => {
+    for (const [key, value] of beforeEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await provider.close();
+    await sql`DELETE FROM stock_investment_reviews WHERE review_date = ${date}::date`;
+    await sql`DELETE FROM stock_decision_logs WHERE plan_id = ${planId}`;
+  });
+  Object.assign(process.env, env);
+  t.mock.property(config, "modelCallsEnabled", true);
+
+  const review = await generateDailyInvestmentReview({ reviewDate: date, attemptTag: "review-hold-retained" });
+  assert.equal(review.headline, "中国交建盘中核验留仓");
+  assert.match(prompts[0]!, /当日无买卖委托成交（持仓续跟计划已按盘中核验留仓/);
+  assert.match(prompts[0]!, /【当日持仓续跟与执行回执】/);
+  assert.match(prompts[0]!, /中国交建：盘中已核验并按计划继续持有（留仓 5200 股，盘中核验价 6.35 元）/);
+  assert.doesNotMatch(prompts[0]!, /PLAN_HOLD_RETAINED/);
+});
+
 test("valuation thresholds, yield inversion, ties, invalid data and historical cutoff", () => {
   assert.deepEqual([0, 20, 20.01, 49.99, 50, 79.99, 80, 100].map(band), [0, 0, 1, 1, 2, 2, 3, 3]);
   const counts = { below: 89, equal: 2, count: 100 };
