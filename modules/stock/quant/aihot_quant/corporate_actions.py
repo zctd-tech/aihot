@@ -180,8 +180,35 @@ def apply_paper_distributions(
 
 
 def sync_paper_distributions(db: QuantDatabase, account_key: str, today: date) -> set[str]:
-    instruments = [str(position["instrument"]) for position in db.fetch_positions(account_key)]
-    sh_sz_instruments = [instrument for instrument in instruments if instrument.startswith(("SH", "SZ"))]
+    held = [str(position["instrument"]) for position in db.fetch_positions(account_key)]
+    held_sh_sz = [instrument for instrument in held if instrument.startswith(("SH", "SZ"))]
+    candidates: set[str] = set(held_sh_sz)
+    # Include recently sold stocks (45d lookback covers the 40d ex_date window) and any unsettled
+    # corporate action so clearing a position between record_date and settlement never drops entitlements.
+    lookback = today - timedelta(days=45)
+    with db.connect() as conn:
+        recent_res = conn.execute(
+            """SELECT DISTINCT instrument FROM stock_order_attempts
+               WHERE account_key = %s AND status = 'FILLED' AND business_date >= %s""",
+            (account_key, lookback),
+        )
+        if hasattr(recent_res, "fetchall"):
+            for row in recent_res.fetchall():
+                inst = str(row["instrument"])
+                if inst.startswith(("SH", "SZ")):
+                    candidates.add(inst)
+        unsettled_res = conn.execute(
+            """SELECT DISTINCT instrument FROM stock_paper_corporate_actions
+               WHERE account_key = %s
+                 AND ((cash_amount > 0 AND NOT cash_credited) OR (bonus_quantity > 0 AND NOT shares_credited))""",
+            (account_key,),
+        )
+        if hasattr(unsettled_res, "fetchall"):
+            for row in unsettled_res.fetchall():
+                inst = str(row["instrument"])
+                if inst.startswith(("SH", "SZ")):
+                    candidates.add(inst)
+    sh_sz_instruments = sorted(candidates)
     distributions: dict[str, list[dict[str, str]]] = {}
     if sh_sz_instruments:
         try:
@@ -193,7 +220,7 @@ def sync_paper_distributions(db: QuantDatabase, account_key: str, today: date) -
         except (subprocess.SubprocessError, ValueError, IndexError) as error:
             LOGGER.warning("Could not confirm corporate actions: %s", type(error).__name__)
     pending = apply_paper_distributions(db, account_key, today, distributions)
-    return pending | (set(sh_sz_instruments) - distributions.keys())
+    return pending | (set(held_sh_sz) - distributions.keys())
 
 
 if __name__ == "__main__":

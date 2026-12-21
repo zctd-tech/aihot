@@ -492,8 +492,11 @@ async function buildMarketSignals(): Promise<MarketSignalsSnapshot> {
 function startRefresh(): Promise<MarketSignalsSnapshot> {
   const run = buildMarketSignals()
     .then((data) => {
-      snapshotCache = { at: Date.now(), data };
-      return data;
+      if (!data.degraded) {
+        snapshotCache = { at: Date.now(), data };
+        return data;
+      }
+      return snapshotCache?.data ?? data;
     })
     .finally(() => {
       if (snapshotInFlight === run) snapshotInFlight = null;

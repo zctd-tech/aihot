@@ -14,6 +14,9 @@ const EM_UA =
 
 const EM_MIN_INTERVAL_MS = 1_100;
 const EM_COOLDOWN_MS = 8 * 60 * 1000;
+const EM_TIMEOUT_COOLDOWN_MS = 60 * 1000;
+const EM_TIMEOUT_STREAK_LIMIT = 3;
+const EM_MAX_CACHE_ENTRIES = 500;
 
 interface CacheEntry {
   expiresAt: number;
@@ -23,6 +26,31 @@ interface CacheEntry {
 const cache = new Map<string, CacheEntry>();
 const inFlight = new Map<string, Promise<unknown>>();
 const hostCooldownUntil = new Map<string, number>();
+const hostTimeoutStreak = new Map<string, number>();
+
+function isTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: string }).name;
+  const msg = error instanceof Error ? error.message : String(error);
+  return name === "TimeoutError" || name === "AbortError" || /aborted|timed?\s*out/i.test(msg);
+}
+
+function setCacheEntry(key: string, value: unknown, ttlMs: number): void {
+  if (ttlMs <= 0) return;
+  const now = Date.now();
+  cache.delete(key);
+  if (cache.size >= EM_MAX_CACHE_ENTRIES) {
+    for (const [k, v] of cache) {
+      if (v.expiresAt <= now) cache.delete(k);
+    }
+    while (cache.size >= EM_MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+  cache.set(key, { expiresAt: now + ttlMs, value });
+}
 
 let queueTail: Promise<void> = Promise.resolve();
 let lastCallAt = 0;
@@ -117,10 +145,22 @@ async function emRequest<T>(url: string, opts: EmOptions, decode: (response: Res
         signal: AbortSignal.timeout(opts.timeoutMs ?? 8_000),
       });
     } catch (error) {
-      // 东财 WAF 常见表现：直接静默断开 TCP（other side closed / ECONNRESET），进入子域冷却
-      hostCooldownUntil.set(host, Date.now() + EM_COOLDOWN_MS);
+      if (isTimeoutError(error)) {
+        const streak = (hostTimeoutStreak.get(host) ?? 0) + 1;
+        hostTimeoutStreak.set(host, streak);
+        if (streak >= EM_TIMEOUT_STREAK_LIMIT) {
+          hostCooldownUntil.set(host, Date.now() + EM_TIMEOUT_COOLDOWN_MS);
+          hostTimeoutStreak.set(host, 0);
+        }
+      } else {
+        // 东财 WAF 常见表现：直接静默断开 TCP（other side closed / ECONNRESET），进入子域冷却
+        hostCooldownUntil.set(host, Date.now() + EM_COOLDOWN_MS);
+        hostTimeoutStreak.set(host, 0);
+      }
       throw error;
     }
+
+    hostTimeoutStreak.set(host, 0);
 
     if (res.status === 403) {
       hostCooldownUntil.set(host, Date.now() + EM_COOLDOWN_MS);
@@ -131,9 +171,7 @@ async function emRequest<T>(url: string, opts: EmOptions, decode: (response: Res
     }
 
     const data = await decode(res);
-    if (ttlMs > 0) {
-      cache.set(key, { expiresAt: Date.now() + ttlMs, value: data });
-    }
+    setCacheEntry(key, data, ttlMs);
     return data;
   }).finally(() => {
     inFlight.delete(key);

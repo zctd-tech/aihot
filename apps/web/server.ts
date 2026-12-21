@@ -54,18 +54,20 @@ class BadRequest extends Error {}
 
 /** Hashed build assets are immutable; anything else from the client build gets a short cache. */
 async function serveStatic(pathname: string, res: import("node:http").ServerResponse): Promise<boolean> {
-  if (pathname.includes("..") || pathname.endsWith("/")) return false;
+  if (pathname.endsWith("/")) return false;
   let decoded: string;
   try {
     decoded = decodeURIComponent(pathname);
   } catch {
     throw new BadRequest("malformed percent-encoding");
   }
-  const file = path.join(CLIENT_DIR, decoded);
-  if (!file.startsWith(CLIENT_DIR)) return false;
+  if (decoded.includes("\0") || decoded.includes("\\") || decoded.endsWith("/")) return false;
+  const file = path.resolve(CLIENT_DIR, "." + (decoded.startsWith("/") ? decoded : "/" + decoded));
+  const rel = path.relative(CLIENT_DIR, file);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
   const info = await stat(file).catch(() => null);
   if (!info?.isFile()) return false;
-  const immutable = pathname.startsWith("/assets/");
+  const immutable = decoded.startsWith("/assets/");
   res.writeHead(200, {
     "Content-Type": TYPES[path.extname(file)] ?? "application/octet-stream",
     "Content-Length": info.size,

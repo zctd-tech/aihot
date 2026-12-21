@@ -25,6 +25,7 @@ export async function notifyGeminiDeepSeekFallback(opts: {
   primaryModel?: string;
   success: boolean;
   errors: string[];
+  fallbackError?: string;
 }): Promise<void> {
   const script = process.env.AIHOT_WECHAT_ALERT_SCRIPT?.trim();
   if (!script) return;
@@ -67,6 +68,7 @@ export async function notifyGeminiDeepSeekFallback(opts: {
     `对象：${opts.subject}`,
     `DeepSeek 结果：${opts.success ? "调用成功" : "调用也未成功，请检查运行记录"}`,
     ...opts.errors.slice(0, 2).map(error => `${errorLabel}：${error.slice(0, 180)}`),
+    ...(opts.fallbackError ? [`DeepSeek：${opts.fallbackError.slice(0, 180)}`] : []),
     "",
     "30 分钟内同类降级不重复提醒。",
   ];

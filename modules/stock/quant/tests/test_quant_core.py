@@ -1084,6 +1084,55 @@ def test_sync_paper_distributions_skips_bse_positions(monkeypatch):
     assert not called
 
 
+def test_sync_paper_distributions_includes_recently_sold_and_unsettled(monkeypatch):
+    import json
+    from aihot_quant.corporate_actions import sync_paper_distributions
+
+    queried_args: list[str] = []
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class FakeDb:
+        def fetch_positions(self, _account_key: str):
+            return [{"instrument": "SH600001"}]
+
+        def connect(self):
+            class _Ctx:
+                def __enter__(self):
+                    class _Conn:
+                        def execute(self, query, _params=None):
+                            if "stock_order_attempts" in query:
+                                return FakeResult([{"instrument": "SZ000002"}])
+                            if "stock_paper_corporate_actions" in query:
+                                return FakeResult([{"instrument": "SH600003"}])
+                            return FakeResult([])
+
+                    return _Conn()
+
+                def __exit__(self, *_args):
+                    return False
+
+            return _Ctx()
+
+    def fake_run(cmd, **_kwargs):
+        queried_args.extend(cmd[4:])
+
+        class _Proc:
+            stdout = json.dumps({"SH600001": [], "SZ000002": [], "SH600003": []})
+
+        return _Proc()
+
+    monkeypatch.setattr("aihot_quant.corporate_actions.subprocess.run", fake_run)
+    monkeypatch.setattr("aihot_quant.corporate_actions.apply_paper_distributions", lambda *_a, **_k: set())
+    assert sync_paper_distributions(FakeDb(), "paper:default", date(2026, 12, 21)) == set()
+    assert sorted(queried_args) == ["SH600001", "SH600003", "SZ000002"]
+
+
 def test_finite_helper_prevents_nan_in_strict_json():
     import json
     from aihot_quant.models import _finite

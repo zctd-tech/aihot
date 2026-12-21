@@ -1,3 +1,4 @@
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import {
   MINDMESH_BASE_URL,
   normalizeIndieCategory,
@@ -177,7 +178,7 @@ export async function fetchMindmeshV1Items(
   });
   if (cursor) qs.set("cursor", cursor);
   const url = `${MINDMESH_BASE_URL}/api/v1/items?${qs.toString()}`;
-  const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  const res = await directFetch(url, { headers: HEADERS, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`MindMesh v1 items (${mode}) HTTP ${res.status}`);
   const data = (await res.json()) as {
     items?: unknown[];
@@ -199,7 +200,7 @@ export async function fetchMindmeshV1Items(
 
 export async function fetchMindmeshRssItems(mode: IndieFeedMode): Promise<IndieRawItem[]> {
   const feedPath = mode === "selected" ? "/feed/full.xml" : "/feed/all.xml";
-  const res = await fetch(`${MINDMESH_BASE_URL}${feedPath}`, {
+  const res = await directFetch(`${MINDMESH_BASE_URL}${feedPath}`, {
     headers: HEADERS,
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
@@ -232,7 +233,7 @@ export async function fetchMindmeshItemsWithFallback(
 }
 
 export async function fetchMindmeshHotTopics(): Promise<IndieHotRawItem[]> {
-  const res = await fetch(`${MINDMESH_BASE_URL}/api/v1/hot-topics`, {
+  const res = await directFetch(`${MINDMESH_BASE_URL}/api/v1/hot-topics`, {
     headers: HEADERS,
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
@@ -316,7 +317,7 @@ export async function fetchMindmeshReportIndex(
 ): Promise<Array<{ key: string; generatedAt: string }>> {
   const endpoint = kind === "daily" ? "dailies" : kind === "weekly" ? "weeklies" : "monthlies";
   const keyField = kind === "daily" ? "date" : kind === "weekly" ? "week" : "month";
-  const res = await fetch(`${MINDMESH_BASE_URL}/api/v1/${endpoint}?limit=${Math.max(1, Math.min(limit, 30))}`, {
+  const res = await directFetch(`${MINDMESH_BASE_URL}/api/v1/${endpoint}?limit=${Math.max(1, Math.min(limit, 30))}`, {
     headers: HEADERS,
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
@@ -337,7 +338,7 @@ export async function fetchMindmeshReportDetail(
 ): Promise<IndieReportRecord | null> {
   const endpoint = kind === "daily" ? "dailies" : kind === "weekly" ? "weeklies" : "monthlies";
   const keyField = kind === "daily" ? "date" : kind === "weekly" ? "week" : "month";
-  const res = await fetch(`${MINDMESH_BASE_URL}/api/v1/${endpoint}/${encodeURIComponent(key)}`, {
+  const res = await directFetch(`${MINDMESH_BASE_URL}/api/v1/${endpoint}/${encodeURIComponent(key)}`, {
     headers: HEADERS,
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });

@@ -1,4 +1,5 @@
 import { load } from "cheerio";
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { z } from "zod";
 import { addDays, beijingDate } from "@aihot/contracts/time";
 import { moduleSnapshot } from "@aihot/backend/publication/module-snapshot";
@@ -61,7 +62,7 @@ export async function studyMarket(calendar: Point[]) {
   const through = calendar.at(-1)!.date;
   const url = "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode=000300&startDate="
     + addDays(through, -680).replaceAll("-", "") + "&endDate=" + through.replaceAll("-", "");
-  const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  const res = await directFetch(url, { signal: AbortSignal.timeout(15000) });
   if (!res.ok) throw Error("中证指数 HTTP " + res.status);
   const rows = z.object({ data: z.array(z.object({
     indexCode: z.literal("000300"), tradeDate: z.string(), close: z.number().positive(), peg: z.number().nullable(),

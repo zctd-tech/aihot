@@ -38,7 +38,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       serializers: { err: logError, req: (req) => ({ method: req.method, path: req.url.split("?")[0] }) },
     },
     logController: logs,
-    trustProxy: true,
+    trustProxy: process.env.TRUST_PROXY === "true" ? ["loopback", "linklocal", "uniquelocal"] : false,
     genReqId: () => randomUUID(),
     bodyLimit: 10 * 1024 * 1024,
     routerOptions: { ignoreTrailingSlash: false, maxParamLength: 300 },

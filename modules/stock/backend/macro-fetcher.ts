@@ -257,12 +257,72 @@ async function fetchMacroCalendar(today: string): Promise<MacroCalendarEvent[]> 
   }
 }
 
+function extractOle2WorkbookStream(file: Buffer): Buffer | null {
+  if (file.length < 512) return null;
+  const isOle2 = file[0] === 0xd0 && file[1] === 0xcf && file[2] === 0x11 && file[3] === 0xe0
+    && file[4] === 0xa1 && file[5] === 0xb1 && file[6] === 0x1a && file[7] === 0xe1;
+  if (!isOle2) return null;
+  const sectorShift = file.readUInt16LE(30);
+  if (sectorShift < 9 || sectorShift > 12) return null;
+  const sectorSize = 1 << sectorShift;
+  const fatCount = file.readUInt32LE(44);
+  const firstDirSector = file.readUInt32LE(48);
+  const miniCutoff = file.readUInt32LE(56);
+  const ENDOFCHAIN = 0xfffffffe;
+  const FREESECT = 0xffffffff;
+  const sectorOffset = (sec: number) => (sec + 1) * sectorSize;
+  const readSector = (sec: number): Buffer | null => {
+    const off = sectorOffset(sec);
+    return off >= 512 && off + sectorSize <= file.length ? file.subarray(off, off + sectorSize) : null;
+  };
+  const fat: number[] = [];
+  for (let i = 0; i < Math.min(fatCount, 109); i++) {
+    const sec = file.readUInt32LE(76 + i * 4);
+    if (sec === FREESECT || sec === ENDOFCHAIN) break;
+    const chunk = readSector(sec);
+    if (!chunk) return null;
+    for (let j = 0; j + 4 <= chunk.length; j += 4) fat.push(chunk.readUInt32LE(j));
+  }
+  const readChain = (startSec: number, maxLen?: number): Buffer | null => {
+    const chunks: Buffer[] = [];
+    const seen = new Set<number>();
+    let sec = startSec;
+    let total = 0;
+    while (sec !== ENDOFCHAIN && sec !== FREESECT && !seen.has(sec)) {
+      seen.add(sec);
+      const chunk = readSector(sec);
+      if (!chunk) return null;
+      chunks.push(chunk);
+      total += chunk.length;
+      if (maxLen !== undefined && total >= maxLen) break;
+      sec = fat[sec] ?? ENDOFCHAIN;
+    }
+    const merged = Buffer.concat(chunks);
+    return maxLen !== undefined ? merged.subarray(0, maxLen) : merged;
+  };
+  const dirBuf = readChain(firstDirSector);
+  if (!dirBuf) return null;
+  for (let off = 0; off + 128 <= dirBuf.length; off += 128) {
+    const nameLen = dirBuf.readUInt16LE(off + 64);
+    if (nameLen < 2 || nameLen > 64) continue;
+    const name = dirBuf.subarray(off, off + nameLen - 2).toString("utf16le").toLowerCase();
+    if (name === "workbook" || name === "book") {
+      const startSec = dirBuf.readUInt32LE(off + 116);
+      const size = dirBuf.readUInt32LE(off + 120);
+      if (size >= miniCutoff) return readChain(startSec, size);
+      return null;
+    }
+  }
+  return null;
+}
+
 /**
  * 零依赖 BIFF8 .xls 轻量解析器：专用于中证官网 8KB 左右的 `indicator.xls` 估值文件。
- * 完整支持 SST（含 CONTINUE 续块与 UTF-16LE/Latin1 编码）、LABELSST、NUMBER、RK、MULRK 记录。
+ * 优先按 OLE2 FAT 重建 Workbook 流；完整支持 SST（含 CONTINUE 续块与 UTF-16LE/Latin1 编码）、LABELSST、NUMBER、RK、MULRK 记录。
  */
 export function parseCsiIndicatorXls(raw: Uint8Array, expectedCode: string, fallbackName: string): CsiIndexValuationItem | null {
-  const buf = Buffer.from(raw);
+  const fileBuf = Buffer.from(raw);
+  const buf = extractOle2WorkbookStream(fileBuf) ?? fileBuf;
   // 1. 定位 BIFF8 Workbook BOF（0x0809, len=0x0010, vers=0x0600）
   let pos = -1;
   for (let i = 0; i + 8 <= buf.length; i++) {
@@ -472,7 +532,9 @@ async function loadSlowMacro(today: string): Promise<SlowMacroCache> {
         lpr: lpr ?? slowCache?.lpr ?? null,
         csiValuations: csiValuations.length > 0 ? csiValuations : (slowCache?.csiValuations ?? []),
       };
-      slowCache = next;
+      if (next.yieldCurve || next.lpr || next.csiValuations.length > 0) {
+        slowCache = next;
+      }
       return next;
     })().finally(() => {
       slowInFlight = null;

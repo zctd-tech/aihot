@@ -21,11 +21,27 @@ export function authorized(req: FastifyRequest): boolean {
 /** Pushes per client and minute (INGEST_RATE_LIMIT); 0 leaves the limit to a proxy in front. */
 const RATE_LIMIT = Math.max(0, Math.floor(Number(process.env.INGEST_RATE_LIMIT) || 0));
 const windows = new Map<string, number[]>();
+const MAX_RATE_KEYS = 5000;
 function limited(key: string, perMinute: number): boolean {
   const now = Date.now();
+  if (windows.size >= MAX_RATE_KEYS) {
+    for (const [k, entries] of windows) {
+      if (!entries.length || now - entries[entries.length - 1]! >= 60_000) windows.delete(k);
+    }
+    while (windows.size >= MAX_RATE_KEYS) {
+      const oldest = windows.keys().next().value;
+      if (oldest === undefined) break;
+      windows.delete(oldest);
+    }
+  }
   const list = (windows.get(key) ?? []).filter((t) => now - t < 60_000);
-  if (list.length >= perMinute) return true;
+  if (list.length >= perMinute) {
+    windows.delete(key);
+    windows.set(key, list);
+    return true;
+  }
   list.push(now);
+  windows.delete(key);
   windows.set(key, list);
   return false;
 }

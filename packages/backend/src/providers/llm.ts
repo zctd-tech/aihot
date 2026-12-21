@@ -275,12 +275,27 @@ async function notifyChain(
   opts: { purpose: string; subject: string; primaryService: string; primaryModel?: string },
   success: boolean,
   errors: string[],
+  fallbackError?: string,
 ) {
   try {
-    await notifyGeminiDeepSeekFallback({ ...opts, success, errors });
+    await notifyGeminiDeepSeekFallback({ ...opts, success, errors, fallbackError });
   } catch (error) {
     console.warn(`[model/failover] notification state failed: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+function chainExhaustedError(subject: string, errors: string[], lastError: unknown): Error {
+  const detail = errors.join(" | ").slice(0, 600);
+  const msg = `No usable model in fallback chain for ${subject}${detail ? `: ${detail}` : ""}`;
+  if (lastError instanceof ModelOutputError) return new ModelOutputError(msg, lastError.receiptId);
+  if (lastError instanceof ProviderRejectedError) {
+    return new ProviderRejectedError(msg, lastError.status, lastError.retryable, lastError.accessRefused);
+  }
+  if (lastError instanceof BudgetExceededError) {
+    return new BudgetExceededError(lastError.service, "fallback-chain", lastError.retryAfterSeconds);
+  }
+  if (lastError instanceof ModelUnavailableError) return new ModelUnavailableError(msg);
+  return new Error(msg, lastError instanceof Error ? { cause: lastError } : undefined);
 }
 
 async function chatChain<S extends z.ZodType>(opts: ChatJsonOptions<S>, fallbacks: string[]): Promise<ChatJsonResult<z.infer<S>>> {
@@ -296,12 +311,14 @@ async function chatChain<S extends z.ZodType>(opts: ChatJsonOptions<S>, fallback
   }
 
   const errors: string[] = [];
+  let lastError: unknown = null;
   let unknownCount = 0;
   try {
     return await chatOnce(opts, true);
   } catch (error) {
     if (!chainContinues(primary, error)) throw error;
     if (failureKind(error) === "unknown") unknownCount++;
+    lastError = error;
     errors.push(error instanceof Error ? error.message : String(error));
   }
 
@@ -314,8 +331,9 @@ async function chatChain<S extends z.ZodType>(opts: ChatJsonOptions<S>, fallback
       }
       return result;
     } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
       if (spec.service === "deepseek") {
-        await notifyChain({ ...opts, primaryService: primary.service, primaryModel: primary.model }, false, errors);
+        await notifyChain({ ...opts, primaryService: primary.service, primaryModel: primary.model }, false, errors, errMsg);
       }
       // A second unknown outcome may be billed too: do not buy another provider after it.
       if (failureKind(error) === "unknown") {
@@ -323,10 +341,11 @@ async function chatChain<S extends z.ZodType>(opts: ChatJsonOptions<S>, fallback
         if (unknownCount > 1) throw error;
       }
       if (!chainContinues(spec, error)) throw error;
-      errors.push(error instanceof Error ? error.message : String(error));
+      lastError = error;
+      errors.push(`${spec.key}: ${errMsg}`);
     }
   }
-  throw new Error(`No usable model in fallback chain for ${opts.subject}`);
+  throw chainExhaustedError(opts.subject, errors, lastError);
 }
 
 export async function chatJson<S extends z.ZodType>(opts: ChatJsonOptions<S>): Promise<ChatJsonResult<z.infer<S>>> {
@@ -413,8 +432,13 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, circuit =
         assertAccepted(spec.service, res.status, text);
       } catch (error) {
         const failure = isConnectFailure(error) ? new ProviderRejectedError(`connect failed: ${String(error)}`, null, true) : error;
-        // A refusal is the provider answering; any other failure counts against its availability.
-        if (circuit) await recordModelHealth(spec.service, permit!, failureKind(failure) !== "refused");
+        // Auth/billing/missing-model refusals (401/402/403/404) are not evidence of provider recovery.
+        const isConfigRefusal = failure instanceof ProviderRejectedError
+          && (failure.accessRefused || [401, 402, 403, 404].includes(failure.status ?? 0));
+        if (circuit) {
+          const health: boolean | "ignore" = isConfigRefusal ? "ignore" : failureKind(failure) !== "refused";
+          await recordModelHealth(spec.service, permit!, health);
+        }
         throw failure;
       }
       if (circuit) await recordModelHealth(spec.service, permit!, false);

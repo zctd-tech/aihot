@@ -30,18 +30,34 @@ const secure = (req: FastifyRequest) => req.protocol === "https";
  * Password attempts: at most 10 per client address and 50 in all per 15 minutes. The overall cap holds
  * even when a client forges its address; with a 12+ character password that is far too slow to guess.
  */
-const attempts = new Map<string, number[]>();
-function over(key: string, limit: number, now: number): boolean {
-  const recent = (attempts.get(key) ?? []).filter((t) => now - t < 15 * 60_000);
+const ATTEMPT_WINDOW_MS = 15 * 60_000;
+const ipAttempts = new Map<string, number[]>();
+let globalAttempts: number[] = [];
+function overIp(key: string, limit: number, now: number): boolean {
+  const recent = (ipAttempts.get(key) ?? []).filter((t) => now - t < ATTEMPT_WINDOW_MS);
   recent.push(now);
-  attempts.set(key, recent);
+  ipAttempts.delete(key);
+  ipAttempts.set(key, recent);
   return recent.length > limit;
+}
+function pruneIpAttempts(now: number): void {
+  if (ipAttempts.size <= 5000) return;
+  for (const [k, list] of ipAttempts) {
+    if (!list.length || now - list[list.length - 1]! >= ATTEMPT_WINDOW_MS) ipAttempts.delete(k);
+  }
+  while (ipAttempts.size > 5000) {
+    const oldest = ipAttempts.keys().next().value;
+    if (oldest === undefined) break;
+    ipAttempts.delete(oldest);
+  }
 }
 function tooManyAttempts(ip: string): boolean {
   const now = Date.now();
-  if (attempts.size > 5000) attempts.clear();
-  const perClient = over(`ip:${ip}`, 10, now);
-  return over("all", 50, now) || perClient;
+  pruneIpAttempts(now);
+  const perClient = overIp(`ip:${ip}`, 10, now);
+  globalAttempts = globalAttempts.filter((t) => now - t < ATTEMPT_WINDOW_MS);
+  globalAttempts.push(now);
+  return globalAttempts.length > 50 || perClient;
 }
 
 const loginPage = (returnTo: string, error?: string) => `/admin/login?${new URLSearchParams({ return: safeReturn(returnTo), ...(error ? { error } : {}) })}`;

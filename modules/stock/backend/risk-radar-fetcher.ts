@@ -618,8 +618,9 @@ export async function fetchRiskRadar(opts: { waitForFresh?: boolean } = {}): Pro
   if (!radarInFlight) {
     radarInFlight = buildRiskRadarSnapshot()
       .then((data) => {
-        if (!data.degraded || !radarCache) {
+        if (!data.degraded) {
           radarCache = { at: Date.now(), data };
+          return data;
         }
         return radarCache ? radarCache.data : data;
       })

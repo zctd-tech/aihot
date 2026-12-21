@@ -260,10 +260,12 @@ export function registerStockRoutes(app: FastifyInstance): void {
     const q = req.query as Record<string, string | undefined>;
     const limit = q.limit ? Number(q.limit) : 50;
     const cursor = q.cursor ? Number(q.cursor) : undefined;
+    const cursorId = q.cursorId ? Number(q.cursorId) : undefined;
     const [items, sync] = await Promise.all([
       listTelegraphs({
         limit: Number.isFinite(limit) ? limit : 50,
         cursor: cursor && Number.isFinite(cursor) ? cursor : undefined,
+        cursorId: cursorId && Number.isFinite(cursorId) ? cursorId : undefined,
         level: parseLevel(q.level),
       }),
       getClsSyncHealth(),

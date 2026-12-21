@@ -9,13 +9,26 @@ import {
   basket, basisRate, distributionOf, shareChanges, volumeRatio, type Derivative, type Point, type StockRow,
 } from "./funds-model.ts";
 
-async function get(url: string, ref?: string) {
-  const response = await directFetch(url, {
-    headers: { Referer: ref ?? new URL(url).origin + "/", "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36" },
-    signal: AbortSignal.timeout(12000),
-  });
-  if (!response.ok) throw Error(new URL(url).host + " HTTP " + response.status);
-  return response;
+const RETRYABLE_STATUS = new Set([429, 500, 501, 502, 503, 504]);
+
+async function get(url: string, ref?: string, retries = 2) {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (attempt > 0) await wait(attempt * 600);
+    try {
+      const response = await directFetch(url, {
+        headers: { Referer: ref ?? new URL(url).origin + "/", "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36" },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (response.ok) return response;
+      lastError = Error(new URL(url).host + " HTTP " + response.status);
+      if (!RETRYABLE_STATUS.has(response.status)) throw lastError;
+    } catch (error) {
+      if (error === lastError) throw error;
+      lastError = error;
+    }
+  }
+  throw lastError;
 }
 
 function numeric(x: unknown) {
@@ -25,7 +38,7 @@ function numeric(x: unknown) {
   return Number(x);
 }
 
-export async function indexDays(code: string, n: number, through: string) {
+async function tencentIndexDays(code: string, n: number, through: string) {
   const url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=" + code + ",day,,," + n + ",qfq";
   const raw = (await (await get(url)).json() as { data: Record<string, { day: string[][] }> }).data[code].day;
   const rows = raw.filter(r => r[0] <= through).map(r => ({
@@ -35,10 +48,40 @@ export async function indexDays(code: string, n: number, through: string) {
   return rows;
 }
 
+async function sinaIndexDays(code: string, n: number, through: string) {
+  const url = "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol="
+    + code + "&scale=240&ma=no&datalen=" + Math.max(n, 10);
+  const raw = await (await get(url, sina)).json() as Array<{ day: string; close: string; volume: string }>;
+  const rows = raw.filter(r => r.day <= through).map(r => ({
+    date: z.iso.date().parse(r.day), close: numeric(r.close), volume: numeric(r.volume),
+  }));
+  if (rows.length < 6 || rows.some((r, i) => r.close <= 0 || (i > 0 && r.date <= rows[i-1].date))) throw Error("指数日线不完整");
+  return rows;
+}
+
+export async function indexDays(code: string, n: number, through: string) {
+  try {
+    return await tencentIndexDays(code, n, through);
+  } catch (err) {
+    if (/^(sh|sz)\d{6}$/.test(code)) {
+      return await sinaIndexDays(code, n, through);
+    }
+    throw err;
+  }
+}
+
 export async function indexVolume(days: Point[]) {
   const date = days.at(-1)!.date;
-  const sh = await indexDays("sh000001", 10, date);
-  const sz = await indexDays("sz399001", 10, date);
+  let sh: Array<{ date: string; close: number; volume: number }>;
+  let sz: Array<{ date: string; close: number; volume: number }>;
+  try {
+    sh = await tencentIndexDays("sh000001", 10, date);
+    sz = await tencentIndexDays("sz399001", 10, date);
+  } catch {
+    // Keep both exchanges on the same source so volume units (shares vs lots) match.
+    sh = await sinaIndexDays("sh000001", 10, date);
+    sz = await sinaIndexDays("sz399001", 10, date);
+  }
   const volumes = days.slice(-6).map(d => [sh, sz].reduce((sum, arr) => sum + (arr.find(b => b.date === d.date)?.volume ?? NaN), 0));
   const ratio = volumeRatio(volumes);
   if (!ratio) throw Error("成交量日期不齐");
@@ -228,8 +271,15 @@ export async function derivative({date, close: spot}: Point): Promise<Derivative
     const third = addDays(mid, (5 - new Date(mid).getUTCDay() + 7) % 7);
     for (let i = 0; i < 15; i++) {
       const expiry = addDays(third, i);
-      const open = await isConfirmedTradingDay(expiry);
-      if (open === null) throw Error("无法验证交割日");
+      let open = await isConfirmedTradingDay(expiry);
+      if (open === null) {
+        // SZSE may not publish next year's holiday calendar until late December; for future
+        // contract expiries, fall back to weekday check (3rd Fridays never hit 01-01/05-01/10-01).
+        if (expiry <= date) throw Error("无法验证交割日");
+        const day = new Date(expiry + "T00:00:00Z").getUTCDay();
+        open = day !== 0 && day !== 6 && !expiry.endsWith("-01-01");
+        console.warn("[stock/funds] szse calendar missing for future expiry, using weekday fallback:", expiry);
+      }
       if (!open) continue;
       const rate = basisRate(spot, close, date, expiry);
       if (rate) return { date, calls, puts, pcr: calls ? puts / calls : null, symbol, spot, close, expiry, ...rate };

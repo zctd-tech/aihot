@@ -143,7 +143,9 @@ export async function refreshEventPrices(sessions: Point[]) {
         });
         fresh ??= await sinaClose(symbol, through).catch(() => null);
       }
-      if (fresh && (!name || name === fresh.name)) {
+      if (fresh) {
+        // Ticker codes are already verified by decodeHistory/decodeCloses/reconcileCandles,
+        // so accept stock renames (e.g. ST / *ST transitions) instead of freezing history.
         name = fresh.name;
         for (const d of days) {
           const next = fresh.bars[d];

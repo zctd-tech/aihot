@@ -186,6 +186,13 @@ export const stockServerModule = defineServerModule({
       run: () => refreshFunds(),
     },
     {
+      name: "stock.funds-late",
+      cron: "35 22 * * *",
+      missed: "skip",
+      when: collecting,
+      run: () => refreshFunds(),
+    },
+    {
       name: "stock.valuation-broadcast",
       cron: "28 7,21,22 * * *",
       missed: "once",

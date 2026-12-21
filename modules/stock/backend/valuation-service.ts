@@ -1,4 +1,5 @@
 import { setTimeout as pause } from "node:timers/promises";
+import { directFetch } from "@aihot/backend/lib/direct-fetch";
 import { load } from "cheerio";
 import { z } from "zod";
 import { addDays, beijingDate } from "@aihot/contracts/time";
@@ -59,7 +60,7 @@ function reading(points: Point[], metric: Metric, asOf: string): Reading | null 
 }
 
 async function get(url: string, body?: URLSearchParams) {
-  const res = await fetch(url, { method: body ? "POST" : "GET", body, signal: AbortSignal.timeout(15000) });
+  const res = await directFetch(url, { method: body ? "POST" : "GET", body, signal: AbortSignal.timeout(15000) });
   if (!res.ok) throw new Error(new URL(url).hostname + " HTTP " + res.status);
   return res;
 }

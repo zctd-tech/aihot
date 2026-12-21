@@ -92,7 +92,10 @@ export function parseSseTimeText(raw: string, nowMs = Date.now()): string {
   }
   const md = text.match(/^(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})$/);
   if (md) {
-    return `${today.slice(0, 4)}-${pad(Number(md[1]))}-${pad(Number(md[2]))} ${pad(Number(md[3]))}:${md[4]}`;
+    const year = Number(today.slice(0, 4));
+    const mmdd = `${pad(Number(md[1]))}-${pad(Number(md[2]))}`;
+    const resolvedYear = `${year}-${mmdd}` > addDays(today, 1) ? year - 1 : year;
+    return `${resolvedYear}-${mmdd} ${pad(Number(md[3]))}:${md[4]}`;
   }
   const ago = text.match(/^(\d+)\s*(秒|分钟|小时|天)前$/);
   if (ago) {
@@ -617,8 +620,9 @@ export async function fetchSentimentWave(opts: { waitForFresh?: boolean } = {}):
   if (!waveInFlight) {
     waveInFlight = buildSentimentWaveSnapshot()
       .then((data) => {
-        if (!data.degraded || !waveCache) {
+        if (!data.degraded) {
           waveCache = { at: Date.now(), data };
+          return data;
         }
         return waveCache ? waveCache.data : data;
       })

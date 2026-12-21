@@ -58,6 +58,7 @@ interface DbHotSnapshotRow {
   synced_at: Date | string;
 }
 
+const HEALTH_KEY = "indie.sync.health";
 let consecutiveFailures = 0;
 let lastSuccessAt: string | null = null;
 let lastError: string | null = null;
@@ -79,18 +80,41 @@ function parseJsonCol<T>(raw: T | string, fallback: T): T {
   return (raw ?? fallback) as T;
 }
 
-function recordSuccess(atIso = new Date().toISOString()): void {
+async function persistHealth(): Promise<void> {
+  const payload = { consecutiveFailures, lastSuccessAt, lastError };
+  await sql`
+    INSERT INTO settings (key, value, updated_by)
+    VALUES (${HEALTH_KEY}, ${sql.json(payload as never)}, 'indie.sync')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'indie.sync'
+  `.catch(() => {});
+}
+
+async function recordSuccess(atIso = new Date().toISOString()): Promise<void> {
   consecutiveFailures = 0;
   lastSuccessAt = atIso;
   lastError = null;
+  await persistHealth();
 }
 
-function recordFailure(error: unknown): void {
+async function recordFailure(error: unknown): Promise<void> {
   consecutiveFailures += 1;
   lastError = error instanceof Error ? error.message : String(error);
+  await persistHealth();
 }
 
 export async function getIndieSyncHealth(): Promise<IndieSyncHealth> {
+  try {
+    const [row] = await sql<{ value: { consecutiveFailures?: number; lastSuccessAt?: string | null; lastError?: string | null } }[]>`
+      SELECT value FROM settings WHERE key = ${HEALTH_KEY}
+    `;
+    if (row?.value) {
+      consecutiveFailures = Number(row.value.consecutiveFailures ?? 0);
+      lastSuccessAt = row.value.lastSuccessAt ?? null;
+      lastError = row.value.lastError ?? null;
+    }
+  } catch {
+    // 兼容未建表或单测场景
+  }
   if (!lastSuccessAt) {
     const [latest] = await sql<{ latest: Date | null }[]>`SELECT max(synced_at) AS latest FROM indie_items`;
     if (latest?.latest) lastSuccessAt = latest.latest.toISOString();
@@ -263,21 +287,39 @@ export async function syncIndieFeeds(): Promise<{ upsertedItems: number; hotCoun
     try {
       const [cntRow] = await sql<{ cnt: string }[]>`SELECT count(*)::text AS cnt FROM indie_items`;
       const isInitial = Number(cntRow?.cnt ?? "0") === 0;
-      const [selectedRes, allRes, hotRes] = await Promise.all([
+      const [selectedSettled, allSettled, hotSettled] = await Promise.allSettled([
         fetchMindmeshItemsWithFallback("selected", isInitial ? 3 : 1),
         fetchMindmeshItemsWithFallback("all", 1),
-        fetchMindmeshHotTopics().catch(() => null),
+        fetchMindmeshHotTopics(),
       ]);
-      const upsertedItems = await upsertIndieItems([...selectedRes.items, ...allRes.items]);
-      let hotCount = 0;
-      if (hotRes) {
-        await saveIndieHotSnapshot(hotRes);
-        hotCount = hotRes.length;
+      const combined: IndieRawItem[] = [];
+      let succeededFeeds = 0;
+      const feedErrors: string[] = [];
+      if (selectedSettled.status === "fulfilled") {
+        combined.push(...selectedSettled.value.items);
+        succeededFeeds += 1;
+      } else {
+        feedErrors.push(`selected: ${String(selectedSettled.reason)}`);
       }
-      recordSuccess();
+      if (allSettled.status === "fulfilled") {
+        combined.push(...allSettled.value.items);
+        succeededFeeds += 1;
+      } else {
+        feedErrors.push(`all: ${String(allSettled.reason)}`);
+      }
+      if (succeededFeeds === 0) {
+        throw new Error(`MindMesh feeds sync failed: ${feedErrors.join("; ")}`);
+      }
+      const upsertedItems = await upsertIndieItems(combined);
+      let hotCount = 0;
+      if (hotSettled.status === "fulfilled") {
+        await saveIndieHotSnapshot(hotSettled.value);
+        hotCount = hotSettled.value.length;
+      }
+      await recordSuccess();
       return { upsertedItems, hotCount };
     } catch (error) {
-      recordFailure(error);
+      await recordFailure(error);
       throw error;
     } finally {
       feedSyncInFlight = null;
@@ -323,10 +365,13 @@ export async function syncIndieReports(maxBackfillDailies = 5): Promise<{ synced
         }
       }
 
-      recordSuccess();
+      if (syncedReports === 0) {
+        throw new Error("MindMesh reports sync failed: all report sources returned empty");
+      }
+      await recordSuccess();
       return { syncedReports };
     } catch (error) {
-      recordFailure(error);
+      await recordFailure(error);
       throw error;
     } finally {
       reportSyncInFlight = null;

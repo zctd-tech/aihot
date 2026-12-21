@@ -38,8 +38,8 @@ export async function enterModelCircuit(tx: Db, service: string, timeoutMs: numb
   return { probe: state.probe };
 }
 
-/** Only actual HTTP attempts report health. Cached answers and local refusals cannot restore it. */
-export async function recordModelHealth(service: string, permit: CircuitPermit, unavailable: boolean): Promise<void> {
+/** Only actual HTTP attempts report health. Cached answers and local/auth/config refusals cannot restore it. */
+export async function recordModelHealth(service: string, permit: CircuitPermit, unavailable: boolean | "ignore"): Promise<void> {
   await sql.begin(async tx => {
     const key = keyOf(service);
     const [row] = await tx<{ value: ModelCircuit }[]>`SELECT value FROM settings WHERE key = ${key} FOR UPDATE`;
@@ -47,6 +47,15 @@ export async function recordModelHealth(service: string, permit: CircuitPermit, 
     // A call admitted before opening, or a probe whose lease was replaced, cannot close the circuit.
     if (state.openUntil && (!permit.probe || state.probe !== permit.probe)) return;
     if (!state.openUntil && permit.probe) return;
+    if (unavailable === "ignore") {
+      // Release the probe lease without closing the circuit or resetting the failure count.
+      if (permit.probe && state.probe === permit.probe) {
+        state.probe = null;
+        state.probeUntil = 0;
+        await tx`UPDATE settings SET value = ${tx.json(state)}, updated_at = now() WHERE key = ${key}`;
+      }
+      return;
+    }
     if (!unavailable) {
       if (state.failures || state.openUntil) await tx`UPDATE settings SET value = ${tx.json(closed())}, updated_at = now() WHERE key = ${key}`;
       return;

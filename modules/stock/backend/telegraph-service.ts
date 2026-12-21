@@ -191,8 +191,10 @@ export async function saveTelegraphs(
 /** 单次增量抓取（保留最近窗口内修订与后置标红，includeRed=true 时并拉取加红流以捕获晚于全量窗口的 A/B 升级）。 */
 export async function pollClsOnce(
   opts: { includeRed?: boolean } = {},
-): Promise<{ fetched: number; inserted: number; updated: number; queued: number; complete: boolean }> {
-  if (Date.now() < lastBackoffUntil) return { fetched: 0, inserted: 0, updated: 0, queued: 0, complete: false };
+): Promise<{ fetched: number; inserted: number; updated: number; queued: number; complete: boolean; backedOff?: boolean }> {
+  if (Date.now() < lastBackoffUntil) {
+    return { fetched: 0, inserted: 0, updated: 0, queued: 0, complete: false, backedOff: true };
+  }
 
   const [latest] = await sql<{ max_ctime: string | null }[]>`SELECT max(ctime) AS max_ctime FROM stock_telegraphs`;
   const maxCtime = latest?.max_ctime ? Number(latest.max_ctime) : null;
@@ -242,6 +244,10 @@ export async function pollClsMinuteWindow() {
     if (shutdownSignal.signal.aborted) break;
     try {
       const r = await pollClsOnce({ includeRed: i === 0 });
+      if (r.backedOff) {
+        lastErr = new Error(lastPollError ?? `CLS poll backing off until ${new Date(lastBackoffUntil).toISOString()}`);
+        break;
+      }
       rounds++;
       succeeded++;
       if (r.complete) complete++;
@@ -387,10 +393,13 @@ export async function streamAnalyzeTelegraph(
   }
 }
 
-export async function listTelegraphs(opts: { limit?: number; cursor?: number; level?: TelegraphLevel } = {}): Promise<TelegraphRow[]> {
+export async function listTelegraphs(opts: { limit?: number; cursor?: number; cursorId?: number; level?: TelegraphLevel } = {}): Promise<TelegraphRow[]> {
   const limit = Math.max(1, Math.min(opts.limit !== undefined && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 50, 200));
   const cursor = opts.cursor !== undefined && Number.isFinite(opts.cursor) && Math.trunc(opts.cursor) > 0 && Math.abs(Math.trunc(opts.cursor)) <= Number.MAX_SAFE_INTEGER
     ? Math.trunc(opts.cursor)
+    : null;
+  const cursorId = opts.cursorId !== undefined && Number.isFinite(opts.cursorId) && Math.trunc(opts.cursorId) > 0 && Math.abs(Math.trunc(opts.cursorId)) <= Number.MAX_SAFE_INTEGER
+    ? Math.trunc(opts.cursorId)
     : null;
   const rows = await sql<{
     id: string;
@@ -407,7 +416,11 @@ export async function listTelegraphs(opts: { limit?: number; cursor?: number; le
     SELECT id, ctime, level, title, content, ai_status, ai_summary, ai_analysis, ai_error, ai_updated_at
     FROM stock_telegraphs
     WHERE (${opts.level ?? null}::text IS NULL OR level = ${opts.level ?? null})
-      AND (${cursor}::bigint IS NULL OR ctime < ${cursor})
+      AND (
+        ${cursor}::bigint IS NULL
+        OR (${cursorId}::bigint IS NOT NULL AND (ctime < ${cursor} OR (ctime = ${cursor} AND id < ${cursorId})))
+        OR (${cursorId}::bigint IS NULL AND ctime < ${cursor})
+      )
     ORDER BY ctime DESC, id DESC
     LIMIT ${limit}
   `;

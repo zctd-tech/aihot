@@ -389,18 +389,21 @@ export async function fetchStockFundamental(
   const code = normSixDigit(rawCode);
   if (!code) return null;
 
-  const cached = fundamentalCache.get(code);
-  if (cached && Date.now() - cached.at < FUNDAMENTAL_CACHE_MS) {
+  const wantCyq = opts.includeCyq !== false;
+  const cacheKey = `${code}:${wantCyq ? "cyq" : "base"}`;
+  const now = Date.now();
+  const cached = fundamentalCache.get(cacheKey) ?? (!wantCyq ? fundamentalCache.get(`${code}:cyq`) : undefined);
+  if (cached && now - cached.at < FUNDAMENTAL_CACHE_MS) {
     return cached.data;
   }
-  const existing = fundamentalInFlight.get(code);
+  const existing = fundamentalInFlight.get(cacheKey) ?? (!wantCyq ? fundamentalInFlight.get(`${code}:cyq`) : undefined);
   if (existing) return existing;
 
   const task = (async (): Promise<StockFundamentalSnapshot> => {
     const [financials, epsForecast, cyq] = await Promise.all([
       fetchSinaFinancialSummary(code),
       fetchThsEpsForecast(code),
-      opts.includeCyq !== false ? fetchQuickCyq(code, opts.turnoverPct) : Promise.resolve(null),
+      wantCyq ? fetchQuickCyq(code, opts.turnoverPct) : Promise.resolve(null),
     ]);
 
     const currentYear = String(new Date().getFullYear());
@@ -432,13 +435,16 @@ export async function fetchStockFundamental(
       peg,
       cyq,
     };
-    fundamentalCache.set(code, { at: Date.now(), data: snap });
+    const allFailed = !financials && epsForecast.length === 0 && !cyq;
+    if (!allFailed) {
+      fundamentalCache.set(cacheKey, { at: Date.now(), data: snap });
+    }
     return snap;
   })().finally(() => {
-    fundamentalInFlight.delete(code);
+    fundamentalInFlight.delete(cacheKey);
   });
 
-  fundamentalInFlight.set(code, task);
+  fundamentalInFlight.set(cacheKey, task);
   return task;
 }
 
