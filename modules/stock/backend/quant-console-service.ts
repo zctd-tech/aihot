@@ -355,7 +355,7 @@ export async function getTradingConsoleData() {
              broker_order_id, fee_total, error_message, created_at, updated_at
       FROM stock_order_attempts
       WHERE account_key = ${accountKey}
-      ORDER BY updated_at DESC, created_at DESC
+      ORDER BY business_date DESC, updated_at DESC, created_at DESC
       LIMIT 30
     `,
     sql<{

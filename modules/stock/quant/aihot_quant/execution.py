@@ -679,7 +679,8 @@ def should_cancel_on_stale_quote(quote: FiveLevelQuote, *, trading_min: int | No
     """Guard against irreversibly canceling resting PENDING orders on transient opening/illiquid zero-turnover quotes."""
     if not quote.is_stale:
         return False
-    if trading_min is not None and trading_min < 9 * 60 + 32:
+    # trading_min is elapsed continuous-trading minutes since 09:30 (0=09:30, 1=09:31, 2=09:32).
+    if trading_min is not None and trading_min < 2:
         return False
     has_live_book = any(v > 0 for v in quote.bid_vols) or any(v > 0 for v in quote.ask_vols)
     if quote.amount_wan == 0 and quote.price == quote.last_close and has_live_book:
@@ -913,10 +914,11 @@ def _execute_paper_window_inner(
                 allow_pending=allow_pending,
                 quote=quote,
             )
-            for p_sell in inst_pending_sells:
-                old_coid = str(p_sell["client_order_id"])
-                if old_coid != coid:
-                    db.cancel_pending_order(cfg.account_key, old_coid, "SUPERSEDED_BY_PLAN")
+            if order.get("status") in ("FILLED", "PENDING"):
+                for p_sell in inst_pending_sells:
+                    old_coid = str(p_sell["client_order_id"])
+                    if old_coid != coid:
+                        db.cancel_pending_order(cfg.account_key, old_coid, "SUPERSEDED_BY_PLAN")
             executed.append(order)
     else:
         if acct["kill_switch_active"]:
@@ -1002,53 +1004,78 @@ def _execute_paper_window_inner(
         if not candidate_weights:
             return {"status": "SKIPPED", "reason": "PLAN_NO_BUY_SIGNALS", "orders": [], "skipped": skipped, "deferred": deferred}
 
+        def _sector_key(pred_row: dict[str, Any] | None) -> str | None:
+            name = str((pred_row or {}).get("sector_name") or "").strip()
+            return name or None
+
         remaining_cash = min(max(0.0, float(acct["available_cash"]) - 0.15 * total_equity), max_buy_budget)
-        pending_by_coid: dict[str, tuple[str, str, float]] = {
-            str(a["client_order_id"]): (
-                str(a["instrument"]),
-                str((pred_by_inst.get(str(a["instrument"])) or {}).get("sector_name") or ""),
+        pending_by_coid: dict[str, tuple[str, str | None, float]] = {}
+        pending_buys_by_inst: dict[str, list[dict[str, Any]]] = {}
+        for a in existing_attempts:
+            if a.get("status") != "PENDING":
+                continue
+            p_coid = str(a["client_order_id"])
+            p_inst = str(a["instrument"])
+            expected_coid = f"{cfg.execution_mode.upper()}:BUY:{business_date.isoformat()}:{p_inst}:{plan_id}:A1" if plan_id else f"{cfg.execution_mode.upper()}:BUY:{business_date.isoformat()}:{p_inst}:A1"
+            if p_inst not in candidate_weights and p_coid != expected_coid:
+                db.cancel_pending_order(cfg.account_key, p_coid, "SUPERSEDED_BY_PLAN")
+                continue
+            pending_by_coid[p_coid] = (
+                p_inst,
+                _sector_key(pred_by_inst.get(p_inst)),
                 float(a["price"]) * int(a["quantity"]),
             )
-            for a in existing_attempts
-            if a.get("status") == "PENDING"
-        }
+            pending_buys_by_inst.setdefault(p_inst, []).append(a)
+
         sector_value: dict[str, float] = {}
         for position in positions:
-            sector = str((pred_by_inst.get(position["instrument"]) or {}).get("sector_name") or "")
+            sector = _sector_key(pred_by_inst.get(position["instrument"]))
+            if sector is None:
+                continue
             value = float(position["last_price"] or position["avg_cost"]) * int(position["quantity"])
             sector_value[sector] = sector_value.get(sector, 0.0) + value
+
+        def _cancel_inst_pending_buys(target_coid: str, old_orders: list[dict[str, Any]], reason: str, *, include_current: bool) -> None:
+            if include_current and prev_attempt and prev_attempt.get("status") == "PENDING":
+                db.cancel_pending_order(cfg.account_key, target_coid, reason)
+                pending_by_coid.pop(target_coid, None)
+            for p_buy in old_orders:
+                old_coid = str(p_buy["client_order_id"])
+                db.cancel_pending_order(cfg.account_key, old_coid, reason)
+                pending_by_coid.pop(old_coid, None)
+
         for inst, weight_limit in candidate_weights.items():
             coid = f"{cfg.execution_mode.upper()}:BUY:{business_date.isoformat()}:{inst}:{plan_id}:A1" if plan_id else f"{cfg.execution_mode.upper()}:BUY:{business_date.isoformat()}:{inst}:A1"
             prev_attempt = attempt_by_coid.get(coid)
+            inst_pending_buys = pending_buys_by_inst.get(inst, [])
+            old_pending_buys = [a for a in inst_pending_buys if str(a["client_order_id"]) != coid]
             other_reserved_cash = sum(
                 val + calc_trade_fee(val, "BUY", cfg)
-                for k, (_p_inst, _sec, val) in pending_by_coid.items()
-                if k != coid
+                for _k, (p_inst, _sec, val) in pending_by_coid.items()
+                if p_inst != inst
             )
             effective_remaining_cash = max(0.0, remaining_cash - other_reserved_cash)
-            other_pending_slots = len({p_inst for k, (p_inst, _sec, _val) in pending_by_coid.items() if k != coid})
+            other_pending_slots = len({p_inst for _k, (p_inst, _sec, _val) in pending_by_coid.items() if p_inst != inst})
             remaining_uncommitted_slots = max(1, cfg.max_positions - len(held_set) - other_pending_slots)
             per_slot_cap = min(total_equity * cfg.single_stock_max_weight, effective_remaining_cash / remaining_uncommitted_slots)
             if len(held_set) + other_pending_slots >= cfg.max_positions or effective_remaining_cash < 500.0:
                 # Use continue (not break) so an existing PENDING order later in the list can still progress.
                 continue
             if inst in held_set:
+                _cancel_inst_pending_buys(coid, old_pending_buys, "SUPERSEDED_BY_PLAN", include_current=True)
                 continue
             if prev_attempt and prev_attempt.get("status") == "FILLED":
+                _cancel_inst_pending_buys(coid, old_pending_buys, "SUPERSEDED_BY_PLAN", include_current=False)
                 held_set.add(inst)
                 continue
             if cfg.allowed_prefixes and not inst.startswith(cfg.allowed_prefixes):
-                if prev_attempt and prev_attempt.get("status") == "PENDING":
-                    db.cancel_pending_order(cfg.account_key, coid, "PREFIX_NOT_ALLOWED")
-                    pending_by_coid.pop(coid, None)
+                _cancel_inst_pending_buys(coid, old_pending_buys, "PREFIX_NOT_ALLOWED", include_current=True)
                 skipped.append({"instrument": inst, "reason": "PREFIX_NOT_ALLOWED"})
                 continue
             pred = pred_by_inst.get(inst)
             meta = (pred or {}).get("meta_json") or {}
             if inst in risk_vetoes or meta.get("riskOnlyVeto"):
-                if prev_attempt and prev_attempt.get("status") == "PENDING":
-                    db.cancel_pending_order(cfg.account_key, coid, "RISK_ONLY_VETO")
-                    pending_by_coid.pop(coid, None)
+                _cancel_inst_pending_buys(coid, old_pending_buys, "RISK_ONLY_VETO", include_current=True)
                 db.record_risk_event(
                     {
                         "business_date": business_date,
@@ -1064,9 +1091,7 @@ def _execute_paper_window_inner(
                 skipped.append({"instrument": inst, "reason": "RISK_ONLY_VETO"})
                 continue
             if int(meta.get("recentLimitDowns10d", 0)) > cfg.max_recent_limit_downs:
-                if prev_attempt and prev_attempt.get("status") == "PENDING":
-                    db.cancel_pending_order(cfg.account_key, coid, "RECENT_LIMIT_DOWNS")
-                    pending_by_coid.pop(coid, None)
+                _cancel_inst_pending_buys(coid, old_pending_buys, "RECENT_LIMIT_DOWNS", include_current=True)
                 skipped.append({"instrument": inst, "reason": "RECENT_LIMIT_DOWNS"})
                 continue
 
@@ -1082,46 +1107,49 @@ def _execute_paper_window_inner(
             quote = broker.get_five_level_quote(inst)
             if quote is None:
                 skipped.append({"instrument": inst, "reason": "QUOTE_INVALID_OR_ST"})
+                deferred.append({"instrument": inst, "reason": "QUOTE_UNAVAILABLE"})
                 continue
             if quote.is_st or quote.is_stale:
                 cancel_reason = "STOCK_ST" if quote.is_st else "STALE_OR_SUSPENDED"
-                if prev_attempt and prev_attempt.get("status") == "PENDING":
-                    if quote.is_st or should_cancel_on_stale_quote(quote, trading_min=trading_min):
-                        db.cancel_pending_order(cfg.account_key, coid, cancel_reason)
-                        pending_by_coid.pop(coid, None)
+                if quote.is_st or should_cancel_on_stale_quote(quote, trading_min=trading_min):
+                    _cancel_inst_pending_buys(coid, old_pending_buys, cancel_reason, include_current=True)
+                else:
+                    deferred.append({"instrument": inst, "reason": "QUOTE_STALE_RETRY"})
                 skipped.append({"instrument": inst, "reason": "QUOTE_INVALID_OR_ST"})
                 continue
             if not (cfg.min_price <= quote.price <= cfg.max_price):
-                if prev_attempt and prev_attempt.get("status") == "PENDING":
-                    db.cancel_pending_order(cfg.account_key, coid, "PRICE_OUT_OF_RANGE")
-                    pending_by_coid.pop(coid, None)
+                _cancel_inst_pending_buys(coid, old_pending_buys, "PRICE_OUT_OF_RANGE", include_current=True)
                 skipped.append({"instrument": inst, "reason": "PRICE_OUT_OF_RANGE"})
                 continue
 
             px_dec = select_execution_price(quote, "BUY", progress=order_progress)
             limit_px = px_dec.price
-            if prev_attempt and prev_attempt.get("status") == "PENDING" and float(prev_attempt.get("price") or 0) > 0:
-                limit_px = max(float(prev_attempt["price"]), px_dec.price)
+            pending_prices = [float(a["price"]) for a in inst_pending_buys if float(a.get("price") or 0) > 0]
+            if pending_prices:
+                limit_px = max(max(pending_prices), px_dec.price)
             allow_pending = intraday and px_dec.stage != "URGENT"
-            sector = str((pred or {}).get("sector_name") or "")
-            other_pending_sector = sum(
-                val + calc_trade_fee(val, "BUY", cfg)
-                for k, (_p_inst, sec, val) in pending_by_coid.items()
-                if k != coid and sec == sector
-            )
-            sector_cap = total_equity * cfg.sector_max_weight - sector_value.get(sector, 0.0) - other_pending_sector
+            sector = _sector_key(pred)
+            if sector is None:
+                sector_cap = total_equity * cfg.sector_max_weight
+            else:
+                other_pending_sector = sum(
+                    val + calc_trade_fee(val, "BUY", cfg)
+                    for _k, (p_inst, sec, val) in pending_by_coid.items()
+                    if p_inst != inst and sec == sector
+                )
+                sector_cap = total_equity * cfg.sector_max_weight - sector_value.get(sector, 0.0) - other_pending_sector
             budget = min(per_slot_cap, effective_remaining_cash, total_equity * weight_limit, sector_cap)
             qty = affordable_quantity(budget, limit_px, cfg, instrument=inst)
             if qty <= 0:
-                if prev_attempt and prev_attempt.get("status") == "PENDING":
-                    prev_px = float(prev_attempt.get("price") or 0.0)
-                    prev_qty = int(prev_attempt.get("quantity") or 0)
+                active_pending = prev_attempt if (prev_attempt and prev_attempt.get("status") == "PENDING") else (old_pending_buys[0] if old_pending_buys else None)
+                if active_pending is not None:
+                    prev_px = float(active_pending.get("price") or 0.0)
+                    prev_qty = int(active_pending.get("quantity") or 0)
                     if prev_px > 0 and prev_qty > 0 and limit_px > prev_px and affordable_quantity(budget, prev_px, cfg, instrument=inst) >= prev_qty:
-                        executed.append(prev_attempt)
+                        executed.append(active_pending)
                         deferred.append({"instrument": inst, "reason": "PRICE_ESCALATION_CAP"})
                         continue
-                    db.cancel_pending_order(cfg.account_key, coid, "INSUFFICIENT_SLOT_CASH")
-                    pending_by_coid.pop(coid, None)
+                    _cancel_inst_pending_buys(coid, old_pending_buys, "INSUFFICIENT_SLOT_CASH", include_current=True)
                 skipped.append({"instrument": inst, "reason": "INSUFFICIENT_SLOT_CASH"})
                 continue
 
@@ -1143,12 +1171,15 @@ def _execute_paper_window_inner(
             )
             executed.append(order)
             if order["status"] == "FILLED":
+                _cancel_inst_pending_buys(coid, old_pending_buys, "SUPERSEDED_BY_PLAN", include_current=False)
                 pending_by_coid.pop(coid, None)
                 fill_value = float(order["average_fill_price"]) * int(order["filled_quantity"])
                 remaining_cash -= fill_value + float(order["fee_total"])
-                sector_value[sector] = sector_value.get(sector, 0.0) + fill_value
+                if sector is not None:
+                    sector_value[sector] = sector_value.get(sector, 0.0) + fill_value
                 held_set.add(inst)
             elif order["status"] == "PENDING":
+                _cancel_inst_pending_buys(coid, old_pending_buys, "SUPERSEDED_BY_PLAN", include_current=False)
                 pending_by_coid[coid] = (inst, sector, float(order["price"]) * int(order["quantity"]))
             else:
                 pending_by_coid.pop(coid, None)
