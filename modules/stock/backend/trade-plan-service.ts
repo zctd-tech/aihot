@@ -19,6 +19,9 @@ import { evaluateCandidatesWithQwenJev, type JevBinaryJudgment, type JevDecision
 import { runQuantCli } from "./quant-bridge.ts";
 import { evaluateTradePlanRisk, persistRiskEvents, type RiskCheckCandidate } from "./risk-engine.ts";
 import { fetchRiskRadar } from "./risk-radar-fetcher.ts";
+import { enrichMarketSignalsWithXwlb } from "./resonance-matcher.ts";
+import { getSectorRanking } from "./sector-service.ts";
+import { STANDARD_SECTORS } from "./sectors-seed.ts";
 import {
   listDistilledInsights,
   recordDistilledInsightsApplied,
@@ -348,7 +351,9 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     posRows,
     rankRows,
     dailyRows,
-    liveSignals,
+    rawSignals,
+    rank7d,
+    rank1d,
     riskRadar,
     macroRadar,
     xwlbDays,
@@ -442,6 +447,8 @@ export async function generateEvidenceFrozenTradePlan(opts: {
       LIMIT 1
     `,
     getReportMarketSignals(businessDate, "daily"),
+    getSectorRanking("7d", businessDate).catch(() => ({ window: "7d" as const, startDate: "", endDate: "", items: [] })),
+    getSectorRanking("1d", businessDate).catch(() => ({ window: "1d" as const, startDate: "", endDate: "", items: [] })),
     fetchRiskRadar({ waitForFresh: false }).catch(() => null),
     fetchMacroRadar({ waitForFresh: false }).catch(() => null),
     sql<{ report_date: string; summary: string; market_mood: string }[]>`
@@ -532,6 +539,22 @@ export async function generateEvidenceFrozenTradePlan(opts: {
           : 0
       : null;
 
+  const liveSignals =
+    rawSignals && !rawSignals.degraded && rawSignals.date === businessDate
+      ? {
+          ...enrichMarketSignalsWithXwlb({
+            signals: rawSignals,
+            allSectors: STANDARD_SECTORS,
+            rank7d: rank7d.items,
+            rank1d: rank1d.items,
+            focusStocks: [],
+          }),
+          // Preserve full 30-row flow lists for per-sector mainNetYi lookup (enrich slices to 12).
+          industryFlows: rawSignals.industryFlows,
+          conceptFlows: rawSignals.conceptFlows,
+        }
+      : rawSignals;
+
   const daily = dailyRows[0];
   const riskTemp = daily?.risk_appetite_score ?? 55;
   const marketSentiment = daily?.report_date === businessDate ? daily.market_snapshot_json?.sentiment : null;
@@ -559,10 +582,22 @@ export async function generateEvidenceFrozenTradePlan(opts: {
     const flow =
       liveSignals?.industryFlows.find((b) => b.name.includes(sectorName) || sectorName.includes(b.name)) ??
       liveSignals?.conceptFlows.find((b) => b.name.includes(sectorName) || sectorName.includes(b.name));
+    let mainNetYi: number | null = flow ? flow.mainNetYi : null;
+    if (mainNetYi === null && liveSignals?.boardFlowIndex) {
+      const exact = liveSignals.boardFlowIndex[sectorName];
+      if (exact) {
+        mainNetYi = exact.mainNetYi;
+      } else {
+        const hit = Object.entries(liveSignals.boardFlowIndex).find(
+          ([name]) => name.includes(sectorName) || sectorName.includes(name),
+        );
+        if (hit) mainNetYi = hit[1].mainNetYi;
+      }
+    }
     return {
       resonanceScore: res?.score ?? 0,
       xwlbHits,
-      mainNetYi: flow ? flow.mainNetYi : null,
+      mainNetYi,
     };
   };
 
@@ -728,7 +763,7 @@ export async function generateEvidenceFrozenTradePlan(opts: {
       riskFlags: flags,
     });
   }
-  for (const r of rankRows.slice(0, 10)) {
+  for (const r of rankRows.slice(0, 12)) {
     if (seenInst.has(r.instrument)) continue;
     const meta = r.meta_json ?? {};
     const flags: string[] = [];
@@ -1137,7 +1172,7 @@ ${JSON.stringify(planEvidence)}`;
   const autoApprovePaper = executionMode === "paper" && process.env.STOCK_OPEN_PAPER_AUTO !== "false";
   const initialStatus = autoApprovePaper ? "AUTO_APPROVED" : "PENDING_REVIEW";
 
-  const [saved] = await sql<{
+  const [savedRow] = await sql<{
     plan_id: string;
     business_date: string;
     execution_mode: string;
@@ -1149,64 +1184,78 @@ ${JSON.stringify(planEvidence)}`;
     items_json: TradePlanItem[];
     risk_audit_json: Record<string, unknown>;
     created_at: Date;
+    wrote_plan: boolean;
   }[]>`
-    INSERT INTO stock_trade_plans (
-      plan_id, business_date, target_execution_date, execution_mode, status, model_version_id,
-      evidence_hash, evidence_json, summary, market_regime, max_exposure_pct,
-      items_json, risk_audit_json, generated_by, reviewed_by, review_note, reviewed_at, expires_at, updated_at
+    WITH attempt AS (
+      INSERT INTO stock_trade_plans (
+        plan_id, business_date, target_execution_date, execution_mode, status, model_version_id,
+        evidence_hash, evidence_json, summary, market_regime, max_exposure_pct,
+        items_json, risk_audit_json, generated_by, reviewed_by, review_note, reviewed_at, expires_at, updated_at
+      )
+      VALUES (
+        ${planId}, ${businessDate}::date, ${targetExecutionDate}::date, ${executionMode}, ${initialStatus}, ${evidence.modelVersionId},
+        ${evidenceHash}, ${sql.json(evidence as never)}, ${rawSummary.slice(0, 300)}, ${rawRegime},
+        ${riskAudit.macroMaxExposurePct}, ${sql.json(finalItems as never)},
+        ${sql.json({
+          ...riskAudit,
+          modelUsed: planModelUsed,
+          jevGateModel,
+          jevDecisions: jevMap,
+          signalThresholds: { buy: STRONG_BUY_SIGNAL_THRESHOLD, sell: STRONG_SELL_SIGNAL_THRESHOLD },
+          signalEvaluations: Object.fromEntries(signalEvalByInst),
+          appliedReviewInsights: appliedInsightsSnapshot,
+          insightApplication: "explicit-model",
+          reviewInsightNote,
+        } as never)},
+        ${opts.generatedBy ?? "schedule"},
+        ${autoApprovePaper ? "system:open-paper-auto" : null},
+        ${autoApprovePaper ? "AI 强信号门禁自动放行（受 L1–L4 硬风控约束）" : null},
+        ${autoApprovePaper ? sql`now()` : null},
+        now() + interval '24 hours', now()
+      )
+      ON CONFLICT (plan_id) DO UPDATE SET
+        status = CASE
+          WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
+            THEN EXCLUDED.status
+          ELSE stock_trade_plans.status
+        END,
+        reviewed_by = CASE
+          WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
+            THEN EXCLUDED.reviewed_by
+          ELSE stock_trade_plans.reviewed_by
+        END,
+        review_note = CASE
+          WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
+            THEN EXCLUDED.review_note
+          ELSE stock_trade_plans.review_note
+        END,
+        reviewed_at = CASE
+          WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
+            THEN EXCLUDED.reviewed_at
+          ELSE stock_trade_plans.reviewed_at
+        END,
+        target_execution_date = COALESCE(stock_trade_plans.target_execution_date, EXCLUDED.target_execution_date),
+        summary = EXCLUDED.summary,
+        market_regime = EXCLUDED.market_regime,
+        max_exposure_pct = EXCLUDED.max_exposure_pct,
+        items_json = EXCLUDED.items_json,
+        risk_audit_json = EXCLUDED.risk_audit_json,
+        updated_at = now()
+      WHERE stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW')
+      RETURNING plan_id, to_char(business_date, 'YYYY-MM-DD') AS business_date, execution_mode, status,
+                evidence_hash, summary, market_regime, max_exposure_pct, items_json, risk_audit_json, created_at,
+                true AS wrote_plan
     )
-    VALUES (
-      ${planId}, ${businessDate}::date, ${targetExecutionDate}::date, ${executionMode}, ${initialStatus}, ${evidence.modelVersionId},
-      ${evidenceHash}, ${sql.json(evidence as never)}, ${rawSummary.slice(0, 300)}, ${rawRegime},
-      ${riskAudit.macroMaxExposurePct}, ${sql.json(finalItems as never)},
-      ${sql.json({
-        ...riskAudit,
-        modelUsed: planModelUsed,
-        jevGateModel,
-        jevDecisions: jevMap,
-        signalThresholds: { buy: STRONG_BUY_SIGNAL_THRESHOLD, sell: STRONG_SELL_SIGNAL_THRESHOLD },
-        signalEvaluations: Object.fromEntries(signalEvalByInst),
-        appliedReviewInsights: appliedInsightsSnapshot,
-        insightApplication: "explicit-model",
-        reviewInsightNote,
-      } as never)},
-      ${opts.generatedBy ?? "schedule"},
-      ${autoApprovePaper ? "system:open-paper-auto" : null},
-      ${autoApprovePaper ? "AI 强信号门禁自动放行（受 L1–L4 硬风控约束）" : null},
-      ${autoApprovePaper ? sql`now()` : null},
-      now() + interval '24 hours', now()
-    )
-    ON CONFLICT (plan_id) DO UPDATE SET
-      status = CASE
-        WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
-          THEN EXCLUDED.status
-        ELSE stock_trade_plans.status
-      END,
-      reviewed_by = CASE
-        WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
-          THEN EXCLUDED.reviewed_by
-        ELSE stock_trade_plans.reviewed_by
-      END,
-      review_note = CASE
-        WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
-          THEN EXCLUDED.review_note
-        ELSE stock_trade_plans.review_note
-      END,
-      reviewed_at = CASE
-        WHEN stock_trade_plans.status IN ('DRAFT', 'PENDING_REVIEW') AND EXCLUDED.status = 'AUTO_APPROVED'
-          THEN EXCLUDED.reviewed_at
-        ELSE stock_trade_plans.reviewed_at
-      END,
-      target_execution_date = COALESCE(stock_trade_plans.target_execution_date, EXCLUDED.target_execution_date),
-      summary = EXCLUDED.summary,
-      market_regime = EXCLUDED.market_regime,
-      max_exposure_pct = EXCLUDED.max_exposure_pct,
-      items_json = EXCLUDED.items_json,
-      risk_audit_json = EXCLUDED.risk_audit_json,
-      updated_at = now()
-    RETURNING plan_id, to_char(business_date, 'YYYY-MM-DD') AS business_date, execution_mode, status,
-              evidence_hash, summary, market_regime, max_exposure_pct, items_json, risk_audit_json, created_at
+    SELECT * FROM attempt
+    UNION ALL
+    SELECT plan_id, to_char(business_date, 'YYYY-MM-DD') AS business_date, execution_mode, status,
+           evidence_hash, summary, market_regime, max_exposure_pct, items_json, risk_audit_json, created_at,
+           false AS wrote_plan
+    FROM stock_trade_plans
+    WHERE plan_id = ${planId} AND NOT EXISTS (SELECT 1 FROM attempt)
   `;
+  const { wrote_plan: wrotePlan, ...saved } = savedRow!;
+  if (!wrotePlan) return saved;
 
   // Persist every single investment decision into stock_decision_logs for permanent study & review
   const activeDecisionKeys: string[] = [];
@@ -1290,7 +1339,7 @@ ${JSON.stringify(planEvidence)}`;
       AND NOT (decision_key = ANY(${activeDecisionKeys}))
   `;
 
-  return saved!;
+  return saved;
 }
 
 export async function reviewTradePlan(opts: {
@@ -1581,11 +1630,17 @@ export async function executeTradePlanNow(opts: {
         deferredCount > 0 ||
         pendingCount > 0 ||
         orders.some((order) => order.status === "PENDING");
+      const terminalRejections = new Set([
+        "INVALID_LOT_SIZE",
+        "STALE_OR_SUSPENDED",
+        "KILL_SWITCH_ACTIVE",
+        "INSUFFICIENT_CASH",
+      ]);
       const notYetFinished =
         hasPendingOrDeferred ||
         result.reason === "OUTSIDE_TRADING_HOURS" ||
         result.reason === "PORTFOLIO_MARKS_UNCONFIRMED" ||
-        orders.some((order) => order.status === "REJECTED");
+        orders.some((order) => order.status === "REJECTED" && !terminalRejections.has(String(order.error_message ?? "")));
       const nextStatus = opts.side === "BUY" && !notYetFinished ? "COMPLETED" : plan.approval_status;
       await sql`UPDATE stock_trade_plans SET status = ${nextStatus}, updated_at = now() WHERE plan_id = ${opts.planId}`;
       await syncTrackedStocksFromPortfolio(accountKey).catch(() => {});

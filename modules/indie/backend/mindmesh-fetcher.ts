@@ -1,6 +1,7 @@
 import {
   MINDMESH_BASE_URL,
   normalizeIndieCategory,
+  safeHttpUrl,
   type IndieFeedMode,
   type IndieHotRawItem,
   type IndieRawItem,
@@ -51,12 +52,16 @@ function parseAuthorName(rawAuthor: string | null): string {
   return rawAuthor.replace(/^[^\s@]+@[^\s@]+\s*/, "").trim() || "独立开发雷达";
 }
 
-function toIsoUtc(raw: unknown, fallbackIso?: string): string {
+function parseIsoUtc(raw: unknown): string | null {
   if (typeof raw === "string" && raw.trim()) {
     const ms = Date.parse(raw.trim());
     if (Number.isFinite(ms)) return new Date(ms).toISOString();
   }
-  return fallbackIso ?? new Date(0).toISOString();
+  return null;
+}
+
+function toIsoUtc(raw: unknown, fallbackIso?: string): string {
+  return parseIsoUtc(raw) ?? fallbackIso ?? new Date(0).toISOString();
 }
 
 function extractIdFromUrl(url: string): string | null {
@@ -74,8 +79,9 @@ export function parseMindmeshRssXml(xml: string, defaultSelected = true): IndieR
   for (const match of xml.matchAll(itemRe)) {
     const block = match[1]!;
     const title = extractXmlTag(block, "title") ?? "";
-    const link = extractXmlTag(block, "link") ?? "";
-    const guid = extractXmlTag(block, "guid") ?? extractIdFromUrl(link) ?? "";
+    const rawLink = extractXmlTag(block, "link") ?? "";
+    const link = safeHttpUrl(rawLink);
+    const guid = extractXmlTag(block, "guid") ?? extractIdFromUrl(rawLink) ?? "";
     const pubDate = extractXmlTag(block, "pubDate");
     const categoryRaw = extractXmlTag(block, "category");
     const authorRaw = extractXmlTag(block, "author");
@@ -86,7 +92,8 @@ export function parseMindmeshRssXml(xml: string, defaultSelected = true): IndieR
     let originalUrl = link;
     const origMatch = /<a\s+[^>]*href=["']([^"']+)["'][^>]*>\s*阅读原文\s*<\/a>/i.exec(descHtml);
     if (origMatch?.[1]) {
-      originalUrl = decodeHtmlEntities(origMatch[1]).trim();
+      const candidate = safeHttpUrl(decodeHtmlEntities(origMatch[1]));
+      if (candidate) originalUrl = candidate;
     }
 
     const paragraphs: string[] = [];
@@ -98,7 +105,7 @@ export function parseMindmeshRssXml(xml: string, defaultSelected = true): IndieR
       paragraphs.push(text);
     }
     const summary = paragraphs.length > 0 ? paragraphs.join(" ") : stripTags(descHtml);
-    const publishedAt = toIsoUtc(pubDate);
+    const publishedAt = parseIsoUtc(pubDate);
 
     out.push({
       id: guid,
@@ -126,10 +133,10 @@ function mapV1Item(raw: Record<string, unknown>, fallbackSelected: boolean): Ind
 
   const links = (raw.links && typeof raw.links === "object" ? raw.links : {}) as Record<string, unknown>;
   const source = (raw.source && typeof raw.source === "object" ? raw.source : {}) as Record<string, unknown>;
-  const remoteItemUrl = String(links.aihot ?? `${MINDMESH_BASE_URL}/items/${id}`).trim();
-  const originalUrl = String(links.original ?? remoteItemUrl).trim() || remoteItemUrl;
-  const publishedAt = toIsoUtc(raw.publishedAt);
-  const discoveredAt = toIsoUtc(raw.discoveredAt, publishedAt);
+  const remoteItemUrl = safeHttpUrl(String(links.aihot ?? `${MINDMESH_BASE_URL}/items/${id}`)) || `${MINDMESH_BASE_URL}/items/${id}`;
+  const originalUrl = safeHttpUrl(String(links.original ?? "")) || remoteItemUrl;
+  const publishedAt = parseIsoUtc(raw.publishedAt);
+  const discoveredAt = parseIsoUtc(raw.discoveredAt) ?? publishedAt;
   const rawScore = raw.score;
   const score = rawScore !== null && rawScore !== undefined && Number.isFinite(Number(rawScore))
     ? Number(rawScore)
@@ -240,9 +247,9 @@ export async function fetchMindmeshHotTopics(): Promise<IndieHotRawItem[]> {
     if (!id || !title) continue;
     const links = (r.links && typeof r.links === "object" ? r.links : {}) as Record<string, unknown>;
     const source = (r.source && typeof r.source === "object" ? r.source : {}) as Record<string, unknown>;
-    const remoteItemUrl = String(links.aihot ?? `${MINDMESH_BASE_URL}/items/${id}`).trim();
-    const originalUrl = String(links.original ?? remoteItemUrl).trim() || remoteItemUrl;
-    const remoteStoryUrl = typeof links.story === "string" && links.story.trim() ? links.story.trim() : null;
+    const remoteItemUrl = safeHttpUrl(String(links.aihot ?? `${MINDMESH_BASE_URL}/items/${id}`)) || `${MINDMESH_BASE_URL}/items/${id}`;
+    const originalUrl = safeHttpUrl(String(links.original ?? "")) || remoteItemUrl;
+    const remoteStoryUrl = typeof links.story === "string" ? (safeHttpUrl(links.story) || null) : null;
     const sourceNames = Array.isArray(r.sourceNames)
       ? r.sourceNames.map((s) => String(s ?? "").trim()).filter(Boolean)
       : [];
@@ -271,8 +278,8 @@ function mapReportSectionItem(raw: unknown): IndieReportSectionItem | null {
   if (!title) return null;
   const links = (r.links && typeof r.links === "object" ? r.links : {}) as Record<string, unknown>;
   const source = (r.source && typeof r.source === "object" ? r.source : {}) as Record<string, unknown>;
-  const remoteItemUrl = String(links.aihot ?? "").trim();
-  const originalUrl = String(links.original ?? remoteItemUrl).trim() || remoteItemUrl;
+  const remoteItemUrl = safeHttpUrl(String(links.aihot ?? ""));
+  const originalUrl = safeHttpUrl(String(links.original ?? "")) || remoteItemUrl;
   return {
     id: extractIdFromUrl(remoteItemUrl),
     title,
@@ -280,7 +287,7 @@ function mapReportSectionItem(raw: unknown): IndieReportSectionItem | null {
     sourceName: String(source.name ?? "独立开发雷达").trim() || "独立开发雷达",
     originalUrl,
     remoteItemUrl: remoteItemUrl || originalUrl,
-    publishedAt: typeof r.publishedAt === "string" ? toIsoUtc(r.publishedAt) : null,
+    publishedAt: typeof r.publishedAt === "string" ? parseIsoUtc(r.publishedAt) : null,
   };
 }
 
@@ -291,15 +298,15 @@ function mapReportFlash(raw: unknown): IndieReportFlash | null {
   if (!title) return null;
   const links = (r.links && typeof r.links === "object" ? r.links : {}) as Record<string, unknown>;
   const source = (r.source && typeof r.source === "object" ? r.source : {}) as Record<string, unknown>;
-  const remoteItemUrl = String(links.aihot ?? "").trim();
-  const originalUrl = String(links.original ?? remoteItemUrl).trim() || remoteItemUrl;
+  const remoteItemUrl = safeHttpUrl(String(links.aihot ?? ""));
+  const originalUrl = safeHttpUrl(String(links.original ?? "")) || remoteItemUrl;
   return {
     id: extractIdFromUrl(remoteItemUrl),
     title,
     sourceName: String(source.name ?? "独立开发雷达").trim() || "独立开发雷达",
     originalUrl,
     remoteItemUrl: remoteItemUrl || originalUrl,
-    publishedAt: typeof r.publishedAt === "string" ? toIsoUtc(r.publishedAt) : null,
+    publishedAt: typeof r.publishedAt === "string" ? parseIsoUtc(r.publishedAt) : null,
   };
 }
 
@@ -348,7 +355,7 @@ export async function fetchMindmeshReportDetail(
   const leadTitle = String(lead?.title ?? report.headline ?? `${periodKey} 独立开发${kind === "daily" ? "日报" : kind === "weekly" ? "周报" : "月报"}`).trim();
   const leadParagraph = String(lead?.leadParagraph ?? "").trim();
   const overview = typeof report.overview === "string" && report.overview.trim() ? report.overview.trim() : null;
-  const remoteUrl = String(links.aihot ?? `${MINDMESH_BASE_URL}/${kind}/${periodKey}`).trim();
+  const remoteUrl = safeHttpUrl(String(links.aihot ?? "")) || `${MINDMESH_BASE_URL}/${kind}/${periodKey}`;
 
   const sections: IndieReportSection[] = [];
   for (const sec of Array.isArray(report.sections) ? report.sections : []) {

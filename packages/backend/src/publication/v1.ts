@@ -31,29 +31,47 @@ export const v1Items = sharedSearch(
   queryItems, (q) => !!q.q?.trim(),
 );
 
+const CURSOR_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+
 async function queryItems(query: V1ItemsQuery, now: Date): Promise<V1ItemsResult> {
   const windowMs = query.window === "24h" ? 86400000 : 7 * 86400000;
   const windowStart = new Date(now.getTime() - windowMs);
   const binding = queryBinding({ m: query.mode, w: query.window, b: query.by, c: query.category, q: query.q });
   // by=timeline is the site's own order: a selected item at its reading-group anchor, anything else at its timeline time.
   const sortCol = query.by === "published" ? sql`coalesce(p.published_at, p.discovered_at)` : query.mode === "selected" ? sql`p.sort_at` : sql`p.timeline_at`;
-  let after: { a: number; i: string } | null = null;
+  let after: { a: string; i: string } | null = null;
   if (query.cursor) {
-    const c = decodeCursor<{ a: number; i: string; c: string }>("it3", query.cursor);
-    if (c.c !== binding || !Number.isSafeInteger(c.a) || !Number.isFinite(new Date(c.a).getTime())
-      || typeof c.i !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(c.i)) throw new InvalidCursorError("cursor does not belong to this query");
+    const c = decodeCursor<{ a: number | string; i: string; c: string }>("it3", query.cursor);
+    if (c.c !== binding || typeof c.i !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(c.i)) {
+      throw new InvalidCursorError("cursor does not belong to this query");
+    }
+    let anchorIso: string;
+    let anchorMs: number;
+    if (typeof c.a === "string" && CURSOR_ISO_RE.test(c.a)) {
+      anchorMs = Date.parse(c.a);
+      if (!Number.isFinite(anchorMs)) throw new InvalidCursorError("cursor does not belong to this query");
+      const d = new Date(anchorMs);
+      const expectedPrefix = `${String(d.getUTCFullYear()).padStart(4, "0")}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}T${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}:${String(d.getUTCSeconds()).padStart(2, "0")}`;
+      if (!c.a.startsWith(expectedPrefix)) throw new InvalidCursorError("cursor does not belong to this query");
+      anchorIso = c.a;
+    } else if (typeof c.a === "number" && Number.isSafeInteger(c.a) && Number.isFinite(new Date(c.a).getTime())) {
+      anchorMs = c.a;
+      anchorIso = new Date(c.a).toISOString();
+    } else {
+      throw new InvalidCursorError("cursor does not belong to this query");
+    }
     // The rolling window slid past the anchor: tell the client instead of returning an empty page.
-    if (c.a < windowStart.getTime()) throw new InvalidCursorError("the rolling window moved past this cursor");
-    after = { a: c.a, i: c.i };
+    if (anchorMs < windowStart.getTime()) throw new InvalidCursorError("the rolling window moved past this cursor");
+    after = { a: anchorIso, i: c.i };
   }
   const scope = query.mode === "selected" ? seatedCondition(now) : query.q ? listedCondition(now) : browsedCondition(now);
   const terms = query.q ? searchTerms(query.q) : [];
 
-  const run = (db: Db) => db<(ApiItemRow & { sort_at: Date })[]>`
-    SELECT ${API_ITEM_COLUMNS}, ${sortCol} AS sort_at ${API_ITEM_FROM}
+  const run = (db: Db) => db<(ApiItemRow & { sort_cursor: string })[]>`
+    SELECT ${API_ITEM_COLUMNS}, to_char(${sortCol} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS sort_cursor ${API_ITEM_FROM}
     WHERE ${scope} ${publicCategoryCondition(query.category)} ${publicMatchCondition(terms)}
       AND ${sortCol} >= ${windowStart} AND ${sortCol} <= ${now}
-      ${after ? sql`AND (${sortCol}, p.article_id) < (${new Date(after.a)}, ${after.i})` : sql``}
+      ${after ? sql`AND (${sortCol}, p.article_id) < (${after.a}::timestamptz, ${after.i})` : sql``}
     ORDER BY ${sortCol} DESC, p.article_id DESC
     LIMIT ${query.limit + 1}`;
   const rows = terms.length ? await withSearchCapacity(run) : await run(sql);
@@ -71,7 +89,7 @@ async function queryItems(query: V1ItemsQuery, now: Date): Promise<V1ItemsResult
     page: {
       count: page.length,
       hasMore,
-      nextCursor: hasMore && last ? encodeCursor("it3", { a: last.sort_at.getTime(), i: last.id, c: binding }) : null,
+      nextCursor: hasMore && last ? encodeCursor("it3", { a: last.sort_cursor, i: last.id, c: binding }) : null,
     },
   };
 }

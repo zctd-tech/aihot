@@ -8,6 +8,7 @@ import { Badge } from "@aihot/web/components/ui/Badge";
 import { IntentLink } from "@aihot/web/components/ui/IntentLink";
 import { EmptyState } from "@aihot/web/components/ui/Page";
 import { IconCheck, IconClose, IconExternal, IconSearch } from "@aihot/web/components/icons";
+import { safeHttpUrl } from "../backend/types.ts";
 import {
   INDIE_CATEGORIES,
   buildFeedHref,
@@ -55,6 +56,8 @@ function IndieItemCard({ item }: { item: IndieItemView }) {
   const showOriginalTitle = Boolean(
     item.originalTitle && item.originalTitle.toLowerCase() !== item.title.toLowerCase(),
   );
+  const originalUrl = safeHttpUrl(item.originalUrl);
+  const remoteItemUrl = safeHttpUrl(item.remoteItemUrl);
   return (
     <article className="card p-4 transition-colors sm:p-5">
       <div className="flex flex-wrap items-center gap-1.5 text-ui-caption-sm text-ink-3">
@@ -66,14 +69,18 @@ function IndieItemCard({ item }: { item: IndieItemView }) {
       </div>
 
       <h2 className="mt-2.5 text-ui-body-lg font-semibold leading-snug text-ink break-words">
-        <a
-          href={item.originalUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="hover:text-accent"
-        >
-          {item.title}
-        </a>
+        {originalUrl ? (
+          <a
+            href={originalUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-accent"
+          >
+            {item.title}
+          </a>
+        ) : (
+          item.title
+        )}
       </h2>
 
       {showOriginalTitle && (
@@ -91,28 +98,32 @@ function IndieItemCard({ item }: { item: IndieItemView }) {
         </div>
       )}
 
-      <div className="mt-3 flex flex-wrap items-center gap-3 text-ui-caption text-ink-3">
-        <a
-          href={item.originalUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-1 font-medium text-accent hover:text-accent-ink"
-        >
-          阅读原文
-          <IconExternal size={13} />
-        </a>
-        {item.remoteItemUrl && item.remoteItemUrl !== item.originalUrl && (
-          <a
-            href={item.remoteItemUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-ink-4 hover:text-ink-2"
-          >
-            雷达详情页
-            <IconExternal size={12} />
-          </a>
-        )}
-      </div>
+      {(originalUrl || (remoteItemUrl && remoteItemUrl !== originalUrl)) && (
+        <div className="mt-3 flex flex-wrap items-center gap-3 text-ui-caption text-ink-3">
+          {originalUrl && (
+            <a
+              href={originalUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-medium text-accent hover:text-accent-ink"
+            >
+              阅读原文
+              <IconExternal size={13} />
+            </a>
+          )}
+          {remoteItemUrl && remoteItemUrl !== originalUrl && (
+            <a
+              href={remoteItemUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-ink-4 hover:text-ink-2"
+            >
+              雷达详情页
+              <IconExternal size={12} />
+            </a>
+          )}
+        </div>
+      )}
     </article>
   );
 }

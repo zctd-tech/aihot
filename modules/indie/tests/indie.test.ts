@@ -14,7 +14,7 @@ import {
   upsertIndieItems,
   upsertIndieReport,
 } from "../backend/sync-service.ts";
-import { indieCategoryLabel, normalizeIndieCategory } from "../backend/types.ts";
+import { indieCategoryLabel, normalizeIndieCategory, safeHttpUrl } from "../backend/types.ts";
 import { indieServerModule } from "../server.ts";
 
 const FIXED_NOW_MS = Date.parse("2026-11-25T08:00:00.000Z");
@@ -72,6 +72,24 @@ test("MindMesh RSS 2.0 parser extracts clean summary, original link, category sl
   assert.equal(indieCategoryLabel(parsed[1]!.category), "设计体验");
   assert.equal(normalizeIndieCategory("增长运营"), "paper");
   assert.equal(indieCategoryLabel("unknown-key"), "其他");
+
+  const unsafeXml = `<rss version="2.0"><channel><item>
+    <title>Missing date and bad link</title>
+    <link>https://newshub.mindmesh.site/items/badlink1</link>
+    <description><![CDATA[<p><a href="javascript:alert(1)">阅读原文</a></p>]]></description>
+    <guid>badlink1</guid>
+  </item><item>
+    <title>Bad item link</title>
+    <link>javascript:alert(2)</link>
+    <guid>badlink2</guid>
+  </item></channel></rss>`;
+  const unsafeParsed = parseMindmeshRssXml(unsafeXml, true);
+  assert.equal(unsafeParsed.length, 1);
+  assert.equal(unsafeParsed[0]!.originalUrl, "https://newshub.mindmesh.site/items/badlink1");
+  assert.equal(unsafeParsed[0]!.publishedAt, null);
+  assert.equal(unsafeParsed[0]!.discoveredAt, null);
+  assert.equal(safeHttpUrl("javascript:alert(1)"), "");
+  assert.equal(safeHttpUrl("https://example.com/ok"), "https://example.com/ok");
 });
 
 test("indie sync service preserves score/reason across RSS fallback, enriches hot topics, and serves routes", async () => {
@@ -123,7 +141,7 @@ test("indie sync service preserves score/reason across RSS fallback, enriches ho
     },
   ]);
 
-  // 模拟后续一次无评分的 RSS 回退覆盖，确保已有的 selected、score 与 reason 不会丢失
+  // 模拟后续一次无评分且缺失 pubDate 的 RSS 回退覆盖，确保已有的 selected、score、reason 与时间戳不会丢失
   await upsertIndieItems([
     {
       id: "indie-item-high",
@@ -137,8 +155,8 @@ test("indie sync service preserves score/reason across RSS fallback, enriches ho
       sourceName: "V2EX 分享创造",
       originalUrl: "https://www.v2ex.com/t/1259668",
       remoteItemUrl: "https://newshub.mindmesh.site/items/indie-item-high",
-      publishedAt: "2026-11-25T03:50:00.000Z",
-      discoveredAt: "2026-11-25T05:00:00.000Z",
+      publishedAt: null,
+      discoveredAt: null,
     },
   ]);
 
@@ -148,6 +166,8 @@ test("indie sync service preserves score/reason across RSS fallback, enriches ho
   assert.equal(selectedFeed.highScoreCount, 1);
   assert.equal(selectedFeed.items[0]!.score, 88);
   assert.equal(selectedFeed.items[0]!.reason, "适合同时调度多个 coding agent 的独立开发者。");
+  assert.equal(selectedFeed.items[0]!.publishedAt, "2026-11-25T03:50:00.000Z");
+  assert.equal(selectedFeed.items[0]!.discoveredAt, "2026-11-25T04:00:00.000Z");
 
   const allFeed = await listIndieItems({ mode: "all", category: "增长运营", nowMs: FIXED_NOW_MS });
   assert.equal(allFeed.total, 1);

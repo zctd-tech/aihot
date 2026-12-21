@@ -7,6 +7,7 @@ import { Badge } from "@aihot/web/components/ui/Badge";
 import { IntentLink } from "@aihot/web/components/ui/IntentLink";
 import { EmptyState } from "@aihot/web/components/ui/Page";
 import { IconChevronDown, IconExternal } from "@aihot/web/components/icons";
+import { safeHttpUrl } from "../backend/types.ts";
 import type { IndieReportKind, IndieReportsResponse } from "./api";
 
 export const handle: Screen = { tab: "indie", name: "独立开发日报" };
@@ -124,9 +125,9 @@ export default function IndieDailyPage() {
                 </Badge>
                 <span className="text-ink-4">出刊于 {beijingStamp(report.generatedAt)}</span>
               </div>
-              {report.remoteUrl && (
+              {safeHttpUrl(report.remoteUrl) && (
                 <a
-                  href={report.remoteUrl}
+                  href={safeHttpUrl(report.remoteUrl)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-accent hover:text-accent-ink"
@@ -165,7 +166,9 @@ export default function IndieDailyPage() {
               </div>
 
               <div className="space-y-2.5">
-                {sec.items.map((item, idx) => (
+                {sec.items.map((item, idx) => {
+                  const originalUrl = safeHttpUrl(item.originalUrl);
+                  return (
                   <article key={`${sec.label}-${idx}-${item.originalUrl}`} className="card p-4 sm:p-5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-ui-caption-sm text-ink-3">
                       <Badge tone="neutral">{item.sourceName}</Badge>
@@ -174,33 +177,40 @@ export default function IndieDailyPage() {
                       )}
                     </div>
                     <h4 className="mt-2 text-ui-body font-semibold leading-snug text-ink break-words">
-                      <a
-                        href={item.originalUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="hover:text-accent"
-                      >
-                        {item.title}
-                      </a>
+                      {originalUrl ? (
+                        <a
+                          href={originalUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="hover:text-accent"
+                        >
+                          {item.title}
+                        </a>
+                      ) : (
+                        item.title
+                      )}
                     </h4>
                     {item.summary && (
                       <p className="mt-1.5 text-ui-body-sm leading-relaxed text-ink-2 break-words">
                         {item.summary}
                       </p>
                     )}
-                    <div className="mt-2.5 flex items-center gap-3 text-ui-caption">
-                      <a
-                        href={item.originalUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-medium text-accent hover:text-accent-ink"
-                      >
-                        阅读原文
-                        <IconExternal size={13} />
-                      </a>
-                    </div>
+                    {originalUrl && (
+                      <div className="mt-2.5 flex items-center gap-3 text-ui-caption">
+                        <a
+                          href={originalUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-medium text-accent hover:text-accent-ink"
+                        >
+                          阅读原文
+                          <IconExternal size={13} />
+                        </a>
+                      </div>
+                    )}
                   </article>
-                ))}
+                  );
+                })}
               </div>
             </section>
           ))}
@@ -210,19 +220,28 @@ export default function IndieDailyPage() {
             <section className="card p-5">
               <h3 className="text-ui-body font-bold text-ink">快讯速览</h3>
               <ul className="mt-3 divide-y divide-line-soft">
-                {report.payload.flashes.map((f, idx) => (
+                {report.payload.flashes.map((f, idx) => {
+                  const flashUrl = safeHttpUrl(f.originalUrl);
+                  return (
                   <li key={`flash-${idx}-${f.originalUrl}`} className="flex flex-wrap items-baseline justify-between gap-2 py-2.5 first:pt-0 last:pb-0">
-                    <a
-                      href={f.originalUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="min-w-0 flex-1 text-ui-body-sm font-medium text-ink hover:text-accent break-words"
-                    >
-                      {f.title}
-                    </a>
+                    {flashUrl ? (
+                      <a
+                        href={flashUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-w-0 flex-1 text-ui-body-sm font-medium text-ink hover:text-accent break-words"
+                      >
+                        {f.title}
+                      </a>
+                    ) : (
+                      <span className="min-w-0 flex-1 text-ui-body-sm font-medium text-ink break-words">
+                        {f.title}
+                      </span>
+                    )}
                     <span className="shrink-0 text-ui-caption-sm text-ink-4">{f.sourceName}</span>
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             </section>
           )}

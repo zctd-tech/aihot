@@ -169,13 +169,15 @@ export async function upsertIndieItems(items: readonly IndieRawItem[]): Promise<
       sourceName: item.sourceName || prev.sourceName,
       originalUrl: item.originalUrl || prev.originalUrl,
       remoteItemUrl: item.remoteItemUrl || prev.remoteItemUrl,
-      publishedAt: item.publishedAt || prev.publishedAt,
-      discoveredAt: item.discoveredAt || prev.discoveredAt,
+      publishedAt: item.publishedAt ?? prev.publishedAt,
+      discoveredAt: item.discoveredAt ?? prev.discoveredAt,
     });
   }
 
   let count = 0;
   for (const item of merged.values()) {
+    const publishedAt = item.publishedAt;
+    const discoveredAt = item.discoveredAt;
     await sql`
       INSERT INTO indie_items (
         id, title, original_title, summary, reason, category, score, selected,
@@ -192,8 +194,8 @@ export async function upsertIndieItems(items: readonly IndieRawItem[]): Promise<
         ${item.sourceName},
         ${item.originalUrl},
         ${item.remoteItemUrl},
-        ${item.publishedAt},
-        ${item.discoveredAt},
+        COALESCE(${publishedAt}::timestamptz, now()),
+        COALESCE(${discoveredAt}::timestamptz, now()),
         now()
       )
       ON CONFLICT (id) DO UPDATE SET
@@ -207,8 +209,11 @@ export async function upsertIndieItems(items: readonly IndieRawItem[]): Promise<
         source_name = CASE WHEN EXCLUDED.source_name <> '' THEN EXCLUDED.source_name ELSE indie_items.source_name END,
         original_url = EXCLUDED.original_url,
         remote_item_url = EXCLUDED.remote_item_url,
-        published_at = EXCLUDED.published_at,
-        discovered_at = LEAST(indie_items.discovered_at, EXCLUDED.discovered_at),
+        published_at = COALESCE(${publishedAt}::timestamptz, indie_items.published_at),
+        discovered_at = CASE
+          WHEN ${discoveredAt}::timestamptz IS NULL THEN indie_items.discovered_at
+          ELSE LEAST(indie_items.discovered_at, ${discoveredAt}::timestamptz)
+        END,
         synced_at = now()
     `;
     count += 1;

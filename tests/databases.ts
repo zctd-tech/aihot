@@ -47,13 +47,20 @@ async function openLocalPostgres() {
   if (process.platform !== "darwin" || !["localhost", "127.0.0.1", "[::1]"].includes(template.hostname)
     || (template.port || process.env.PGPORT || "5432") !== "5432"
     || template.searchParams.has("host") || template.searchParams.has("port")) return;
-  const prefix = ["/opt/homebrew", "/usr/local"].find((prefix) =>
-    existsSync(path.join(prefix, "opt/postgresql@16/bin/pg_ctl"))
-    && existsSync(path.join(prefix, "var/postgresql@16/PG_VERSION")));
-  if (!prefix) return;
+  let found: { bin: string; data: string } | undefined;
+  for (const version of ["postgresql@16", "postgresql@17"]) {
+    const prefix = ["/opt/homebrew", "/usr/local"].find((prefix) =>
+      existsSync(path.join(prefix, `opt/${version}/bin/pg_ctl`))
+      && existsSync(path.join(prefix, `var/${version}/PG_VERSION`)));
+    if (prefix) {
+      found = { bin: path.join(prefix, `opt/${version}/bin`), data: path.join(prefix, `var/${version}`) };
+      break;
+    }
+  }
+  if (!found) return;
   const helper = spawn("/usr/bin/python3", [
     fileURLToPath(new URL("./local-postgres.py", import.meta.url)),
-    path.join(prefix, "opt/postgresql@16/bin"), path.join(prefix, "var/postgresql@16"),
+    found.bin, found.data,
     template.hostname.replace(/^\[|\]$/g, ""),
   ], { detached: true, stdio: ["pipe", "pipe", "inherit"] });
   const closed = once(helper, "close").then(([code]) => {

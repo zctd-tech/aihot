@@ -309,12 +309,18 @@ export function registerStockRoutes(app: FastifyInstance): void {
       }
     };
 
-    await pushDelta();
-    const timer = setInterval(() => { void pushDelta(); }, 15_000);
+    let closed = false;
+    let timer: NodeJS.Timeout | undefined;
     req.raw.on("close", () => {
-      clearInterval(timer);
+      closed = true;
+      if (timer) clearInterval(timer);
       if (!raw.writableEnded) raw.end();
     });
+
+    await pushDelta();
+    if (!closed && !raw.writableEnded) {
+      timer = setInterval(() => { void pushDelta(); }, 15_000);
+    }
   });
 
   app.get("/api/stock/sectors", async (req, reply) => {

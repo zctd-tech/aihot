@@ -515,9 +515,9 @@ export function warmMarketSignals(): Promise<void> {
  * 采用 Stale-While-Revalidate 策略——只要内存已有快照立即 <1ms 返回，过期时在后台异步刷新，
  * 彻底消除每 3 分钟缓存过期时串行限流造成的 6~7s 首屏阻塞。
  */
-export async function fetchMarketSignals(): Promise<MarketSignalsSnapshot> {
+export async function fetchMarketSignals(opts: { forceFresh?: boolean } = {}): Promise<MarketSignalsSnapshot> {
   const ttl = isMarketClosed() ? CLOSED_CACHE_MS : LIVE_CACHE_MS;
-  if (snapshotCache) {
+  if (!opts.forceFresh && snapshotCache) {
     if (Date.now() - snapshotCache.at >= ttl) {
       void triggerRefresh().catch(() => {});
     }
@@ -535,7 +535,7 @@ export async function getReportMarketSignals(date: string, scope: "pre" | "mid" 
   `;
   if (archived) return archived.snapshot_json;
   if (date !== beijingDate(Date.now())) return null;
-  const snapshot = await fetchMarketSignals().catch(() => null);
+  const snapshot = await fetchMarketSignals({ forceFresh: true }).catch(() => null);
   if (!snapshot || snapshot.date !== date || snapshot.degraded) return null;
   await sql`
     INSERT INTO stock_market_signal_snapshots (signal_date, scope, snapshot_json, captured_at)

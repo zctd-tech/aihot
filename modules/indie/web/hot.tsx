@@ -6,6 +6,7 @@ import type { Screen } from "@aihot/web/components/shell/screens";
 import { Badge } from "@aihot/web/components/ui/Badge";
 import { EmptyState } from "@aihot/web/components/ui/Page";
 import { IconExternal, IconFlame } from "@aihot/web/components/icons";
+import { safeHttpUrl } from "../backend/types.ts";
 import type { IndieHotResponse } from "./api";
 
 export const handle: Screen = { tab: "indie", name: "热门创造" };
@@ -59,7 +60,10 @@ export default function IndieHotPage() {
         </div>
       ) : (
         <div className="space-y-3">
-          {hot.items.map((item, idx) => (
+          {hot.items.map((item, idx) => {
+            const originalUrl = safeHttpUrl(item.originalUrl);
+            const remoteStoryUrl = safeHttpUrl(item.remoteStoryUrl);
+            return (
             <article key={item.id} className="card p-4 sm:p-5">
               <div className="flex items-start gap-3.5">
                 <div
@@ -83,14 +87,18 @@ export default function IndieHotPage() {
                   </div>
 
                   <h2 className="mt-2 text-ui-body-lg font-semibold leading-snug text-ink break-words">
-                    <a
-                      href={item.originalUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-accent"
-                    >
-                      {item.title}
-                    </a>
+                    {originalUrl ? (
+                      <a
+                        href={originalUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="hover:text-accent"
+                      >
+                        {item.title}
+                      </a>
+                    ) : (
+                      item.title
+                    )}
                   </h2>
 
                   {item.summary && (
@@ -114,33 +122,38 @@ export default function IndieHotPage() {
                       ))}
                     </div>
 
-                    <div className="flex items-center gap-3">
-                      <a
-                        href={item.originalUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-medium text-accent hover:text-accent-ink"
-                      >
-                        阅读原文
-                        <IconExternal size={13} />
-                      </a>
-                      {item.remoteStoryUrl && (
-                        <a
-                          href={item.remoteStoryUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-ink-4 hover:text-ink-2"
-                        >
-                          事件时间线
-                          <IconExternal size={12} />
-                        </a>
-                      )}
-                    </div>
+                    {(originalUrl || remoteStoryUrl) && (
+                      <div className="flex items-center gap-3">
+                        {originalUrl && (
+                          <a
+                            href={originalUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-medium text-accent hover:text-accent-ink"
+                          >
+                            阅读原文
+                            <IconExternal size={13} />
+                          </a>
+                        )}
+                        {remoteStoryUrl && (
+                          <a
+                            href={remoteStoryUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-ink-4 hover:text-ink-2"
+                          >
+                            事件时间线
+                            <IconExternal size={12} />
+                          </a>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

@@ -292,6 +292,18 @@ def cmd_settle_and_review(cfg: QuantConfig, db: QuantDatabase) -> dict[str, Any]
         sync_paper_distributions(db, cfg.account_key, today)
         mark_paper_positions(db, cfg.account_key, db.fetch_positions(cfg.account_key))
     settlement = settle_fifo_realized_trades(db, cfg.account_key)
+    if int(settlement.get("unmatchedSellShares") or 0) > 0:
+        db.record_risk_event(
+            {
+                "business_date": today,
+                "layer": "L4",
+                "rule_code": "LEDGER_UNMATCHED_SELL",
+                "severity": "CRITICAL",
+                "action": "ALERT",
+                "message": f"账本对账异常：存在 {settlement['unmatchedSellShares']} 股未匹配卖出股数，请立即核对成交与持仓",
+                "detail": settlement,
+            }
+        )
     review = evaluate_rolling_model_health(cfg, db, "ENSEMBLE_FUSION", today)
     return {"date": today.isoformat(), "expiredPendingOrders": expired, "settlement": settlement, "review": review}
 

@@ -401,7 +401,7 @@ class QuantDatabase:
                         float(r.get("sentiment_score", 0.0)),
                         r.get("sector_name", ""),
                         r.get("realized_label"),
-                        json.dumps(r.get("meta", {}), ensure_ascii=False, default=str),
+                        json.dumps(r.get("meta", {}), ensure_ascii=False, default=str, allow_nan=False),
                     ),
                 )
             conn.commit()
@@ -725,18 +725,50 @@ class QuantDatabase:
                 ).fetchall()
             )
 
-    def expire_pending_orders(self, account_key: str, through_date: date) -> int:
+    def expire_pending_orders(self, account_key: str, through_date: date, reason: str = "EXPIRED_AT_CLOSE") -> int:
         """Close out unfilled PENDING resting orders after market close."""
         with self.connect() as conn:
             res = conn.execute(
                 """
                 UPDATE stock_order_attempts
                 SET status = 'REJECTED',
-                    error_message = COALESCE(error_message, 'EXPIRED_AT_CLOSE'),
+                    error_message = COALESCE(error_message, %s),
                     updated_at = now()
                 WHERE account_key = %s AND business_date <= %s AND status = 'PENDING'
                 """,
-                (account_key, through_date),
+                (reason, account_key, through_date),
+            )
+            conn.commit()
+            return res.rowcount
+
+    def cancel_pending_order(self, account_key: str, client_order_id: str, reason: str) -> int:
+        """Reject a specific resting PENDING order when a deterministic block supersedes it."""
+        with self.connect() as conn:
+            res = conn.execute(
+                """
+                UPDATE stock_order_attempts
+                SET status = 'REJECTED',
+                    error_message = %s,
+                    updated_at = now()
+                WHERE account_key = %s AND client_order_id = %s AND status = 'PENDING'
+                """,
+                (reason, account_key, client_order_id),
+            )
+            conn.commit()
+            return res.rowcount
+
+    def cancel_pending_orders_for_date(self, account_key: str, business_date: date, side: str, reason: str) -> int:
+        """Reject all resting PENDING orders on a given date/side when account-level risk blocks execution."""
+        with self.connect() as conn:
+            res = conn.execute(
+                """
+                UPDATE stock_order_attempts
+                SET status = 'REJECTED',
+                    error_message = %s,
+                    updated_at = now()
+                WHERE account_key = %s AND business_date = %s AND side = %s AND status = 'PENDING'
+                """,
+                (reason, account_key, business_date, side),
             )
             conn.commit()
             return res.rowcount

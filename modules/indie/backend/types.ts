@@ -44,6 +44,17 @@ export function indieCategoryLabel(key: string | null | undefined): string {
   return "其他";
 }
 
+export function safeHttpUrl(raw: string | null | undefined): string {
+  const s = (raw ?? "").trim();
+  if (!s) return "";
+  try {
+    const parsed = new URL(s);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? s : "";
+  } catch {
+    return "";
+  }
+}
+
 export interface IndieRawItem {
   id: string;
   title: string;
@@ -56,8 +67,8 @@ export interface IndieRawItem {
   sourceName: string;
   originalUrl: string;
   remoteItemUrl: string;
-  publishedAt: string;
-  discoveredAt: string;
+  publishedAt: string | null;
+  discoveredAt: string | null;
 }
 
 export interface IndieItemView {

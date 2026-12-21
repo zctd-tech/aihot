@@ -152,7 +152,9 @@ export function registerStatic(app: FastifyInstance) {
   for (const { slot, file } of CONTACT_ALIASES) {
     app.get(`/${file}`, async (_req, reply) => {
       const contact = await loadContact();
-      return reply.code(302).header("Location", contact[`${slot}Qr`]).header("Cache-Control", "public, max-age=3600").send();
+      const target = contact[`${slot}Qr`];
+      if (!target) return reply.code(404).header("Cache-Control", "no-store").type("text/plain; charset=utf-8").send("Not found");
+      return reply.code(302).header("Location", target).header("Cache-Control", "public, max-age=3600").send();
     });
   }
 

@@ -2432,3 +2432,88 @@ test("manual SELL runs on COMPLETED plan, kill-switch honors account env, and no
     await sql`DELETE FROM stock_trading_accounts WHERE account_key = 'live:custom-test'`;
   }
 });
+
+test("trade plan enriches raw signal snapshots with policy-capital resonance and preserves full industry flow list", async () => {
+  const date = "2026-10-12";
+  const pharmaSec = STANDARD_SECTORS.find((s) => s.name === "化学制药");
+  assert.ok(pharmaSec);
+  const fillerFlows = Array.from({ length: 14 }, (_, i) => ({
+    rank: i + 1,
+    code: `BK0${100 + i}`,
+    name: `填充行业${i}`,
+    changePct: 0.5,
+    mainNetYi: 1.0,
+    mainPct: 1.0,
+    leader: "",
+  }));
+  const rawSnapshot = {
+    date,
+    updatedAt: `${date}T15:30:00.000Z`,
+    degraded: false,
+    sentiment: { ztCount: 40, zbCount: 10, dtCount: 2, breakRate: 20, maxHeight: 4, yztAvgPct: 2.1, promotionRate: 25, ladder: [{ days: 4, count: 1 }] },
+    hotThemes: [{ theme: "化学制药", count: 8, samples: ["鲁抗医药"] }],
+    leaders: [{ code: "600789", name: "鲁抗医药", price: 11.2, changePct: 10.02, limitDays: 2, firstSeal: "09:35:00", sealFundYi: 1.8, industry: "化学制药", reason: "流感+化学制药", boardType: "换手板" }],
+    industryFlows: [
+      ...fillerFlows,
+      { rank: 15, code: "BK0465", name: "化学制药", changePct: 2.35, mainNetYi: 18.5, mainPct: 6.2, leader: "鲁抗医药" },
+      { rank: 16, code: "BK0999", name: "测试远端板块", changePct: 2.0, mainNetYi: 10.5, mainPct: 4.0, leader: "" },
+    ],
+    conceptFlows: [],
+    boardFlowIndex: { 化学制药: { changePct: 2.35, mainNetYi: 18.5, leader: "鲁抗医药" } },
+    hotStockReasonByCode: { "600789": "2连板 · 流感+化学制药" },
+  };
+  await sql`INSERT INTO stock_xwlb_days (report_date, status, summary, market_mood, analyzed_at)
+    VALUES (${date}::date, 'done', '医药政策催化', '偏多', ${`${date}T12:30:00.000Z`}::timestamptz)
+    ON CONFLICT (report_date) DO UPDATE SET status = 'done', analyzed_at = EXCLUDED.analyzed_at`;
+  await sql`INSERT INTO stock_sector_mentions (report_date, xwlb_item_id, sector_slug, direction, excerpt)
+    VALUES
+      (${date}::date, 991001, ${pharmaSec.slug}, '利好', '测试提及1'),
+      (${date}::date, 991002, ${pharmaSec.slug}, '利好', '测试提及2'),
+      (${date}::date, 991003, ${pharmaSec.slug}, '利好', '测试提及3')`;
+  await sql`INSERT INTO stock_market_signal_snapshots (signal_date, scope, snapshot_json, captured_at)
+    VALUES (${date}::date, 'daily', ${sql.json(rawSnapshot as never)}, ${`${date}T15:30:00.000Z`}::timestamptz)
+    ON CONFLICT (signal_date, scope) DO UPDATE SET snapshot_json = EXCLUDED.snapshot_json`;
+  const [mv] = await sql<{ id: string }[]>`
+    INSERT INTO stock_model_versions (model_id, artifact_hash, algorithm, feature_set, role_mode, ensemble_weight, contract_hash)
+    VALUES ('ENSEMBLE_FUSION', 'test_resonance_plan_v1', 'ContinuousRankEnsemble', 'LGB+XGB+LSTM', 'ACTIVE', 1.0, 'c_res')
+    ON CONFLICT (artifact_hash) DO UPDATE SET updated_at = now()
+    RETURNING id
+  `;
+  await sql`
+    INSERT INTO stock_prediction_ranks (
+      model_version_id, model_id, prediction_date, execution_date, instrument,
+      stock_name, rank, score, expected_return, up_prob, downside_quantile, sentiment_score, sector_name, meta_json
+    )
+    VALUES
+      (${Number(mv!.id)}, 'ENSEMBLE_FUSION', ${date}::date, '2026-10-13'::date, 'SH600789', '鲁抗医药', 1, 0.91, 0.018, 0.62, -0.025, 0.35, '化学制药', '{"close":11.2}'::jsonb),
+      (${Number(mv!.id)}, 'ENSEMBLE_FUSION', ${date}::date, '2026-10-13'::date, 'SH600790', '远端样本', 2, 0.80, 0.010, 0.55, -0.030, 0.10, '测试远端板块', '{"close":9.5}'::jsonb)
+    ON CONFLICT (model_version_id, prediction_date, instrument) DO UPDATE SET score = EXCLUDED.score
+  `;
+
+  let createdPlanId: string | null = null;
+  try {
+    const plan = await generateEvidenceFrozenTradePlan({ businessDate: date, generatedBy: "open-arena" });
+    createdPlanId = plan.plan_id;
+    const [stored] = await sql<{ evidence_json: { hotSectors?: Array<{ name: string; level: string; score: number }> } }[]>`
+      SELECT evidence_json FROM stock_trade_plans WHERE plan_id = ${plan.plan_id}
+    `;
+    const pharmaRes = stored?.evidence_json?.hotSectors?.find((s) => s.name === "化学制药");
+    assert.ok(pharmaRes, "expected hotSectors to include 化学制药");
+    assert.equal(pharmaRes.level, "三振强共振");
+    assert.ok(pharmaRes.score >= 60);
+
+    const evals = (plan.risk_audit_json as { signalEvaluations?: Record<string, { reasons: string[]; signalScore: number }> }).signalEvaluations;
+    assert.ok(evals?.["SH600789"]?.reasons.includes("板块政策×资金共振"), `unexpected reasons: ${JSON.stringify(evals?.["SH600789"])}`);
+    assert.ok(evals?.["SH600790"]?.reasons.includes("板块主力净流入 10.5亿"), `unexpected reasons: ${JSON.stringify(evals?.["SH600790"])}`);
+  } finally {
+    if (createdPlanId) {
+      await sql`DELETE FROM stock_decision_logs WHERE plan_id = ${createdPlanId}`;
+      await sql`DELETE FROM stock_trade_plans WHERE plan_id = ${createdPlanId}`;
+    }
+    await sql`DELETE FROM stock_prediction_ranks WHERE model_version_id = ${Number(mv!.id)}`;
+    await sql`DELETE FROM stock_model_versions WHERE id = ${Number(mv!.id)}`;
+    await sql`DELETE FROM stock_market_signal_snapshots WHERE signal_date = ${date}::date AND scope = 'daily'`;
+    await sql`DELETE FROM stock_sector_mentions WHERE xwlb_item_id IN (991001, 991002, 991003)`;
+    await sql`DELETE FROM stock_xwlb_days WHERE report_date = ${date}::date`;
+  }
+});

@@ -98,6 +98,16 @@ def _cross_sectional_metrics(df: pd.DataFrame, score_col: str = "score", label_c
     }
 
 
+def _finite(value: Any, default: float = 0.0) -> float:
+    if value is None:
+        return default
+    try:
+        fv = float(value)
+    except (TypeError, ValueError):
+        return default
+    return fv if np.isfinite(fv) else default
+
+
 def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     h.update(path.read_bytes())
@@ -540,10 +550,10 @@ def predict_latest_cross_section(
             "is_delisted": bool(getattr(r, "is_delisted", False)),
             "ipo_date": str(getattr(r, "ipo_date", "") or ""),
             "out_date": str(getattr(r, "out_date", "") or ""),
-            "cyq_profit_ratio": float(getattr(r, "cyq_profit_ratio", 0.5) or 0.5),
-            "cyq_avg_cost": float(getattr(r, "cyq_avg_cost", 0.0) or 0.0),
-            "cyq_concentration_90": float(getattr(r, "cyq_concentration_90", 0.0) or 0.0),
-            "cyq_peak_price": float(getattr(r, "cyq_peak_price", 0.0) or 0.0),
+            "cyq_profit_ratio": _finite(getattr(r, "cyq_profit_ratio", None), 0.5),
+            "cyq_avg_cost": _finite(getattr(r, "cyq_avg_cost", None), 0.0),
+            "cyq_concentration_90": _finite(getattr(r, "cyq_concentration_90", None), 0.0),
+            "cyq_peak_price": _finite(getattr(r, "cyq_peak_price", None), 0.0),
         }
         for r in universe_df.itertuples(index=False)
     }
@@ -590,30 +600,30 @@ def predict_latest_cross_section(
                 "stock_name": meta["name"],
                 "sector_name": meta["sector"],
                 "rank": idx,
-                "score": round(float(r.final_score), 5),
-                "expected_return": round(float(r.expected_return), 5),
-                "up_prob": round(float(r.up_prob), 4),
-                "downside_quantile": round(float(r.lstm_downside_q10), 5),
-                "sentiment_score": round(float(sent_info.get("sent_score", 0.0)), 4),
+                "score": round(_finite(r.final_score, 0.0), 5),
+                "expected_return": round(_finite(r.expected_return, 0.0), 5),
+                "up_prob": round(_finite(r.up_prob, 0.5), 4),
+                "downside_quantile": round(_finite(r.lstm_downside_q10, 0.0), 5),
+                "sentiment_score": round(_finite(sent_info.get("sent_score", 0.0), 0.0), 4),
                 "meta": {
-                    "lgbPct": round(float(r.pct_lgb), 4),
-                    "xgbPct": round(float(r.pct_xgb), 4),
-                    "lstmPct": round(float(r.pct_lstm), 4),
-                    "recentLimitDowns10d": int(getattr(r, "recent_limit_downs_10d", 0)),
+                    "lgbPct": round(_finite(r.pct_lgb, 0.5), 4),
+                    "xgbPct": round(_finite(r.pct_xgb, 0.5), 4),
+                    "lstmPct": round(_finite(r.pct_lstm, 0.5), 4),
+                    "recentLimitDowns10d": int(_finite(getattr(r, "recent_limit_downs_10d", 0), 0)),
                     "riskOnlyVeto": bool(sent_info.get("risk_only_veto", 0.0) > 0.5),
                     "isSt": bool(meta["is_st"]),
                     "isStale": bool(meta["is_stale"] or meta["is_delisted"]),
                     "isDelisted": bool(meta["is_delisted"]),
                     "ipoDate": meta["ipo_date"] or None,
                     "outDate": meta["out_date"] or None,
-                    "peTtm": round(float(getattr(r, "pe_ttm", 0.0) or 0.0), 2),
-                    "pbMrq": round(float(getattr(r, "pb_mrq", 0.0) or 0.0), 2),
-                    "psTtm": round(float(getattr(r, "ps_ttm", 0.0) or 0.0), 2),
+                    "peTtm": round(_finite(getattr(r, "pe_ttm", None), 0.0), 2),
+                    "pbMrq": round(_finite(getattr(r, "pb_mrq", None), 0.0), 2),
+                    "psTtm": round(_finite(getattr(r, "ps_ttm", None), 0.0), 2),
                     "cyqProfitRatio": round(cyq_profit, 4),
                     "cyqAvgCost": round(cyq_cost, 2),
                     "cyqConcentration90": round(cyq_conc, 4),
                     "cyqPeakPrice": round(cyq_peak, 2),
-                    "close": round(float(r.close), 2),
+                    "close": round(_finite(r.close, 0.0), 2),
                 },
             }
         )

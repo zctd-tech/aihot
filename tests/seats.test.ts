@@ -147,6 +147,10 @@ test('malformed cursor fields are client errors, never database errors or usable
   const c = queryBinding({ m: 'all', w: '7d', b: 'timeline', c: null, q: null });
   const res = await get(`/api/v1/items?mode=all&cursor=${encodeCursor('it3', { a: 1e100, i: 'anchor', c })}`);
   assert.deepEqual([res.status, res.json.code], [400, 'invalid_cursor']);
+  const badIso = await get(`/api/v1/items?mode=all&cursor=${encodeCursor('it3', { a: '2026-13-45T00:00:00.000000Z', i: 'anchor', c })}`);
+  assert.deepEqual([badIso.status, badIso.json.code], [400, 'invalid_cursor']);
+  const rolledIso = await get(`/api/v1/items?mode=all&cursor=${encodeCursor('it3', { a: '2026-02-30T00:00:00.000000Z', i: 'anchor', c })}`);
+  assert.deepEqual([rolledIso.status, rolledIso.json.code], [400, 'invalid_cursor']);
 });
 
 test('a sync database failure is retryable without replacing the client snapshot', async () => {

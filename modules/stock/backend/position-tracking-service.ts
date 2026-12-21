@@ -5,7 +5,10 @@ import { sql } from "@aihot/backend/db";
 import { beijingDate } from "@aihot/contracts/time";
 import { runStockChatJson } from "./llm.ts";
 import { fetchMarketSignals } from "./market-signals-fetcher.ts";
+import { enrichMarketSignalsWithXwlb } from "./resonance-matcher.ts";
 import { listDistilledInsights, type DistilledInsightView } from "./review-insights-service.ts";
+import { getSectorRanking } from "./sector-service.ts";
+import { STANDARD_SECTORS } from "./sectors-seed.ts";
 import { fetchTencentQuotes } from "./tencent-quote-fetcher.ts";
 
 export const TRACKING_ANALYSIS_PROMPT_VERSION = "stock-longterm-tracking-v3";
@@ -389,7 +392,9 @@ export async function collectStockIntelligenceContext(opts: {
     xwlbSectorMentions,
     recentTelegraphs,
     recentEvents,
-    liveSignals,
+    rawSignals,
+    rank7d,
+    rank1d,
   ] = await Promise.all([
     sql<{
       prediction_date: string;
@@ -536,17 +541,41 @@ export async function collectStockIntelligenceContext(opts: {
       LIMIT 8
     `,
     fetchMarketSignals().catch(() => null),
+    getSectorRanking("7d", trackDate).catch(() => ({ window: "7d" as const, startDate: "", endDate: "", items: [] })),
+    getSectorRanking("1d", trackDate).catch(() => ({ window: "1d" as const, startDate: "", endDate: "", items: [] })),
   ]);
+
+  const liveSignals =
+    rawSignals && !rawSignals.degraded
+      ? {
+          ...enrichMarketSignalsWithXwlb({
+            signals: rawSignals,
+            allSectors: STANDARD_SECTORS,
+            rank7d: rank7d.items,
+            rank1d: rank1d.items,
+            focusStocks: [],
+          }),
+          // Preserve full flow lists alongside boardFlowIndex lookup for sectors outside Top12.
+          industryFlows: rawSignals.industryFlows,
+          conceptFlows: rawSignals.conceptFlows,
+        }
+      : rawSignals;
 
   const effectiveSector = sectorName || rankRows[0]?.sector_name || "";
 
-  // 匹配投资板块资金流与热点共振
+  // 匹配投资板块资金流与热点共振（未命中 Top30 时回退全量 boardFlowIndex）
   const matchedIndustry = liveSignals?.industryFlows.find(
     (b) => effectiveSector && (b.name.includes(effectiveSector) || effectiveSector.includes(b.name)),
   );
   const matchedConcept = liveSignals?.conceptFlows.find(
     (b) => effectiveSector && (b.name.includes(effectiveSector) || effectiveSector.includes(b.name)),
   );
+  const indexFlowEntry =
+    !matchedIndustry && !matchedConcept && effectiveSector && liveSignals?.boardFlowIndex
+      ? Object.entries(liveSignals.boardFlowIndex).find(
+          ([name]) => name === effectiveSector || name.includes(effectiveSector) || effectiveSector.includes(name),
+        )
+      : undefined;
   const matchedResonance = liveSignals?.resonances?.find(
     (r) => effectiveSector && (r.name.includes(effectiveSector) || effectiveSector.includes(r.name)),
   );
@@ -599,7 +628,14 @@ export async function collectStockIntelligenceContext(opts: {
             mainNetYi: matchedIndustry.mainNetYi,
             leader: matchedIndustry.leader,
           }
-        : null,
+        : indexFlowEntry
+          ? {
+              name: indexFlowEntry[0],
+              changePct: indexFlowEntry[1].changePct,
+              mainNetYi: indexFlowEntry[1].mainNetYi,
+              leader: indexFlowEntry[1].leader,
+            }
+          : null,
       conceptFlow: matchedConcept
         ? {
             name: matchedConcept.name,
