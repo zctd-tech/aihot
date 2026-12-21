@@ -1834,3 +1834,321 @@ def test_paper_broker_deterministic_oid_and_reuses_passed_quote(monkeypatch):
     assert order["broker_order_id"] == f"PAPER-20261221-{expected_num:06d}"
 
 
+def test_detect_stale_quote_opening_grace_and_prior_day():
+    from datetime import datetime, timedelta, timezone
+    from aihot_quant.market import detect_stale_quote
+
+    tz = timezone(timedelta(hours=8))
+    # Opening grace (09:30:30): live stock briefly showing zero turnover with today's timestamp is NOT stale.
+    assert detect_stale_quote(10.0, 10.0, 0.0, "20261221093030", now_dt=datetime(2026, 12, 21, 9, 30, 30, tzinfo=tz)) is False
+    # Pre-open 09:00 timestamp (e.g. legacy BSE code) IS stale even during opening grace.
+    assert detect_stale_quote(8.17, 8.17, 0.0, "20261221090000", now_dt=datetime(2026, 12, 21, 9, 30, 30, tzinfo=tz)) is True
+    # After 09:32, zero turnover flat price IS stale.
+    assert detect_stale_quote(10.0, 10.0, 0.0, "20261221093300", now_dt=datetime(2026, 12, 21, 9, 33, 0, tzinfo=tz)) is True
+    # During continuous trading, a prior-day timestamp IS stale even if amount_wan > 0.
+    assert detect_stale_quote(10.5, 10.0, 5000.0, "20261218150000", now_dt=datetime(2026, 12, 21, 10, 0, 0, tzinfo=tz)) is True
+    # During continuous trading, today's timestamp with positive turnover is NOT stale.
+    assert detect_stale_quote(10.5, 10.0, 5000.0, "20261221100000", now_dt=datetime(2026, 12, 21, 10, 0, 0, tzinfo=tz)) is False
+
+
+def test_should_cancel_on_stale_quote_protects_live_book_and_opening():
+    from aihot_quant.execution import should_cancel_on_stale_quote
+
+    live_book_quote = FiveLevelQuote(
+        instrument="SH600001", name="冷门股", price=10.0, last_close=10.0,
+        open_price=0.0, high=0.0, low=0.0, volume_hands=0, amount_wan=0.0,
+        turnover_pct=0.0, pe_ttm=8.0, pb=0.8, mcap_yi=50.0, limit_up=11.0, limit_down=9.0,
+        bids=(9.99, 0.0, 0.0, 0.0, 0.0), bid_vols=(50, 0, 0, 0, 0),
+        asks=(10.01, 0.0, 0.0, 0.0, 0.0), ask_vols=(30, 0, 0, 0, 0),
+        is_stale=True, is_st=False, quote_time="20261221093500",
+    )
+    suspended_quote = FiveLevelQuote(
+        instrument="BJ430047", name="诺思兰德", price=8.17, last_close=8.17,
+        open_price=0.0, high=0.0, low=0.0, volume_hands=0, amount_wan=0.0,
+        turnover_pct=0.0, pe_ttm=0.0, pb=0.0, mcap_yi=10.0, limit_up=0.0, limit_down=0.0,
+        bids=(0.0,) * 5, bid_vols=(0,) * 5,
+        asks=(0.0,) * 5, ask_vols=(0,) * 5,
+        is_stale=True, is_st=False, quote_time="20261221090000",
+    )
+    assert should_cancel_on_stale_quote(live_book_quote, trading_min=9 * 60 + 35) is False
+    assert should_cancel_on_stale_quote(suspended_quote, trading_min=9 * 60 + 31) is False
+    assert should_cancel_on_stale_quote(suspended_quote, trading_min=9 * 60 + 35) is True
+
+
+def test_manual_buy_risk_blocks_cancel_pending_orders(monkeypatch):
+    from dataclasses import replace
+    from aihot_quant.execution import execute_paper_window
+
+    for scenario in ("kill_switch", "max_positions", "cash_cushion", "macro_cap"):
+        canceled_batches = []
+
+        class FakeDb:
+            def ensure_trading_account(self, _cfg):
+                cash = 10_000.0 if scenario == "cash_cushion" else 100_000.0
+                return {"available_cash": cash, "kill_switch_active": scenario == "kill_switch"}
+
+            def unlock_t1_positions(self, _account_key, _date):
+                return 0
+
+            def fetch_positions(self, _account_key):
+                if scenario == "max_positions":
+                    return [{"instrument": "SH600001", "quantity": 100, "available_quantity": 100, "last_price": 10.0, "avg_cost": 10.0, "buy_date": "2026-12-18"}]
+                if scenario == "cash_cushion":
+                    return [{"instrument": "SH600001", "quantity": 9000, "available_quantity": 9000, "last_price": 10.0, "avg_cost": 10.0, "buy_date": "2026-12-18"}]
+                if scenario == "macro_cap":
+                    return [{"instrument": "SH600001", "quantity": 2500, "available_quantity": 2500, "last_price": 10.0, "avg_cost": 10.0, "buy_date": "2026-12-18"}]
+                return []
+
+            def mark_position_prices(self, _account_key, _prices):
+                pass
+
+            def fetch_risk_veto_instruments(self):
+                return set()
+
+            def fetch_latest_predictions(self, _model_id, limit=None):
+                return [{"instrument": "SH600002", "rank": 1, "sector_name": "科技", "model_version_id": 1, "prediction_date": "2026-12-18", "meta_json": {}}]
+
+            def fetch_latest_daily_edition(self, _date):
+                return {"risk_appetite_score": 20 if scenario == "macro_cap" else 70, "market_snapshot_json": {}}
+
+            def fetch_order_attempts_for_date(self, _account_key, _date, side=None):
+                return []
+
+            def fetch_realized_trades(self, **_kwargs):
+                return []
+
+            def record_risk_event(self, _ev):
+                pass
+
+            def expire_pending_orders(self, _account_key, _through_date, reason="EXPIRED_AT_CLOSE"):
+                return 0
+
+            def cancel_pending_orders_for_date(self, account_key, business_date, side, reason):
+                canceled_batches.append((account_key, business_date, side, reason))
+                return 1
+
+            def fetch_pending_buy_orders(self, _account_key):
+                return []
+
+            def set_frozen_cash(self, _account_key, _frozen_cash):
+                pass
+
+        monkeypatch.setattr("aihot_quant.execution.sync_paper_distributions", lambda *_a, **_k: set())
+        monkeypatch.setattr(
+            "aihot_quant.execution.mark_paper_positions",
+            lambda _db, _ak, pos: {
+                p["instrument"]: FiveLevelQuote(
+                    instrument=p["instrument"], name=p["instrument"], price=10.0, last_close=10.0,
+                    open_price=10.0, high=10.5, low=9.5, volume_hands=10_000, amount_wan=100,
+                    turnover_pct=0.5, pe_ttm=8.0, pb=0.8, mcap_yi=100.0, limit_up=11.0, limit_down=9.0,
+                    bids=(9.9,) * 5, bid_vols=(100,) * 5, asks=(10.0,) * 5, ask_vols=(100,) * 5,
+                    is_stale=False, is_st=False,
+                )
+                for p in pos
+            },
+        )
+        cfg = replace(QuantConfig.from_env(), initial_cash=100_000, max_positions=1 if scenario == "max_positions" else 3)
+        res = execute_paper_window(
+            cfg, FakeDb(), "BUY", date(2026, 12, 21),
+            plan_id="plan_blk",
+            plan_items=[{"instrument": "SH600002", "action": "BUY", "targetWeightPct": 30}],
+            intraday=False,
+        )
+        expected_reason = {
+            "kill_switch": "KILL_SWITCH_ACTIVE",
+            "max_positions": "MAX_POSITIONS_REACHED",
+            "cash_cushion": "CASH_CUSHION_BELOW_FLOOR",
+            "macro_cap": "MACRO_EXPOSURE_CAP",
+        }[scenario]
+        assert res["reason"] == expected_reason
+        assert canceled_batches == [("paper:default", date(2026, 12, 21), "BUY", expected_reason)]
+
+
+def test_pending_buy_keeps_order_when_price_escalation_exceeds_budget(monkeypatch):
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from aihot_quant.execution import execute_paper_window
+
+    canceled = []
+
+    class FakeDb:
+        def ensure_trading_account(self, _cfg):
+            # Equity 1,200 -> 15% cushion 180 -> remaining_cash 1,020.
+            # Existing PENDING BUY 100 @ 10.0 (needs 1005.01 <= 1020).
+            # Escalated ASK1 = 10.20 (needs 1025.01 > 1020) -> MUST keep resting order instead of canceling!
+            return {"available_cash": 1_200.0, "kill_switch_active": False}
+
+        def unlock_t1_positions(self, _account_key, _date):
+            return 0
+
+        def fetch_positions(self, _account_key):
+            return []
+
+        def mark_position_prices(self, _account_key, _prices):
+            pass
+
+        def fetch_risk_veto_instruments(self):
+            return set()
+
+        def fetch_latest_predictions(self, _model_id, limit=None):
+            return [{"instrument": "SH600001", "rank": 1, "sector_name": "科技", "model_version_id": 1, "prediction_date": "2026-12-18", "meta_json": {}}]
+
+        def fetch_latest_daily_edition(self, _date):
+            return {"risk_appetite_score": 70, "market_snapshot_json": {}}
+
+        def fetch_order_attempts_for_date(self, _account_key, _date, side=None):
+            return [{
+                "client_order_id": "PAPER:BUY:2026-12-21:SH600001:plan_esc:A1",
+                "instrument": "SH600001",
+                "status": "PENDING",
+                "price": 10.0,
+                "quantity": 100,
+            }]
+
+        def fetch_realized_trades(self, **_kwargs):
+            return []
+
+        def record_risk_event(self, _ev):
+            pass
+
+        def expire_pending_orders(self, _account_key, _through_date, reason="EXPIRED_AT_CLOSE"):
+            return 0
+
+        def cancel_pending_order(self, account_key, coid, reason):
+            canceled.append((account_key, coid, reason))
+            return 1
+
+        def fetch_pending_buy_orders(self, _account_key):
+            return [{"client_order_id": "PAPER:BUY:2026-12-21:SH600001:plan_esc:A1", "price": 10.0, "quantity": 100}]
+
+        def set_frozen_cash(self, _account_key, _frozen_cash):
+            pass
+
+    class FakeBroker:
+        def __init__(self, _cfg, _db):
+            pass
+
+        def get_five_level_quote(self, inst):
+            return FiveLevelQuote(
+                instrument=inst, name=inst, price=10.2, last_close=10.0,
+                open_price=10.0, high=10.3, low=9.9, volume_hands=10_000, amount_wan=100,
+                turnover_pct=0.5, pe_ttm=8.0, pb=0.8, mcap_yi=100.0, limit_up=11.0, limit_down=9.0,
+                bids=(10.1, 10.0, 9.9, 9.8, 9.7), bid_vols=(100,) * 5,
+                asks=(10.2, 10.3, 10.4, 10.5, 10.6), ask_vols=(100,) * 5,
+                is_stale=False, is_st=False,
+            )
+
+    monkeypatch.setattr("aihot_quant.execution.sync_paper_distributions", lambda *_a, **_k: set())
+    monkeypatch.setattr("aihot_quant.execution.PaperBrokerClient", FakeBroker)
+    cfg = replace(QuantConfig.from_env(), initial_cash=1_200, max_positions=1, single_stock_max_weight=1.0, sector_max_weight=1.0)
+    res = execute_paper_window(
+        cfg, FakeDb(), "BUY", date(2026, 12, 21),
+        plan_id="plan_esc",
+        plan_items=[{"instrument": "SH600001", "action": "BUY", "targetWeightPct": 100}],
+        intraday=True,
+        now_dt=datetime(2026, 12, 21, 14, 50, tzinfo=timezone(timedelta(hours=8))),
+    )
+    assert canceled == []
+    assert res["pendingCount"] == 1
+    assert any(d.get("reason") == "PRICE_ESCALATION_CAP" for d in res["deferred"])
+
+
+def test_sell_multi_plan_inherits_min_price_and_cancels_superseded(monkeypatch):
+    from dataclasses import replace
+    from aihot_quant.execution import execute_paper_window
+
+    canceled = []
+    submitted = []
+
+    class FakeDb:
+        def ensure_trading_account(self, _cfg):
+            return {"available_cash": 50_000.0, "kill_switch_active": False}
+
+        def unlock_t1_positions(self, _account_key, _date):
+            return 0
+
+        def fetch_positions(self, _account_key):
+            return [{
+                "instrument": "SH600001", "stock_name": "测试股", "quantity": 500, "available_quantity": 500,
+                "last_price": 10.5, "avg_cost": 10.0, "buy_date": "2026-12-18", "model_version_id": 1,
+            }]
+
+        def mark_position_prices(self, _account_key, _prices):
+            pass
+
+        def fetch_risk_veto_instruments(self):
+            return set()
+
+        def fetch_latest_predictions(self, _model_id, limit=None):
+            return [{"instrument": "SH600001", "rank": 20, "sector_name": "科技", "model_version_id": 1, "prediction_date": "2026-12-18", "meta_json": {}}]
+
+        def fetch_latest_daily_edition(self, _date):
+            return {"risk_appetite_score": 70, "market_snapshot_json": {}}
+
+        def fetch_order_attempts_for_date(self, _account_key, _date, side=None):
+            return [{
+                "client_order_id": "PAPER:SELL:2026-12-21:SH600001:plan_old:A1",
+                "instrument": "SH600001",
+                "status": "PENDING",
+                "price": 10.2,
+                "quantity": 500,
+            }]
+
+        def fetch_realized_trades(self, **_kwargs):
+            return []
+
+        def record_risk_event(self, _ev):
+            pass
+
+        def expire_pending_orders(self, _account_key, _through_date, reason="EXPIRED_AT_CLOSE"):
+            return 0
+
+        def cancel_pending_order(self, account_key, coid, reason):
+            canceled.append((account_key, coid, reason))
+            return 1
+
+        def fetch_pending_buy_orders(self, _account_key):
+            return []
+
+        def set_frozen_cash(self, _account_key, _frozen_cash):
+            pass
+
+    class FakeBroker:
+        def __init__(self, _cfg, _db):
+            pass
+
+        def submit_limit_order(self, **kwargs):
+            submitted.append(kwargs)
+            return {"status": "FILLED", "price": kwargs["price"], "quantity": kwargs["quantity"], "client_order_id": kwargs["client_order_id"]}
+
+    monkeypatch.setattr("aihot_quant.execution.sync_paper_distributions", lambda *_a, **_k: set())
+    monkeypatch.setattr("aihot_quant.execution.PaperBrokerClient", FakeBroker)
+    monkeypatch.setattr(
+        "aihot_quant.execution.mark_paper_positions",
+        lambda _db, _ak, pos: {
+            "SH600001": FiveLevelQuote(
+                instrument="SH600001", name="测试股", price=10.5, last_close=10.0,
+                open_price=10.0, high=10.6, low=10.0, volume_hands=10_000, amount_wan=100,
+                turnover_pct=0.5, pe_ttm=8.0, pb=0.8, mcap_yi=100.0, limit_up=11.0, limit_down=9.0,
+                bids=(10.5, 10.4, 10.3, 10.2, 10.1), bid_vols=(100,) * 5,
+                asks=(10.6, 10.7, 10.8, 10.9, 11.0), ask_vols=(100,) * 5,
+                is_stale=False, is_st=False,
+            )
+        },
+    )
+    cfg = replace(QuantConfig.from_env(), initial_cash=100_000)
+    res = execute_paper_window(
+        cfg, FakeDb(), "SELL", date(2026, 12, 21),
+        plan_id="plan_new",
+        plan_items=[{"instrument": "SH600001", "action": "SELL"}],
+        intraday=False,
+        progress=1.0,
+    )
+    assert res["status"] == "SUCCESS"
+    assert len(submitted) == 1
+    assert submitted[0]["client_order_id"] == "PAPER:SELL:2026-12-21:SH600001:plan_new:A1"
+    assert submitted[0]["price"] == 10.2
+    assert canceled == [("paper:default", "PAPER:SELL:2026-12-21:SH600001:plan_old:A1", "SUPERSEDED_BY_PLAN")]
+
+
+

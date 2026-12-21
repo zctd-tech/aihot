@@ -4,7 +4,10 @@
 // by the tests that need them, and the push valves stay off. npm test gives each database test file its own copy of
 // the database (databases.ts).
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { beijingAt } from "@aihot/contracts/time";
 import { EDITION_TIMES } from "@aihot/site";
 import { PRESETS } from "@aihot/site/models";
@@ -12,6 +15,11 @@ import { PRESETS } from "@aihot/site/models";
 const database = new URL(process.env.DATABASE_URL ?? "postgres://unset/unset").pathname.slice(1);
 if (!/_(test|ci)$/.test(database)) {
   throw new Error(`Invariant tests write rows: point DATABASE_URL at a throwaway database named *_test or *_ci (got "${database}")`);
+}
+if (!process.env.AIHOT_DATA_DIR) {
+  const scratchData = mkdtempSync(path.join(tmpdir(), "aihot-setup-data-"));
+  process.env.AIHOT_DATA_DIR = scratchData;
+  process.on("exit", () => rmSync(scratchData, { recursive: true, force: true }));
 }
 process.env.AIHOT_CREDENTIALS_DIR = "/nonexistent-test-credentials";
 process.env.SESSION_SECRET ??= "test-session-secret-0123456789";

@@ -972,6 +972,7 @@ export interface TradingConsoleResponse {
     executionMode: string;
     initialCash: number;
     availableCash: number;
+    frozenCash: number;
     marketValue: number;
     totalEquity: number;
     killSwitchActive: boolean;

@@ -332,6 +332,9 @@ export default function StockTradingPage() {
         <div className="rounded-card border border-line bg-surface p-4">
           <div className="text-ui-caption text-ink-4">可用资金</div>
           <div className="num mt-1 text-ui-heading font-bold text-ink">{fmtMoney(account.availableCash)}</div>
+          {account.frozenCash > 0 && (
+            <div className="num mt-0.5 text-ui-caption text-ink-4">冻结 {fmtMoney(account.frozenCash)}</div>
+          )}
         </div>
         <div className="rounded-card border border-line bg-surface p-4">
           <div className="text-ui-caption text-ink-4">持仓市值（{trading.positions.length} 只）</div>

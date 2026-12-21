@@ -193,6 +193,42 @@ class FiveLevelQuote:
     ask_vols: tuple[int, int, int, int, int]
     is_stale: bool
     is_st: bool
+    quote_time: str = ""
+
+
+def detect_stale_quote(
+    price: float,
+    last_close: float,
+    amount_wan: float,
+    quote_time: str,
+    *,
+    now_dt: datetime | None = None,
+) -> bool:
+    """Detect stale/suspended Tencent quotes with quote-date check and opening zero-turnover grace."""
+    now_sh = now_dt.astimezone(SHANGHAI_TZ) if now_dt is not None else datetime.now(SHANGHAI_TZ)
+    today_str = now_sh.strftime("%Y%m%d")
+    now_hhmm = now_sh.hour * 100 + now_sh.minute
+    raw_ts = "".join(ch for ch in (quote_time or "") if ch.isdigit())
+    quote_date = raw_ts[:8] if len(raw_ts) >= 8 else ""
+    quote_hhmm = int(raw_ts[8:12]) if len(raw_ts) >= 12 else -1
+
+    in_trading_session = (
+        now_sh.weekday() < 5
+        and ((930 <= now_hhmm <= 1130) or (1300 <= now_hhmm <= 1500))
+    )
+    if in_trading_session and quote_date and quote_date < today_str:
+        return True
+
+    if amount_wan == 0 and price == last_close and price > 0:
+        # Avoid flagging live stocks briefly showing zero turnover during the first 2 minutes after open.
+        if (
+            quote_date == today_str
+            and 925 <= now_hhmm < 932
+            and quote_hhmm >= 925
+        ):
+            return False
+        return True
+    return False
 
 
 def fetch_tencent_five_level_quotes(instruments: list[str]) -> dict[str, FiveLevelQuote]:
@@ -245,7 +281,8 @@ def fetch_tencent_five_level_quotes(instruments: list[str]) -> dict[str, FiveLev
             bid_vols = (inum(10), inum(12), inum(14), inum(16), inum(18))
             asks = (fnum(19), fnum(21), fnum(23), fnum(25), fnum(27))
             ask_vols = (inum(20), inum(22), inum(24), inum(26), inum(28))
-            is_stale = amount_wan == 0 and price == last_close and price > 0
+            quote_time = vals[30].strip() if len(vals) > 30 else ""
+            is_stale = detect_stale_quote(price, last_close, amount_wan, quote_time)
             is_st = "ST" in name.upper() or "退" in name
             result[key] = FiveLevelQuote(
                 instrument=key,
@@ -269,6 +306,7 @@ def fetch_tencent_five_level_quotes(instruments: list[str]) -> dict[str, FiveLev
                 ask_vols=ask_vols,
                 is_stale=is_stale,
                 is_st=is_st,
+                quote_time=quote_time,
             )
     return result
 

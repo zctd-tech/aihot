@@ -1568,14 +1568,21 @@ export async function executeTradePlanNow(opts: {
         const [bjH, bjM] = beijingTime(Date.now()).split(":").map(Number);
         const bjMinutes = bjH! * 60 + bjM!;
         if (bjMinutes < 14 * 60 + 30) {
+          const terminalSellRejectReasons = [
+            "STALE_OR_SUSPENDED",
+            "LIMIT_DOWN_LOCKED",
+            "NO_LIVE_QUOTE",
+            "INVALID_LOT_SIZE",
+            "EXPIRED_AT_CLOSE",
+            "EXPIRED_STALE_PRIOR_DAY",
+          ];
           const openSellPositions = await sql<{ instrument: string }[]>`
             SELECT p.instrument
             FROM stock_trading_positions p
             WHERE p.account_key = ${accountKey}
               AND p.available_quantity > 0
               AND (
-                p.instrument = ANY(${pendingSellInsts})
-                OR EXISTS (
+                EXISTS (
                   SELECT 1 FROM stock_order_attempts oa
                   WHERE oa.account_key = p.account_key
                     AND oa.business_date = ${today}::date
@@ -1584,15 +1591,29 @@ export async function executeTradePlanNow(opts: {
                     AND oa.instrument = p.instrument
                 )
                 OR (
-                  p.instrument = ANY(${holdInsts})
-                  AND (
-                    (p.avg_cost > 0 AND p.last_price > 0 AND (p.last_price / p.avg_cost - 1.0) <= -0.07)
-                    OR EXISTS (
-                      SELECT 1 FROM stock_event_facts ef
-                      WHERE ef.event_role = 'RISK_ONLY'
-                        AND ef.published_at BETWEEN now() - interval '72 hours' AND now()
-                        AND p.instrument = ANY(ef.instruments)
+                  (
+                    p.instrument = ANY(${pendingSellInsts})
+                    OR (
+                      p.instrument = ANY(${holdInsts})
+                      AND (
+                        (p.avg_cost > 0 AND p.last_price > 0 AND (p.last_price / p.avg_cost - 1.0) <= -0.07)
+                        OR EXISTS (
+                          SELECT 1 FROM stock_event_facts ef
+                          WHERE ef.event_role = 'RISK_ONLY'
+                            AND ef.published_at BETWEEN now() - interval '72 hours' AND now()
+                            AND p.instrument = ANY(ef.instruments)
+                        )
+                      )
                     )
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM stock_order_attempts oa
+                    WHERE oa.account_key = p.account_key
+                      AND oa.business_date = ${today}::date
+                      AND oa.side = 'SELL'
+                      AND oa.instrument = p.instrument
+                      AND oa.status = 'REJECTED'
+                      AND oa.error_message = ANY(${terminalSellRejectReasons})
                   )
                 )
               )
@@ -1681,8 +1702,18 @@ export async function executeTradePlanNow(opts: {
         "EXPIRED_AT_CLOSE",
         "EXPIRED_STALE_PRIOR_DAY",
       ]);
+      const retryableBuyBlockReasons = new Set([
+        "OUTSIDE_TRADING_HOURS",
+        "PORTFOLIO_MARKS_UNCONFIRMED",
+        "KILL_SWITCH_ACTIVE",
+        "MAX_POSITIONS_REACHED",
+        "CASH_CUSHION_BELOW_FLOOR",
+        "FEE_TO_GROSS_THROTTLE",
+        "MACRO_EXPOSURE_CAP",
+      ]);
       const notYetFinished =
         hasPendingOrDeferred ||
+        (opts.side === "BUY" && retryableBuyBlockReasons.has(String(result.reason ?? ""))) ||
         result.reason === "OUTSIDE_TRADING_HOURS" ||
         result.reason === "PORTFOLIO_MARKS_UNCONFIRMED" ||
         orders.some((order) => order.status === "REJECTED" && !terminalRejections.has(String(order.error_message ?? "")));
